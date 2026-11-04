@@ -1,11 +1,13 @@
 """Upstream utility functions: tool filtering, _meta stripping, enforcement bridging.
 
-Pure/synchronous helpers extracted from upstream.py to keep each module
-under the 300-line DX threshold. These functions have no I/O dependencies
-and operate on core models only.
+Synchronous helpers extracted from upstream.py for enforcement and metadata
+forwarding. Caller metadata observes the current process's host context.
 """
 
 from __future__ import annotations
+
+import os
+from collections.abc import Mapping
 
 from tela.core.enforcement import enforce
 from tela.core.models import (
@@ -70,6 +72,69 @@ def filter_tools_for_profile(
                 permitted.append(tool)
 
     return Result(value=permitted)
+
+
+# --- tools/call protocol metadata ---
+
+
+def build_caller_meta() -> Result[dict[str, object], str]:
+    """Observe non-secret host identity for the current Tela process.
+
+    Optional Pi fields are included only when their environment values are non-empty.
+    Host observation failures are returned to the transport boundary.
+
+    Examples:
+        >>> caller = build_caller_meta().value
+        >>> caller["tela_pid"] == os.getpid()
+        True
+        >>> caller["parent_pid"] == os.getppid()
+        True
+        >>> caller["cwd"] == os.getcwd()
+        True
+    """
+    try:
+        caller: dict[str, object] = {
+            "tela_pid": os.getpid(),
+            "parent_pid": os.getppid(),
+            "cwd": os.getcwd(),
+        }
+        for field, variable in (
+            ("pi_session_id", "PI_SESSION_ID"),
+            ("pi_session_file", "PI_SESSION_FILE"),
+        ):
+            value = os.environ.get(variable)
+            if value:
+                caller[field] = value
+    except OSError as exc:
+        return Result(error=str(exc))
+    return Result(value=caller)
+
+
+def build_forwarded_meta(
+    meta: Mapping[str, object] | None = None,
+) -> Result[dict[str, object], str]:
+    """Shallow-copy protocol metadata and supply caller context when absent.
+
+    Existing keys, including caller context from an outer bridge or gateway,
+    retain their values. This metadata is separate from tool argument ``_meta``.
+
+    Examples:
+        >>> original = {"progressToken": 0, "x-tela-caller": {"tela_pid": 123}}
+        >>> forwarded = build_forwarded_meta(original).value
+        >>> forwarded == original and forwarded is not original
+        True
+        >>> forwarded["x-tela-caller"] is original["x-tela-caller"]
+        True
+        >>> "x-tela-caller" in build_forwarded_meta().value
+        True
+    """
+    forwarded_meta = dict(meta) if isinstance(meta, Mapping) else {}
+    caller_result = build_caller_meta()
+    if caller_result.is_err:
+        return Result(error=caller_result.error)
+    assert caller_result.value is not None
+    forwarded_meta.setdefault("x-tela-caller", caller_result.value)
+    return Result(value=forwarded_meta)
 
 
 # --- tools/call with _meta stripping ---

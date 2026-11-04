@@ -1482,7 +1482,9 @@ def test_handle_tools_call_routes_exposed_names_to_raw_downstream_names(
         server_name: str,
         tool_name: str,
         arguments: dict,
+        meta: dict | None = None,
     ) -> Result[dict, object]:
+        assert isinstance(meta, dict) and "x-tela-caller" in meta
         routed_calls.append((server_name, tool_name, arguments))
         return Result(value={"content": [{"type": "text", "text": server_name}]})
 
@@ -1604,7 +1606,9 @@ def test_handle_tools_call_writes_audit_entry_on_success(
         server_name: str,
         tool_name: str,
         arguments: dict,
+        meta: dict | None = None,
     ) -> Result[dict, object]:
+        assert isinstance(meta, dict) and "x-tela-caller" in meta
         assert server_name == "fs"
         assert tool_name == "read_file"
         assert arguments == {"path": "/tmp/demo"}
@@ -1712,8 +1716,10 @@ def test_handle_tools_call_application_error_audit_is_bounded(
         server_name: str,
         tool_name: str,
         arguments: dict,
+        meta: dict | None = None,
     ) -> Result[dict, object]:
         _ = server_name, tool_name, arguments
+        assert isinstance(meta, dict) and "x-tela-caller" in meta
         return Result(value=payload)
 
     monkeypatch.setattr("tela.shell.upstream.get_registry", lambda: registry)
@@ -2274,9 +2280,10 @@ def test_adr006_no_new_public_api_for_recovery() -> None:
     params = list(sig.parameters.keys())
 
     # Verify expected parameters only - no new public recovery API
-    assert params == ["server_name", "tool_name", "arguments"], (
-        "ADR-006: call_tool signature must remain unchanged"
+    assert params == ["server_name", "tool_name", "arguments", "meta"], (
+        "ADR-006: call_tool must not expose a recovery API"
     )
+    assert sig.parameters["meta"].default is None
 
 
 def test_adr006_recovery_stage_values_are_valid() -> None:

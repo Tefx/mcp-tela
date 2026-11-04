@@ -581,8 +581,13 @@ async def call_tool(
     server_name: str,
     tool_name: str,
     arguments: dict,
+    meta: dict[str, object] | None = None,
 ) -> Result[dict, TelaError]:
-    """Call one downstream tool on a connected server session."""
+    """Call a downstream tool, preserving optional protocol metadata on retry."""
+
+    call_kwargs: dict[str, Any] = {"arguments": arguments}
+    if meta is not None:
+        call_kwargs["meta"] = meta
 
     from tela.shell import downstream as _ds
 
@@ -597,10 +602,7 @@ async def call_tool(
         recovery_eligible = True
     else:
         try:
-            downstream_result = await client.session.call_tool(
-                tool_name,
-                arguments=arguments,
-            )
+            downstream_result = await client.session.call_tool(tool_name, **call_kwargs)
         except Exception as exc:
             initial_exc = exc
             recovery_eligible = _is_recovery_eligible_exception(exc)
@@ -709,7 +711,7 @@ async def call_tool(
 
     try:
         retry_result = await asyncio.wait_for(
-            refreshed_client.session.call_tool(tool_name, arguments=arguments),
+            refreshed_client.session.call_tool(tool_name, **call_kwargs),
             timeout=remaining,
         )
     except asyncio.TimeoutError:

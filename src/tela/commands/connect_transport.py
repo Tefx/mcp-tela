@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from tela.shell.result import Result
+from tela.shell.upstream_utils import build_forwarded_meta
 
 
 # @shell_orchestration: bridge payload adaptation is transport glue at the stdio/HTTP boundary.
@@ -34,6 +35,43 @@ def inject_bridge_connection_id(
     enriched_client_info = dict(client_info)
     enriched_client_info["tela_bridge_connection_id"] = connection_id
     enriched_params["clientInfo"] = enriched_client_info
+    enriched_message["params"] = enriched_params
+    return Result(value=json.dumps(enriched_message).encode("utf-8"))
+
+
+# @shell_complexity: tools/call payload rewrite branches on malformed/non-tools/call JSON and non-object _meta.
+def inject_bridge_caller_meta(payload: bytes) -> Result[bytes, str]:
+    """Attach bridge host context to tools/call protocol metadata.
+
+    Invalid or unrelated frames pass through byte-for-byte. Existing caller
+    context and all other protocol metadata retain their upstream values.
+
+    Examples:
+        >>> inject_bridge_caller_meta(b'not json').value
+        b'not json'
+        >>> payload = b'{"method":"tools/call","params":{"name":"echo"}}'
+        >>> result = inject_bridge_caller_meta(payload)
+        >>> "x-tela-caller" in json.loads(result.value)["params"]["_meta"]
+        True
+    """
+    try:
+        message = json.loads(payload)
+    except (TypeError, ValueError):
+        return Result(value=payload)
+    if not isinstance(message, dict) or message.get("method") != "tools/call":
+        return Result(value=payload)
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return Result(value=payload)
+    existing_meta = params.get("_meta")
+    if existing_meta is not None and not isinstance(existing_meta, dict):
+        return Result(value=payload)
+    meta_result = build_forwarded_meta(existing_meta)
+    if meta_result.is_err:
+        return Result(error=meta_result.error)
+    enriched_params = dict(params)
+    enriched_params["_meta"] = meta_result.value
+    enriched_message = dict(message)
     enriched_message["params"] = enriched_params
     return Result(value=json.dumps(enriched_message).encode("utf-8"))
 

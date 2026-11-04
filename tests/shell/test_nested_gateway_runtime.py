@@ -376,7 +376,9 @@ def test_prefixed_non_builtin_call_routes_with_resolved_raw_name(
         server_name: str,
         tool_name: str,
         arguments: dict,
+        meta: dict | None = None,
     ) -> Any:
+        assert isinstance(meta, dict) and "x-tela-caller" in meta
         routed.append((server_name, tool_name, arguments))
         from tela.shell.result import Result
 

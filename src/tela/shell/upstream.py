@@ -69,6 +69,7 @@ from tela.shell.gateway_runtime import (
 )
 from tela.shell.idle_shutdown import get_idle_manager
 from tela.shell.upstream_utils import (
+    build_forwarded_meta,
     enforce_tool_call,
     filter_tools_for_profile,
     strip_meta,
@@ -686,6 +687,7 @@ async def handle_tools_call(
     connection: ConnectionContext,
     tool_name: str,
     arguments: dict,
+    meta: dict[str, object] | None = None,
 ) -> Result[dict, TelaError]:
     """Handle a tools/call request.
 
@@ -706,7 +708,8 @@ async def handle_tools_call(
     Args:
         connection: Active upstream connection context.
         tool_name: Tool to invoke.
-        arguments: Tool arguments (may contain _meta).
+        arguments: Tool arguments (may contain audit-only _meta).
+        meta: MCP request metadata to preserve separately from tool arguments.
 
     Returns:
         Result[dict, TelaError] once implemented.
@@ -863,8 +866,19 @@ async def handle_tools_call(
             )
         )
 
+    forwarded_result = build_forwarded_meta(meta)
+    if forwarded_result.is_err:
+        return Result(
+            error=TelaError(
+                code="INTERNAL_ERROR",
+                message=str(forwarded_result.error),
+            )
+        )
+    assert forwarded_result.value is not None
     increment_tool_calls()
-    call_result = await call_tool(tool.server_name, routing_name, stripped_args)
+    call_result = await call_tool(
+        tool.server_name, routing_name, stripped_args, meta=forwarded_result.value
+    )
     latency_ms = max(0.0, (time.monotonic() - start_time) * 1000.0)
     if call_result.is_err:
         await _audit_tool_call(

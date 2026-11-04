@@ -805,7 +805,9 @@ def _wire_upstream_handlers(upstream_server: FastMCP) -> None:
 
     # @shell_complexity: builtin tool calls follow a different execution path than downstream tools.
     @upstream_server._mcp_server.call_tool(validate_input=False)
-    async def _call_tool(tool_name: str, arguments: object) -> mcp_types.CallToolResult:
+    async def _call_tool(
+        tool_name: str, arguments: object, meta: dict[str, object] | None = None
+    ) -> mcp_types.CallToolResult:
         # Check if this is a builtin tool
         if tool_name in BUILTIN_TOOL_NAMES:
             connection = await _ensure_bound_connection()
@@ -832,7 +834,7 @@ def _wire_upstream_handlers(upstream_server: FastMCP) -> None:
             raise RuntimeError(
                 f"INVALID_TOOL_INPUT: {tool_name} requires an object argument payload"
             )
-        result = await handle_tools_call(connection, tool_name, dict(arguments))
+        result = await handle_tools_call(connection, tool_name, dict(arguments), meta=meta)
         if result.is_err:
             assert result.error is not None
             raise RuntimeError(f"{result.error.code}: {result.error.message}")
@@ -845,13 +847,18 @@ def _wire_upstream_handlers(upstream_server: FastMCP) -> None:
     async def _call_tool_request(
         req: mcp_types.CallToolRequest,
     ) -> mcp_types.ServerResult:
-        """Preserve raw tool arguments before the SDK normalizes ``null`` to ``{}``."""
+        """Preserve raw arguments and protocol metadata before SDK normalization."""
 
+        raw_meta: dict[str, object] | None = (
+            req.params.meta.model_dump(by_alias=True, exclude_unset=True)
+            if req.params.meta is not None
+            else None
+        )
         try:
             return mcp_types.ServerResult(
                 cast(
                     mcp_types.CallToolResult,
-                    await _call_tool(req.params.name, req.params.arguments),
+                    await _call_tool(req.params.name, req.params.arguments, meta=raw_meta),
                 )
             )
         except Exception as exc:

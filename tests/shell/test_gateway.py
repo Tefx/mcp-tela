@@ -993,6 +993,124 @@ def test_fastmcp_tools_call_enforces_and_strips_meta_real_downstream() -> None:
     asyncio.run(_scenario())
 
 
+@pytest.mark.parametrize("real_stdio", [False, True], ids=["unit", "real-stdio"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        {"x-codex-turn-metadata": '{"thread_id":"t1","turn_id":"u1"}'},
+        {"x-codex-turn-metadata": "opaque", "progressToken": 0},
+        {
+            "x-tela-caller": {
+                "tela_pid": 123,
+                "parent_pid": 12,
+                "cwd": "/bridge",
+                "pi_session_id": "bridge-session",
+                "pi_session_file": "/bridge/session.jsonl",
+            }
+        },
+    ],
+)
+def test_tools_call_request_metadata_reaches_downstream(
+    monkeypatch: pytest.MonkeyPatch,
+    real_stdio: bool,
+    metadata: dict | None,
+) -> None:
+    """Protocol metadata survives gateway dispatch, host enrichment and stdio SDK transport."""
+    if metadata is not None and not real_stdio:
+        metadata = {**metadata, "explicit-null": None}
+    monkeypatch.setenv("PI_SESSION_ID", "gateway-session")
+    monkeypatch.setenv("PI_SESSION_FILE", "/gateway/session.jsonl")
+    expected_caller = {
+        "tela_pid": os.getpid(),
+        "parent_pid": os.getppid(),
+        "cwd": os.getcwd(),
+        "pi_session_id": "gateway-session",
+        "pi_session_file": "/gateway/session.jsonl",
+    }
+
+    async def scenario() -> None:
+        tela = TelaConfig(
+            servers={
+                "stdio": ServerConfig(
+                    name="stdio",
+                    command=sys.executable,
+                    args=[
+                        str(
+                            Path(__file__).resolve().parents[1]
+                            / "fixtures"
+                            / "fastmcp_stdio_server.py"
+                        )
+                    ],
+                    default_posture=Posture.READ_ONLY,
+                )
+            },
+            profiles={
+                "dev": ProfileConfig(
+                    name="dev", default=True, capabilities={"stdio": Posture.READ_ONLY}
+                )
+            },
+            auth=AuthConfig(mode=AuthMode.OPEN),
+            resolved_default_profile="dev",
+        )
+        if not real_stdio:
+
+            async def fake_call(server_name, tool_name, arguments, meta=None):
+                if metadata is not None:
+                    assert "explicit-null" in meta and meta["explicit-null"] is None
+                assert (server_name, tool_name, arguments) == (
+                    "stdio",
+                    "inspect_meta",
+                    {},
+                )
+                return Result(
+                    value={"content": [{"type": "text", "text": json.dumps(meta)}]}
+                )
+
+            monkeypatch.setattr("tela.shell.upstream.call_tool", fake_call)
+        config = GatewayStartupConfig(
+            transport=GatewayTransport.STDIO,
+            port=None,
+            auth_mode=AuthMode.OPEN,
+            default_profile="dev",
+        )
+        tool_lists = (
+            None
+            if real_stdio
+            else {"stdio": [{"name": "inspect_meta", "inputSchema": {}}]}
+        )
+        start = await gateway_start(config, tela_config=tela, tool_lists=tool_lists)
+        assert start.is_ok, start.error
+        _setup_test_connection_with_session()
+        try:
+            handler = with_upstream_server(
+                lambda s: s._mcp_server.request_handlers[types.CallToolRequest]
+            ).value
+            params = {
+                "name": "inspect_meta",
+                "arguments": {"_meta": {"trace_id": "audit-only"}},
+            }
+            if metadata is not None:
+                params["_meta"] = metadata
+            response = await handler(
+                types.CallToolRequest.model_validate(
+                    {"method": "tools/call", "params": params}
+                )
+            )
+            assert response.root.isError is False
+            received = json.loads(response.root.content[0].text)
+            expected = dict(metadata or {})
+            expected.setdefault("x-tela-caller", expected_caller)
+            assert received == expected
+            assert "trace_id" not in received
+            if metadata is None or "progressToken" not in metadata:
+                assert "progressToken" not in received
+        finally:
+            await gateway_shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_fastmcp_tools_call_preserves_downstream_application_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1034,8 +1152,10 @@ def test_fastmcp_tools_call_preserves_downstream_application_error(
             connection: ConnectionContext,
             tool_name: str,
             arguments: dict,
+            meta: dict | None = None,
         ) -> Result[dict, object]:
             _ = connection, tool_name, arguments
+            assert meta is None
             return Result(value=payload)
 
         monkeypatch.setattr(

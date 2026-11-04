@@ -50,6 +50,7 @@ from tela.core.classification import (
 )
 from tela.commands.connect_transport import (
     extract_response_messages,
+    inject_bridge_caller_meta,
     inject_bridge_connection_id,
 )
 from tela.commands.bridge_http import BridgeHttpError, BridgeHttpResponse, post_mcp_http
@@ -1059,7 +1060,11 @@ def forward_stdio_http(
         if bridge_payload_result.is_err:
             return Result(error=bridge_payload_result.error)
         assert bridge_payload_result.value is not None
-        message = bridge_payload_result.value
+        caller_payload_result = inject_bridge_caller_meta(bridge_payload_result.value)
+        if caller_payload_result.is_err:
+            return Result(error=caller_payload_result.error)
+        assert caller_payload_result.value is not None
+        message = caller_payload_result.value
         message_method = extract_jsonrpc_method(message)
         if message_method == "initialize":
             initialize_payload = message

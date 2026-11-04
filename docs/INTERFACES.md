@@ -523,6 +523,25 @@ These fields are passed through unmodified from the downstream server and used f
 - Tool display (title)
 - Client-side validation (outputSchema)
 
+#### `tools/call` request metadata
+
+Tela preserves MCP `params._meta` separately from tool `arguments`, including
+opaque extension keys such as `x-codex-turn-metadata` and an explicitly supplied
+`progressToken`. Omitted `progressToken` remains absent.
+
+Every forwarded downstream call carries `params._meta["x-tela-caller"]` unless
+that key was already supplied. Its host context contains `tela_pid`, `parent_pid`,
+and `cwd`, plus `pi_session_id` / `pi_session_file` only when `PI_SESSION_ID` /
+`PI_SESSION_FILE` respectively contain non-empty values. `tela connect` captures
+this context before HTTP forwarding, so a shared gateway daemon preserves the
+bridge process's identity. Direct gateway callers receive the gateway process's
+context. Nested gateways and downstream reconnect retries preserve existing
+caller context and all other request metadata unchanged. These descriptive fields
+are not authentication or authorization claims.
+
+Tool argument `arguments._meta` retains its separate audit-only behavior: Tela
+strips it before downstream invocation and does not merge it into protocol metadata.
+
 ### 7.2.2 `GET /status` Response Schema
 The status endpoint returns a `StatusResponse` containing gateway runtime state. It is read-only: it does not compact or rewrite `client-attachments.json`, start recovery, or mutate connection state. Response fields have the following guarantees:
 
