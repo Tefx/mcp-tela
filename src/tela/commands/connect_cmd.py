@@ -20,11 +20,12 @@ Interrupt semantics and host-facing message-state contracts are declared in
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
-import os
 import uuid
+from pathlib import Path
 
 from tela.core.models import LockfileData
 from tela.commands.connect_bridge import (
@@ -55,6 +56,7 @@ from tela.shell.lockfile import delete_lockfile_if_stale, read_lockfile
 from tela.shell.startup_coordinator import (
     discover_or_autostart as _coordinator_discover_or_autostart,
 )
+from tela.shell.startup_coordinator import resolve_stable_runtime_cwd, validate_config_path_spelling
 
 # Backward-compatible aliases — tests reference these underscore-prefixed names
 # from connect_cmd. They now delegate to connect_bridge.
@@ -145,6 +147,23 @@ def connect_command(
 
     if max_recovery_attempts < 0:
         return Result(error="INVALID_MAX_RECOVERY_ATTEMPTS: must be >= 0")
+
+    if server is None:
+        spelling = validate_config_path_spelling(config_path)
+        if spelling.is_err:
+            return Result(error=spelling.error)
+
+        # Keep a missing relative config eligible for wildcard discovery, but
+        # anchor an existing one before discovery and bridge recovery.
+        try:
+            path = Path(config_path)
+            expanded = path.expanduser()
+            if not expanded.is_absolute() and expanded.exists():
+                config_path = str(expanded.absolute())
+            elif expanded != path:
+                config_path = str(expanded)
+        except (OSError, RuntimeError) as exc:
+            return Result(error=f"CONFIG_PATH_RESOLVE_ERROR: {exc}")
 
     client_kind_result = _resolve_client_kind(cli_client_kind=client_kind)
     if client_kind_result.is_err or client_kind_result.value is None:
@@ -401,13 +420,28 @@ def _autostart_serve(
         validate that the lockfile belongs to the exact process that was started.
     """
 
+    spelling = validate_config_path_spelling(config_path)
+    if spelling.is_err:
+        return Result(error=spelling.error)
+
+    try:
+        path = Path(config_path).expanduser()
+        if not path.is_absolute():
+            path = path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        return Result(error=f"AUTOSTART_FAILED: {exc}")
+
+    stable_cwd = resolve_stable_runtime_cwd()
+    if stable_cwd.value is None:
+        return Result(error=f"AUTOSTART_FAILED: {stable_cwd.error}")
+
     command: list[str] = [
         sys.executable,
         "-m",
         "tela",
         "serve",
         "--config",
-        config_path,
+        str(path),
         "--idle-timeout",
         "300",
     ]
@@ -420,6 +454,7 @@ def _autostart_serve(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            cwd=str(stable_cwd.value),
             start_new_session=True,
         )
     except OSError as exc:

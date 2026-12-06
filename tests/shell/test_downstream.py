@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack
+from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
+from mcp.client.stdio import StdioServerParameters
 
 from tela.core.models import (
     Posture,
@@ -28,6 +31,7 @@ from tela.core.models import (
     TelaConfig,
     ToolOverride,
 )
+from tela.shell import downstream_clients
 from tela.shell.downstream import (
     call_tool,
     connect_all,
@@ -579,6 +583,35 @@ def test_re_enumerate_conflict_rolls_back_previous_registry(
 
 
 # --- Client lifecycle: stdio connection setup ---
+
+
+@pytest.mark.parametrize("unlink_cwd", [False, True], ids=["inherit", "fallback"])
+def test_open_stdio_client_sets_cwd_only_when_unlinked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unlink_cwd: bool
+) -> None:
+    stable_cwd = tmp_path.resolve()
+    cwd = stable_cwd / "cwd"
+    cwd.mkdir()
+    config = ServerConfig(name="local", command="./server", args=["./data"])
+    transport = Mock(side_effect=ConnectionError("stop at SDK boundary"))
+    monkeypatch.setattr(downstream_clients, "stdio_client", transport)
+    monkeypatch.setenv("HOME", str(stable_cwd))
+
+    with monkeypatch.context() as patch:
+        patch.chdir(cwd)
+        if unlink_cwd:
+            cwd.rmdir()
+        result = asyncio.run(downstream_clients._open_stdio_client("local", config))
+
+    assert result.error is not None and "stop at SDK boundary" in result.error
+    transport.assert_called_once_with(
+        StdioServerParameters(
+            command="./server",
+            args=["./data"],
+            env={},
+            cwd=str(stable_cwd) if unlink_cwd else None,
+        )
+    )
 
 
 def test_stdio_config_has_command_args_env(

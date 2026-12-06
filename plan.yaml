@@ -91081,3 +91081,964 @@ phases:
       \ closed by receipt 8 | none |\n| repository-wide regression | full pytest/doctest/invar\
       \ | PROVEN closed by receipts 2-4 | none |\n\nGaps:\n- None. Full-suite blocker\
       \ remediation is independently retested green."
+- id: cwd_resilience
+  name: Unlinked Working Directory Resilience
+  status: done
+  gate: 'All F1-F7 obligations closed across shared mechanisms, CLI/config ingress,
+    runtime I/O guards, docs/INTERFACES.md, and live subprocess smoke tests; full
+    pytest, invar guard (zero new @invar:allow), and shared-surface gates (green +
+    expected-red) pass; independent runtime_verify and gate-reviewer return PASS with
+    Open Problems: none and Residual Risk: none.'
+  depends_on:
+  - ngw.doc_sync_gate
+  steps:
+  - id: cwd_resilience.shared_mechanisms
+    name: Shared Caller Metadata and Runtime CWD Anchor (F1, F2, Docs)
+    status: done
+    description: '```yaml
+
+      step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      ```
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [F1] `src/tela/shell/upstream_utils.py:build_caller_meta, build_forwarded_meta`:
+      `build_forwarded_meta(meta)` shallow-copies `meta` and calls `build_caller_meta()`
+      iff `"x-tela-caller"` is absent (zero `os.getcwd()` syscall when caller context
+      is already present). `build_caller_meta()` returns `Result[dict[str, object],
+      str]` with `tela_pid` (`os.getpid()`) and `parent_pid` (`os.getppid()`) always
+      present, includes `"cwd": os.getcwd()` when observable, omits `"cwd"` on `os.getcwd()`
+      `OSError` (matching `pi_session_id`/`pi_session_file` omission semantics), and
+      never fails `inject_bridge_caller_meta` or `handle_tools_call`.
+
+      - [F2] `src/tela/shell/startup_coordinator.py:resolve_stable_runtime_cwd, _startup_lock_path`:
+      Export `resolve_stable_runtime_cwd() -> Result[Path, str]` selecting the first
+      existing directory from `(Path.home(), Path(tempfile.gettempdir()), Path("/"))`
+      (guarding `OSError`/`RuntimeError` on `Path.home()`). In `_startup_lock_path`,
+      when `Path(requested_config_path).expanduser()` is relative and `.resolve(strict=False)`
+      raises `OSError`, derive the lock-hash key from `<stable_cwd>/<relative_path>`
+      solely for lockfile naming without substituting a config load path.
+
+      - [F7-docs] `docs/INTERFACES.md` (`tools/call` request metadata): Document best-effort
+      `x-tela-caller` observation (`tela_pid`/`parent_pid` always present, `cwd` omitted
+      on `OSError`, `pi_session_id`/`pi_session_file` when non-empty, never failing
+      `tools/call` or terminating `tela connect`).
+
+      - [F7-unit/tracer] `tests/shell/test_call_metadata.py` & `tests/shell/test_connect_cmd.py`:
+      Update `test_caller_meta_reports_host_observation_failure` to verify graceful
+      `"cwd"` omission across `build_caller_meta`, `build_forwarded_meta`, and `inject_bridge_caller_meta`,
+      plus zero-`os.getcwd()` short-circuit when `"x-tela-caller"` exists; retain
+      `test_upstream_metadata_failure_returns_internal_error_without_false_enforcement_denial`;
+      add unstubbed `inject_bridge_caller_meta -> build_forwarded_meta` tracer test
+      under `os.getcwd()` `OSError` and unit tests for `resolve_stable_runtime_cwd`
+      and `_startup_lock_path`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Base commit: `e6fc13fc`. All new Shell helpers must return `Result[T, E]`;
+      add zero new `@invar:allow` hatches (`shell_result` budget is 16/17).
+
+      - Always run `uv run --python 3.12 ...` (host default Python 3.15 cannot build
+      `watchfiles`/`pyo3-ffi`).
+
+
+      Boundary:
+
+      - Owner: `software-engineer`; target: isolated worktree; rollback: git revert.
+
+      - `scope.allowed_paths`: `src/tela/shell/upstream_utils.py`, `src/tela/shell/startup_coordinator.py`,
+      `docs/INTERFACES.md`, `tests/shell/test_call_metadata.py`, `tests/shell/test_connect_cmd.py`.
+
+      - `scope.blocked_paths`: `plan.yaml`, `pyproject.toml`.
+
+
+      Admit:
+
+      - Targeted pytest and `invar guard` on touched modules pass with zero new `@invar:allow`
+      hatches.
+
+
+      Recovery:
+
+      - Fix test or contract failures inside the worktree; escalate on unresolved
+      contract conflict.'
+    verification: uv run --python 3.12 pytest -x tests/shell/test_call_metadata.py
+      tests/shell/test_connect_cmd.py && uv run --python 3.12 invar guard src/tela/shell/upstream_utils.py
+      src/tela/shell/startup_coordinator.py
+    evidence_template: Commit SHA; exact `uv run --python 3.12 pytest` and `invar
+      guard` commands + pass counts; confirm zero new `@invar:allow` hatches; summarize
+      F1, F2, docs/INTERFACES.md, and tracer test outcomes.
+    refs:
+    - src/tela/shell/upstream_utils.py
+    - src/tela/shell/startup_coordinator.py
+    - docs/INTERFACES.md
+    - tests/shell/test_call_metadata.py
+    - tests/shell/test_connect_cmd.py
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-06T03:06:31.842125Z'
+    done_at: '2026-12-06T03:13:13.953719+00:00'
+    evidence: 'Commit 2999bf870f2dcda0e9767b10c826030a0831d086 (ff-merged to main).
+
+      Verification:
+
+      - `uv run --python 3.12 pytest -x tests/shell/test_call_metadata.py tests/shell/test_connect_cmd.py`:
+      81 passed.
+
+      - `uv run --python 3.12 env HOME="$sandbox" pytest`: 1,588 passed (including
+      docs parity tests).
+
+      - `uv run --python 3.12 invar guard src/tela/shell/upstream_utils.py`: passed
+      (0 errors).
+
+      - `uv run --python 3.12 invar guard src/tela/shell/startup_coordinator.py`:
+      passed (0 errors, 1 complexity info).
+
+      - `uv run --python 3.12 invar guard --all`: passed (69 files, 0 errors).
+
+      - Zero new `@invar:allow` hatches added.
+
+
+      Summary:
+
+      - F1: `build_caller_meta()` always populates `tela_pid` and `parent_pid`, omits
+      `cwd` when `os.getcwd()` raises `OSError`, and `build_forwarded_meta(meta)`
+      shallow-copies `meta` and skips `build_caller_meta()` when `"x-tela-caller"`
+      is already present.
+
+      - F2: `resolve_stable_runtime_cwd()` selects the first existing directory from
+      `(Path.home(), Path(tempfile.gettempdir()), Path("/"))` guarding `(OSError,
+      RuntimeError)`, and `_startup_lock_path` uses `<stable_cwd>/<relative_path>`
+      for lockfile hash derivation when relative path resolution raises `OSError`.
+
+      - Docs: Updated `docs/INTERFACES.md` §7.2.2 documenting best-effort `x-tela-caller`
+      observation.
+
+      - Tracer/Unit tests: Verified `inject_bridge_caller_meta -> build_forwarded_meta`
+      under `os.getcwd()` `OSError`, zero-`os.getcwd()` short-circuit, retained `test_upstream_metadata_failure_returns_internal_error_without_false_enforcement_denial`,
+      and added unit tests for `resolve_stable_runtime_cwd` and `_startup_lock_path`.'
+  - id: cwd_resilience.cli_config_ingress
+    name: CLI Autostart Anchor and Config Ingress Normalization (F3, F4)
+    status: done
+    description: '```yaml
+
+      step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      ```
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [F3] `src/tela/commands/connect_cmd.py:_autostart_serve, connect_command`:
+      In `_autostart_serve` (preserving signature `(*, config_path: str, default_profile:
+      str | None) -> Result[int, str]` so `doctor_cmd.py` inherits the fix): (1) expand
+      `~` (`Path(config_path).expanduser()`) and if still relative, resolve against
+      caller `cwd` before changing child `cwd`—failing closed with `Result(error="AUTOSTART_FAILED:
+      ...")` on relative resolution `OSError`, while absolute/`~`-expanded paths succeed
+      even from an unlinked caller `cwd`; (2) pass resolved absolute `--config <path>`
+      and `cwd=str(stable_cwd)` from `resolve_stable_runtime_cwd()` to `subprocess.Popen(...,
+      start_new_session=True)`. In `connect_command` (`server is None`): expand `~`
+      on `config_path`; if relative and existing on disk at entry, capture `os.path.abspath(...)`
+      once for initial discovery and `recovery_config_path`, leaving already-absolute
+      paths un-rewritten (no symlink `.resolve()`) and non-existent relative `"tela.yaml"`
+      unchanged for wildcard lockfile attachment.
+
+      - [F4] `src/tela/shell/config_loader.py:load_config` & `src/tela/commands/serve_cmd.py:serve_command,
+      _run_serve_gateway`: Apply `.expanduser()` to `path` in `load_config` (covering
+      `serve`, `profiles`, `start`). Normalize `Path(config_path).expanduser().resolve(strict=False)`
+      once at `serve_command` ingress (returning `Result(error="CONFIG_PATH_RESOLVE_ERROR:
+      ...")` on `OSError` before startup side effects) and thread that canonical `Path`
+      to `load_config`, `LockfileData.config_path`, and `watch_config_changes`.
+
+      - [F7-unit] `tests/shell/test_connect_cmd.py`, `tests/shell/test_config_loader.py`,
+      `tests/shell/test_serve_cmd.py`: Add unit regressions for `_autostart_serve`
+      `cwd` anchoring, relative/tilde/unlinked-`cwd` resolution order, `connect_command`
+      ingress capture, `load_config` tilde expansion, and `serve_command` ingress
+      canonicalization/failure handling.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Import `resolve_stable_runtime_cwd` from `tela.shell.startup_coordinator`
+      (delivered in `cwd_resilience.shared_mechanisms`).
+
+      - Zero new `@invar:allow` hatches; all new Shell helpers return `Result[T, E]`;
+      always run `uv run --python 3.12 ...`.
+
+
+      Boundary:
+
+      - Owner: `software-engineer`; target: isolated worktree; rollback: git revert.
+
+      - `scope.allowed_paths`: `src/tela/commands/connect_cmd.py`, `src/tela/shell/config_loader.py`,
+      `src/tela/commands/serve_cmd.py`, `tests/shell/test_connect_cmd.py`, `tests/shell/test_config_loader.py`,
+      `tests/shell/test_serve_cmd.py`.
+
+      - `scope.blocked_paths`: `plan.yaml`, `pyproject.toml`.
+
+
+      Admit:
+
+      - Targeted pytest (including `test_adr008_doctor_cli.py`) and `invar guard`
+      on touched modules pass with zero new `@invar:allow` hatches.
+
+
+      Recovery:
+
+      - Fix test or contract failures inside the worktree; escalate on unresolved
+      contract conflict.'
+    verification: uv run --python 3.12 pytest -x tests/shell/test_connect_cmd.py tests/shell/test_config_loader.py
+      tests/shell/test_serve_cmd.py tests/shell/test_adr008_doctor_cli.py && uv run
+      --python 3.12 invar guard src/tela/commands/connect_cmd.py src/tela/shell/config_loader.py
+      src/tela/commands/serve_cmd.py
+    evidence_template: Commit SHA; exact `uv run --python 3.12 pytest` and `invar
+      guard` commands + pass counts; confirm zero new `@invar:allow` hatches; summarize
+      F3 and F4 postconditions and regressions.
+    refs:
+    - src/tela/commands/connect_cmd.py
+    - src/tela/shell/config_loader.py
+    - src/tela/commands/serve_cmd.py
+    - src/tela/shell/startup_coordinator.py
+    - src/tela/commands/doctor_cmd.py
+    - tests/shell/test_connect_cmd.py
+    - tests/shell/test_config_loader.py
+    - tests/shell/test_serve_cmd.py
+    depends_on:
+    - cwd_resilience.shared_mechanisms
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-06T03:13:20.075045Z'
+    done_at: '2026-12-06T03:18:19.492375+00:00'
+    evidence: 'Commit 0240e7ac17c16214bbb9e2f47511228320cf3183 (rebased from 6cc058e7
+      and ff-merged to main).
+
+      Verification (pre-rebase on disjoint files; full suite runs in consolidate):
+
+      - `uv run --python 3.12 pytest -x tests/shell/test_connect_cmd.py tests/shell/test_config_loader.py
+      tests/shell/test_serve_cmd.py tests/shell/test_adr008_doctor_cli.py`: 100 passed
+      (including 14 doctor tests).
+
+      - `uv run --python 3.12 pytest -x tests/shell/test_adr008_connect_survival.py`:
+      4 passed.
+
+      - `uv run --python 3.12 invar guard src/tela/commands/connect_cmd.py`, `src/tela/shell/config_loader.py`,
+      `src/tela/commands/serve_cmd.py`, and `invar guard`: passed with 0 errors.
+
+      - Zero new `@invar:allow` escape hatches.
+
+
+      Summary:
+
+      - F3: `_autostart_serve` expands `~`, resolves relative config paths against
+      caller cwd (failing closed with `AUTOSTART_FAILED` on `OSError`, while allowing
+      absolute/`~` paths from unlinked cwd), passes resolved absolute `--config` and
+      `cwd=str(stable_cwd)` via `resolve_stable_runtime_cwd()`, and preserves signature
+      for `doctor_cmd.py`. `connect_command` expands `~` and captures `os.path.abspath`
+      for existing relative paths while preserving absolute paths and wildcard `"tela.yaml"`
+      attachment.
+
+      - F4: `load_config` applies `.expanduser()` guarded by `(OSError, RuntimeError)`;
+      `serve_command` canonicalizes `Path(config_path).expanduser().resolve(strict=False)`
+      once at ingress (returning `CONFIG_PATH_RESOLVE_ERROR` on failure) and threads
+      it to `load_config`, `LockfileData.config_path`, and `watch_config_changes`.
+
+      - F7-unit: Added regressions for autostart anchoring, connect ingress capture,
+      tilde expansion, and serve ingress symlink canonicalization.'
+  - id: cwd_resilience.runtime_io_guards
+    name: Downstream Stdio CWD Fallback and Audit Init Error Guard (F5, F6)
+    status: done
+    description: '```yaml
+
+      step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      ```
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [F5] `src/tela/shell/downstream_clients.py:_open_stdio_client`: Keep `StdioServerParameters(...,
+      cwd=None)` when `os.getcwd()` succeeds (preserving manual `tela serve` relative-command/arg
+      semantics); when `os.getcwd()` raises `OSError`, obtain `stable_cwd` via `resolve_stable_runtime_cwd()`
+      and set `StdioServerParameters(..., cwd=str(stable_cwd))`.
+
+      - [F6] `src/tela/shell/audit.py:audit_init`: Move `Path(config.output).expanduser()`
+      and `.resolve()` inside `try ... except OSError as e:` so relative `audit.output`
+      under an unlinked `cwd` returns `Result(error=f"AUDIT_INIT_ERROR: ...")` instead
+      of raising an uncaught `FileNotFoundError`.
+
+      - [F7-unit] `tests/shell/test_downstream.py`, `tests/shell/test_audit.py`: Add
+      unit regressions verifying `_open_stdio_client` `cwd=None` vs `cwd=str(stable_cwd)`
+      fallback on `os.getcwd()` `OSError` and `audit_init` returning `Result(error="AUDIT_INIT_ERROR:
+      ...")` on unlinked-`cwd` resolution failure.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Import `resolve_stable_runtime_cwd` from `tela.shell.startup_coordinator`
+      (delivered in `cwd_resilience.shared_mechanisms`).
+
+      - Zero new `@invar:allow` hatches; all new Shell helpers return `Result[T, E]`;
+      always run `uv run --python 3.12 ...`.
+
+
+      Boundary:
+
+      - Owner: `software-engineer`; target: isolated worktree; rollback: git revert.
+
+      - `scope.allowed_paths`: `src/tela/shell/downstream_clients.py`, `src/tela/shell/audit.py`,
+      `tests/shell/test_downstream.py`, `tests/shell/test_audit.py`.
+
+      - `scope.blocked_paths`: `plan.yaml`, `pyproject.toml`.
+
+
+      Admit:
+
+      - Targeted pytest and `invar guard` on touched modules pass with zero new `@invar:allow`
+      hatches.
+
+
+      Recovery:
+
+      - Fix test or contract failures inside the worktree; escalate on unresolved
+      contract conflict.'
+    verification: uv run --python 3.12 pytest -x tests/shell/test_downstream.py tests/shell/test_audit.py
+      && uv run --python 3.12 invar guard src/tela/shell/downstream_clients.py src/tela/shell/audit.py
+    evidence_template: Commit SHA; exact `uv run --python 3.12 pytest` and `invar
+      guard` commands + pass counts; confirm zero new `@invar:allow` hatches; summarize
+      F5 and F6 postconditions and regressions.
+    refs:
+    - src/tela/shell/downstream_clients.py
+    - src/tela/shell/audit.py
+    - src/tela/shell/startup_coordinator.py
+    - tests/shell/test_downstream.py
+    - tests/shell/test_audit.py
+    depends_on:
+    - cwd_resilience.shared_mechanisms
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-06T03:13:20.075599Z'
+    done_at: '2026-12-06T03:16:27.067084+00:00'
+    evidence: 'Commit a6670436d45c60bf0d71996462d3431961c88101 (ff-merged to main).
+
+      Verification:
+
+      - `uv run --python 3.12 pytest -x tests/shell/test_downstream.py tests/shell/test_audit.py`:
+      88 passed.
+
+      - `uv run --python 3.12 pytest -x tests/shell/test_downstream_runtime_connection.py
+      tests/shell/test_connect_cmd.py`: 72 passed.
+
+      - `uv run --python 3.12 invar guard src/tela/shell/downstream_clients.py`: passed
+      (0 errors, 0 warnings).
+
+      - `uv run --python 3.12 invar guard src/tela/shell/audit.py`: passed (0 errors,
+      1 existing dead_export warning on audit_query).
+
+      - `uv run --python 3.12 invar guard --all`: passed (69 files, 0 errors).
+
+      - Zero new `@invar:allow` directives.
+
+
+      Summary:
+
+      - F5: `_open_stdio_client` keeps `StdioServerParameters(..., cwd=None)` when
+      `os.getcwd()` succeeds, and falls back to `cwd=str(stable_cwd)` via `resolve_stable_runtime_cwd()`
+      on `os.getcwd()` `OSError`.
+
+      - F6: `audit_init` moves `Path(config.output).expanduser()` and `.resolve()`
+      inside `try ... except (OSError, RuntimeError)` returning `Result(error="AUDIT_INIT_ERROR:
+      ...")`.
+
+      - F7-unit: Added unlinked-cwd regressions for `_open_stdio_client` and `audit_init`.'
+  - id: cwd_resilience.consolidate
+    name: Live Subprocess Unlinked-CWD Smoke Integration and Consolidation Barrier
+      (F7)
+    status: done
+    description: '```yaml
+
+      step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      ```
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [F7-e2e] `tests/integration/test_end_to_end.py`: Add a hermetic live subprocess
+      integration smoke test (isolated `HOME`/runtime paths, strict `try/finally`
+      process cleanup) reproducing the full unlinked-`cwd` scenario: (1) cold-start
+      `tela serve` via `tela connect --config <cfg>` inside temporary directory `$TMP_WT_1`;
+      (2) close initial bridge and `shutil.rmtree($TMP_WT_1)`; (3) run a second `tela
+      connect` from existing `$PROJECT_DIR` and execute `tools/call` against a real
+      stdio downstream fixture -> assert `isError is False`, downstream receives `x-tela-caller.cwd
+      == str($PROJECT_DIR)` (not `$HOME`), and `audit.jsonl` records `ALLOW`; (4)
+      unlink a live bridge''s own temporary directory mid-session and issue another
+      `tools/call` -> assert bridge stays connected, `tools/call` succeeds, and `x-tela-caller`
+      omits `"cwd"` while preserving `tela_pid` and `parent_pid`.
+
+      - Close any `[DEFER_TO_CONSOLIDATE]` cross-file items from prior waves and verify
+      zero new `@invar:allow` escape hatches across `src/`.
+
+      - Run the full post-convergence consolidation barrier: full `pytest`, full `invar
+      guard`, repo-local shared-surface gates (`green` and `expected-red`), and docs/tests
+      parity check (`docs/INTERFACES.md` vs `tests/shell/test_call_metadata.py`).
+
+
+      Implementation Notes (Non-Binding):
+
+      - Reuse stdio fixture patterns in `tests/fixtures/` or `tests/integration/test_end_to_end.py`
+      so the live smoke test is fast and hermetic without touching the host''s `~/.tela`.
+
+      - Always use `uv run --python 3.12 ...`.
+
+
+      Boundary:
+
+      - Owner: `software-engineer`; target: isolated worktree; rollback: git revert.
+
+      - `scope.allowed_paths`: `tests/integration/test_end_to_end.py`, `tests/fixtures/**`,
+      `src/tela/shell/**`, `src/tela/commands/**`, `docs/INTERFACES.md`, `tests/shell/**`.
+
+      - `scope.blocked_paths`: `plan.yaml`, `pyproject.toml`.
+
+
+      Admit:
+
+      - Live subprocess integration test, full `pytest`, full `invar guard`, and shared-surface
+      gates (`green` + `expected-red`) all pass with zero new `@invar:allow` hatches.
+
+
+      Recovery:
+
+      - Fix regressions or integration seam defects in the worktree; escalate on unresolved
+      blocker.'
+    verification: uv run --python 3.12 pytest && uv run --python 3.12 invar guard
+      && uv run --python 3.12 python scripts/ci/mcp_tela_shared_surface_gate.py green
+      && uv run --python 3.12 python scripts/ci/mcp_tela_shared_surface_gate.py expected-red
+    evidence_template: Commit SHA; live subprocess smoke test output; full `uv run
+      --python 3.12 pytest` pass summary; `uv run --python 3.12 invar guard` summary
+      (confirm 0 new `@invar:allow`); shared-surface gate `green` and `expected-red`
+      outputs; docs/tests parity confirmation.
+    refs:
+    - tests/integration/test_end_to_end.py
+    - tests/fixtures/fastmcp_stdio_server.py
+    - docs/INTERFACES.md
+    - scripts/ci/mcp_tela_shared_surface_gate.py
+    depends_on:
+    - cwd_resilience.cli_config_ingress
+    - cwd_resilience.runtime_io_guards
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-06T03:24:07.706779Z'
+    done_at: '2026-12-06T03:44:50.652991+00:00'
+    evidence: 'Commit f896a22f0ee74bf6ecec460095b2698656296061 (ff-merged to main).
+
+      Closed F7-e2e and all Frozen Finding Ledger items (FL-1..FL-7):
+
+      - FL-1: Extracted shared `resolve_config_path` catching `(OSError, RuntimeError)`
+      in `startup_coordinator.py`, guarded `_requested_config_owner_path` via `path.stat()`
+      + `(OSError, RuntimeError)`, and guarded `_startup_lock_path`.
+
+      - FL-2: Anchored relative config path in `connect_cmd.py` with `expanded.absolute()`
+      (preserving `hop/../tela.yaml` across directory symlinks).
+
+      - FL-3: Pinned `attempt_owner` snapshot in `discover_or_autostart` before startup
+      lock/spawn/validation to prevent symlink-retarget split-brain.
+
+      - FL-4: Moved `audit_init` into `gateway_prepare_startup` before `running =
+      True` and gated `get_lifecycle_status_facts` on `snapshot.running` so `/status`
+      and `/mcp` never report `ready` on `AUDIT_INIT_ERROR`.
+
+      - FL-5: Added directory-locked `delete_lockfile_if_owned` in `lockfile.py` and
+      switched `serve_runtime.py`, `serve_cmd.py`, and `stop_cmd.py` to owner-checked
+      lockfile removal.
+
+      - FL-6: Wrapped `stable_cwd.error` with `DOWNSTREAM_CONNECT_FAILED` envelope
+      in `downstream_clients.py`.
+
+      - FL-7: Renamed `test_caller_meta_omits_cwd_when_unobservable_and_skips_when_present`
+      and documented autostart runtime directory semantics in `docs/INTERFACES.md`.
+
+
+      Consolidation barrier verification (Python 3.12):
+
+      - `test_connect_survives_unlinked_worktree_and_bridge_cwd`: PASSED (3.37s).
+
+      - Full `pytest`: 1,619 passed (143.93s).
+
+      - `invar guard` and `invar guard --all`: PASSED (0 errors, 0 new `@invar:allow`).
+
+      - `scripts/ci/mcp_tela_shared_surface_gate.py green`: 310 passed (27 schema
+      + 59 runtime + 224 contract).
+
+      - `scripts/ci/mcp_tela_shared_surface_gate.py expected-red`: PASSED.
+
+      - Docs/metadata parity: 29 passed.'
+  - id: cwd_resilience.runtime_verify
+    name: Independent Live Daemon and Bridge Runtime Verification
+    status: done
+    description: '```yaml
+
+      step_type: verification
+
+      repo_change_policy: no_repo_change
+
+      ```
+
+
+      Deliver:
+
+      - Independently verify live `tela serve` daemon and `tela connect` bridge behavior
+      under unlinked ephemeral working directories in an isolated out-of-repo sandbox:
+      cold-start via `tela connect --config <cfg>` from `$TMP_WT_1`, terminate initial
+      bridge, `rmtree($TMP_WT_1)`, attach a second `tela connect` from `$PROJECT_DIR`,
+      execute `tools/call` against a real stdio downstream, and confirm `isError is
+      False`, `x-tela-caller.cwd == str($PROJECT_DIR)`, and `audit.jsonl` `ALLOW`;
+      then unlink the live bridge''s own working directory mid-session and confirm
+      `tools/call` still succeeds with `"cwd"` omitted and `tela_pid`/`parent_pid`
+      preserved.
+
+      - Verify the spawned `tela serve` daemon is anchored to a stable runtime directory
+      (not `$TMP_WT_1`), zero orphaned daemon/downstream processes remain after teardown,
+      and observed wire behavior matches `docs/INTERFACES.md`.
+
+      - Emit `verifier.report.v2`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Always use `uv run --python 3.12 ...` and isolate `HOME`/temp directories
+      so no host daemon or `~/.tela` state is disturbed.
+
+
+      Boundary:
+
+      - Owner: `integration-verifier`; read-only on repository (`no_repo_change`);
+      temporary sandbox processes/dirs cleaned in `finally`.
+
+      - `scope.blocked_paths`: `plan.yaml`, `src/**`, `tests/**`, `docs/**`, `pyproject.toml`.
+
+
+      Admit:
+
+      - Live daemon/bridge verification, targeted integration tests, and shared-surface
+      `green` gate pass with zero leaked processes.
+
+
+      Recovery:
+
+      - Report concrete `FAIL` findings with reproduction commands for bounded repair;
+      never modify repository files.'
+    verification: uv run --python 3.12 pytest -x tests/integration/test_end_to_end.py
+      tests/shell/test_call_metadata.py tests/shell/test_connect_cmd.py && uv run
+      --python 3.12 python scripts/ci/mcp_tela_shared_surface_gate.py green
+    evidence_template: '`verifier.report.v2` containing live daemon/bridge commands,
+      observed `x-tela-caller` payloads before/after bridge `cwd` unlink, `audit.jsonl`
+      `ALLOW` evidence, teardown check, and PASS/FAIL verdict.'
+    refs:
+    - tests/integration/test_end_to_end.py
+    - docs/INTERFACES.md
+    - scripts/ci/mcp_tela_shared_surface_gate.py
+    depends_on:
+    - cwd_resilience.consolidate
+    agent: integration-verifier
+    claimed_by: integration-verifier
+    claimed_at: '2026-12-06T03:45:00.752250Z'
+    done_at: '2026-12-06T03:54:03.341574+00:00'
+    evidence: 'verifier.report.v2 validated (valid:true, binding_checked:true, evidence_disposition:POSITIVE_EVIDENCE)
+      for git:1745261d5bf91d163827ff4e747387bff7015380.
+
+      Live sandbox probe (/private/tmp/tela-runtime-probe.P9anhj, cleaned up with
+      zero remaining processes/lockfile):
+
+      - Cold-start `tela connect --config ../runtime/gateway-alias.yaml` from `$TMP_WT_1`
+      spawned daemon PID 77256; `lsof` confirmed daemon cwd was isolated `$HOME` (not
+      `$TMP_WT_1`).
+
+      - After removing `$TMP_WT_1`, second `tela connect` from `$PROJECT_DIR` returned
+      `isError: false` and forwarded `x-tela-caller` `{tela_pid: 77269, parent_pid:
+      77242, cwd: ".../PROJECT_DIR"}`.
+
+      - Same live bridge before/after `LIVE_BRIDGE_CWD` unlink returned `isError:
+      false` with `{tela_pid: 77273, parent_pid: 77242, cwd: ".../LIVE_BRIDGE_CWD"}`
+      before unlink and `{tela_pid: 77273, parent_pid: 77242}` (cwd omitted) after
+      unlink.
+
+      - `audit.jsonl` recorded `allow` verdicts for all 3 `inspect_meta` calls.
+
+      - Real stdio cwd fallback confirmed FastMCP fixture inherited cwd normally and
+      fell back to `$HOME` on `getcwd` errno 2.
+
+      Targeted checks: `pytest -x tests/integration/test_end_to_end.py tests/shell/test_call_metadata.py
+      tests/shell/test_connect_cmd.py` (112 passed), focused config/serve/audit regressions
+      (10 passed), `scripts/ci/mcp_tela_shared_surface_gate.py green` (310 passed:
+      27/59/224). All F1-F7 requirements PROVEN.'
+  - id: cwd_resilience.gate
+    name: 'Final Acceptance Gate: Unlinked Working Directory Resilience'
+    status: done
+    description: '```yaml
+
+      step_type: gate
+
+      repo_change_policy: no_repo_change
+
+      ```
+
+
+      Deliver:
+
+      - Audit `git diff e6fc13fc..HEAD` against every `[F1]-[F7]` obligation in the
+      converged ledger and `CLAUDE.md` Shared Contract Discipline (no local redefinition
+      of shared fields, no compatibility aliases, uniform enforcement across builtin/downstream/bridge/HTTP
+      paths, preserved audit semantics).
+
+      - Verify zero new `@invar:allow` escape hatches in `src/` (`shell_result` remains
+      <= 16/17) and confirm all new Shell helpers return `Result[T, E]`.
+
+      - Verify consolidation barrier evidence (`uv run --python 3.12 pytest`, `uv
+      run --python 3.12 invar guard`, `scripts/ci/mcp_tela_shared_surface_gate.py
+      green` & `expected-red`), docs/tests parity (`docs/INTERFACES.md`), and `cwd_resilience.runtime_verify`
+      (`verifier.report.v2`); reuse valid consolidation outputs if tree is unchanged.
+
+      - Emit `gate.report.v2`. Never return `PASS` with `Open Problems` or `Residual
+      Risk` other than `none`.
+
+
+      Boundary:
+
+      - Owner: `gate-reviewer`; read-only acceptance review (`no_repo_change`).
+
+      - `scope.blocked_paths`: `plan.yaml`, `src/**`, `tests/**`, `docs/**`, `pyproject.toml`.
+
+
+      Admit:
+
+      - Complete `[F1]-[F7]` traceability, clean `invar guard` with zero new escape
+      hatches, verified consolidation and live runtime proof, `Open Problems: none`,
+      `Residual Risk: none`.
+
+
+      Recovery:
+
+      - Emit `FAIL` with file-anchored remediation obligations if any invariant, contract,
+      or proof is incomplete.'
+    verification: git diff --stat e6fc13fc..HEAD && uv run --python 3.12 invar guard
+    evidence_template: '`gate.report.v2` with F1-F7 traceability matrix, `@invar:allow`
+      budget confirmation (0 new hatches), consolidation and `runtime_verify` evidence
+      review, `Open Problems: none`, `Residual Risk: none`, and PASS/FAIL verdict.'
+    refs:
+    - src/tela/shell/upstream_utils.py
+    - src/tela/shell/startup_coordinator.py
+    - src/tela/commands/connect_cmd.py
+    - src/tela/shell/config_loader.py
+    - src/tela/commands/serve_cmd.py
+    - src/tela/shell/downstream_clients.py
+    - src/tela/shell/audit.py
+    - docs/INTERFACES.md
+    depends_on:
+    - cwd_resilience.runtime_verify
+    - cwd_resilience.gate_repair_2
+    agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-06T04:26:40.755225Z'
+    done_at: '2026-12-06T04:28:55.542234+00:00'
+    evidence: 'PASS — cwd_resilience.gate (PHASE_GATE, DELTA) at ef8f4c70ed404e18c40de1c4f964edebc3156a08.
+
+      Validated gate.report.v2 at /tmp/tela-cwd-resilience-gate-delta2-report.json
+      against /tmp/tela-cwd-resilience-gate-delta2-binding.json:
+
+      {"valid":true,"binding_checked":true,"kind":"gate","schema_version":"gate.report.v2","evidence_disposition":"POSITIVE_GATE_EVIDENCE","errors":[]}
+
+
+      F1-F7 Traceability Matrix:
+
+      - F1: PROVEN — unavailable CWD omitted from caller metadata without failing
+      call; supplied x-tela-caller preserved.
+
+      - F2: PROVEN — stable runtime CWD selected and used only as hash-key fallback
+      for relative startup-lock resolution failure.
+
+      - F3: PROVEN — GA-1 closed; matching aliases, hop/../tela.yaml, tilde ingress,
+      and missing relative tela.yaml wildcard discovery work cleanly.
+
+      - F4: PROVEN — GA-2.1 closed; tela serve and tela connect reject tela.yaml/.,
+      tela.yaml/, missing.yaml/, and missing.yaml/. with CONFIG_PATH_RESOLVE_ERROR
+      before lockfile publication or daemon attachment; plain missing serve config
+      returns CONFIG_FILE_MISSING.
+
+      - F5: PROVEN — retained runtime evidence confirms normal stdio CWD inheritance
+      and stable fallback when CWD is unavailable.
+
+      - F6: PROVEN — retained runtime evidence confirms AUDIT_INIT_ERROR fails closed
+      without publishing readiness.
+
+      - F7: PROVEN — live CLI/MCP smoke tests, independent runtime_verify (1745261d),
+      and docs/tests parity passed.
+
+
+      Verification summary:
+
+      - Gate reviewer independent run (ef8f4c70): 181 targeted tests passed; 12 cold
+      serve rejections without publication + 12 warm connect rejections without attachment;
+      invar guard --all checked 69 files with 0 errors and 0 new @invar:allow directives
+      (shell_result 15/17).
+
+      - Repair commit (6c07dc49, differing only in plan.yaml): 1,654 full pytest passed,
+      310 shared-surface green gate tests passed.
+
+      - Open Problems: none
+
+      - Residual Risk: none'
+  - id: cwd_resilience.gate_repair_1
+    name: 'Gate Repair: Published Lockfile Owner Identity and Traversal Guard (GA-1,
+      GA-2)'
+    status: done
+    description: '```yaml
+
+      step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      ```
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [GA-1] `src/tela/shell/startup_coordinator.py:_lockfile_owned_by_config`:
+      Treat published `LockfileData.config_path` as its canonical owner identity (expanding/normalizing
+      without symlink `.resolve()` re-interpretation) across immediate discovery,
+      leader recheck, spawned-PID validation, follower wait, and bridge recovery so
+      later symlink replacement (`a.yaml -> b.yaml`) cannot recast a running `a.yaml`
+      daemon as owning `b.yaml`, while preserving matching aliases and genuinely missing
+      relative wildcard discovery.
+
+      - [GA-2] `src/tela/shell/startup_coordinator.py:resolve_config_path, _requested_config_owner_path,
+      _startup_lock_path` & `src/tela/commands/serve_cmd.py:serve_command`: Reject
+      non-directory and broken-parent path traversals (`ENOTDIR`, `ELOOP`, and `..`
+      across missing or non-directory parents such as `not-a-directory/../tela.yaml`
+      or `missing_dir/../tela.yaml`) with `CONFIG_PATH_RESOLVE_ERROR` before config
+      loading, HTTP bind, or lockfile publication, and never treat `NotADirectoryError`
+      as wildcard `None` in `_requested_config_owner_path`; preserve valid symlink+`..`
+      traversal (`hop/../tela.yaml`), tilde ingress, canonical watcher handoff, and
+      genuinely missing relative wildcard discovery.
+
+      - [Tests] `tests/shell/test_connect_cmd.py`, `tests/shell/test_serve_cmd.py`,
+      `tests/integration/test_end_to_end.py`: Add unstubbed unit and live/CLI regression
+      tests proving GA-1 (live symlink replacement `a.yaml -> b.yaml` does not attach
+      `tela connect --config b.yaml` to `a.yaml`''s daemon across discovery/recovery
+      paths, while matching aliases and missing relative wildcard discovery remain
+      intact) and GA-2 (non-directory/missing-parent `..` and `ELOOP` paths fail closed
+      with `CONFIG_PATH_RESOLVE_ERROR` in `serve` and `connect`, while valid symlink+`..`,
+      tilde ingress, watcher handoff, and relative wildcard discovery succeed).
+
+
+      Implementation Notes (Non-Binding):
+
+      - Zero new `@invar:allow` escape hatches across `src/` (`shell_result` budget
+      remains <= 16/17); all new Shell helpers must return `Result[T, E]`.
+
+      - Always run Python 3.12 (`uv run --python 3.12 ...`).
+
+      - Preserve `CLAUDE.md` Shared Contract Discipline (no local field redefinition,
+      no compatibility aliases, uniform enforcement across builtin/downstream/bridge/HTTP
+      paths).
+
+
+      Boundary:
+
+      - Owner: `software-engineer`; target: isolated worktree; rollback: git revert.
+
+      - `scope.allowed_paths`: `src/tela/shell/startup_coordinator.py`, `src/tela/commands/serve_cmd.py`,
+      `tests/shell/test_connect_cmd.py`, `tests/shell/test_serve_cmd.py`, `tests/integration/test_end_to_end.py`.
+
+      - `scope.blocked_paths`: `plan.yaml`, `pyproject.toml`.
+
+
+      Admit:
+
+      - Targeted and full pytest, `invar guard --all` (zero new `@invar:allow` hatches),
+      and `scripts/ci/mcp_tela_shared_surface_gate.py green` pass.
+
+
+      Recovery:
+
+      - Fix test or contract failures inside the worktree; escalate on unresolved
+      contract conflict.'
+    verification: uv run --python 3.12 pytest -x tests/shell/test_connect_cmd.py tests/shell/test_serve_cmd.py
+      tests/integration/test_end_to_end.py && uv run --python 3.12 pytest && uv run
+      --python 3.12 invar guard --all && uv run --python 3.12 python scripts/ci/mcp_tela_shared_surface_gate.py
+      green
+    refs:
+    - src/tela/shell/startup_coordinator.py
+    - src/tela/commands/serve_cmd.py
+    - tests/shell/test_connect_cmd.py
+    - tests/shell/test_serve_cmd.py
+    - tests/integration/test_end_to_end.py
+    depends_on:
+    - cwd_resilience.consolidate
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-06T04:01:57.417828Z'
+    done_at: '2026-12-06T04:14:59.174358+00:00'
+    evidence: 'Commit 1d6c413dbe1c3ddf478fba0a1dfef41d5e7013b2 (ff-merged to main).
+
+      Closed GA-1 and GA-2:
+
+      - GA-1: Consolidated path/ownership resolution into `resolve_config_path` in
+      `src/tela/shell/startup_coordinator.py` and compared resolved request `owner_path`
+      directly against published `LockfileData.config_path` without symlink re-resolution.
+      Live E2E regression `test_connect_does_not_recast_a_running_daemons_config_owner`
+      verified `a.yaml -> b.yaml` replacement routes `tela connect --config b.yaml`
+      to `bravo` rather than `a.yaml`''s `alpha` daemon while matching aliases (`link.yaml`,
+      `hop/../a.yaml`, `~/hop/../a.yaml`) and wildcard `tela.yaml` still attach.
+
+      - GA-2: Added native `stat()` + `..` prefix `stat()` validation in `resolve_config_path`
+      before `resolve(strict=True)` / `absolute()`, rejecting `ENOTDIR`, `ELOOP`,
+      and `..` across missing/non-directory parents with `CONFIG_PATH_RESOLVE_ERROR`
+      in both `serve` and `connect` (`test_remote_cli_rejects_invalid_parent_traversal`
+      + unit regressions).
+
+
+      Verification (Python 3.12.15):
+
+      - Focused pytest: 119 passed (17.20s).
+
+      - Full pytest: 1,637 passed (148.77s).
+
+      - `invar guard` (`startup_coordinator.py`, `serve_cmd.py`, `--all`): 69 files,
+      0 errors, 0 new `@invar:allow` hatches (`shell_result` 15/17).
+
+      - `scripts/ci/mcp_tela_shared_surface_gate.py green`: 310 passed (27 + 59 +
+      224).'
+  - id: cwd_resilience.gate_repair_2
+    name: 'Gate Repair 2: Reject Trailing Directory Spellings Before Path Normalization
+      (GA-2.1)'
+    status: done
+    description: '```yaml
+
+      step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      ```
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [GA-2.1] `src/tela/shell/startup_coordinator.py:resolve_config_path` & `src/tela/commands/connect_cmd.py:connect_command`:
+      Validate the original un-normalized path spelling (after `~` expansion) before
+      `pathlib.Path(...)` strips trailing `/` or `/.`, rejecting trailing directory
+      spellings (`tela.yaml/`, `tela.yaml/.`, `missing.yaml/`, `missing.yaml/.`) with
+      `CONFIG_PATH_RESOLVE_ERROR` before config loading, lockfile publication, or
+      daemon discovery/attachment.
+
+      - [GA-2.1 Compatibility] Preserve symlink-preserving `recovery_config_path`
+      for `link.yaml` / `hop/../tela.yaml`, tilde ingress, `~unknownuser` `RuntimeError`
+      handling, `ELOOP`, `not-a-directory/../tela.yaml`, `missing_dir/../tela.yaml`,
+      `CONFIG_FILE_MISSING` for missing leaf `missing.yaml`, and missing relative
+      wildcard `tela.yaml` discovery.
+
+      - [Tests] `tests/shell/test_connect_cmd.py`, `tests/shell/test_serve_cmd.py`,
+      `tests/integration/test_end_to_end.py`: Add unit and live CLI regression tests
+      proving `tela serve` and `tela connect` reject `tela.yaml/.`, `tela.yaml/`,
+      `missing.yaml/`, and `missing.yaml/.` with `CONFIG_PATH_RESOLVE_ERROR` without
+      publishing a lockfile or attaching to a running daemon.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Inspect sibling raw-path ingress in `src/tela/shell/startup_coordinator.py:_startup_lock_path`
+      alongside `resolve_config_path` and `connect_cmd.py:connect_command` so no path
+      normalization drops trailing `/` or `/.` prior to validation.
+
+      - Keep zero new `@invar:allow` escape hatches across `src/` (`shell_result`
+      <= 16/17); all new Shell helpers must return `Result[T, E]`.
+
+      - Run all verification commands under Python 3.12 (`uv run --python 3.12 ...`).
+
+
+      Boundary:
+
+      - Owner: `software-engineer`; target: isolated worktree; rollback: git revert.
+
+      - `scope.allowed_paths`: `src/tela/shell/startup_coordinator.py`, `src/tela/commands/connect_cmd.py`,
+      `tests/shell/test_connect_cmd.py`, `tests/shell/test_serve_cmd.py`, `tests/integration/test_end_to_end.py`.
+
+      - `scope.blocked_paths`: `plan.yaml`, `pyproject.toml`.
+
+
+      Admit:
+
+      - Targeted and full pytest, `invar guard --all` (zero new `@invar:allow` hatches),
+      and `scripts/ci/mcp_tela_shared_surface_gate.py green` pass under Python 3.12.
+
+
+      Recovery:
+
+      - Fix test or contract failures inside the worktree; escalate on unresolved
+      contract conflict.'
+    verification: uv run --python 3.12 pytest -x tests/shell/test_connect_cmd.py tests/shell/test_serve_cmd.py
+      tests/integration/test_end_to_end.py && uv run --python 3.12 pytest && uv run
+      --python 3.12 invar guard --all && uv run --python 3.12 python scripts/ci/mcp_tela_shared_surface_gate.py
+      green
+    refs:
+    - src/tela/shell/startup_coordinator.py
+    - src/tela/commands/connect_cmd.py
+    - tests/shell/test_connect_cmd.py
+    - tests/shell/test_serve_cmd.py
+    - tests/integration/test_end_to_end.py
+    depends_on:
+    - cwd_resilience.gate_repair_1
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-06T04:19:10.180405Z'
+    done_at: '2026-12-06T04:26:33.149985+00:00'
+    evidence: 'Commit 6c07dc4942f501b8289547bb38eb1966c0bad841 (ff-merged to main).
+
+      Closed GA-2.1:
+
+      - Added `validate_config_path_spelling` in `src/tela/shell/startup_coordinator.py`
+      and wired it at `resolve_config_path`, `_startup_lock_path`, `connect_command`,
+      and `_autostart_serve` before `pathlib.Path(...)` strips trailing `/` or `/.`.
+
+      - Verified `tela serve` and `tela connect` reject `tela.yaml/.`, `tela.yaml/`,
+      `missing.yaml/`, and `missing.yaml/.` with `CONFIG_PATH_RESOLVE_ERROR` without
+      publishing a lockfile or attaching to a running daemon while preserving all
+      valid aliases, traversals, tilde paths, and missing-relative wildcard discovery.
+
+
+      Verification (Python 3.12.15):
+
+      - Pre-fix regression: 17 failed, 7 passed.
+
+      - Targeted `pytest -x`: 136 passed (21.01s).
+
+      - Full `pytest`: 1,654 passed (167.27s).
+
+      - `invar guard` (`startup_coordinator.py`, `connect_cmd.py`, `--all`): 69 files,
+      0 errors, 0 new `@invar:allow` hatches (`shell_result` 15/17).
+
+      - `scripts/ci/mcp_tela_shared_surface_gate.py green`: 310 passed (27 schema
+      + 59 runtime + 224 contract).'

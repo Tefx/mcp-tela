@@ -216,9 +216,12 @@ async def audit_init(config: "AuditConfig") -> Result[None, str]:
     global _audit_log_path
 
     async with _audit_lock:
-        expanded = Path(config.output).expanduser()
-        if not expanded.is_absolute():
-            expanded = expanded.resolve()
+        try:
+            expanded = Path(config.output).expanduser()
+            if not expanded.is_absolute():
+                expanded = expanded.resolve()
+        except (OSError, RuntimeError) as e:
+            return Result(error=f"AUDIT_INIT_ERROR: cannot resolve output path: {e}")
 
         try:
             expanded.parent.mkdir(parents=True, exist_ok=True)

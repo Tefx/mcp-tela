@@ -43,7 +43,11 @@ def load_config(
         None. All failures are represented as `Result(..., error=...)`.
     """
 
-    config_path = path if path is not None else Path("tela.yaml")
+    try:
+        config_path = path.expanduser() if path is not None else Path("tela.yaml")
+    except (OSError, RuntimeError) as exc:
+        return Result(error=f"CONFIG_PATH_RESOLVE_ERROR: {exc}")
+
     try:
         raw_text = config_path.read_text(encoding="utf-8")
     except FileNotFoundError:

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import signal
+from pathlib import Path
 
 import pytest
 
 from tela.cli import main
 from tela.commands.stop_cmd import stop_command
 from tela.core.models import LockfileData
+from tela.shell import lockfile
 from tela.shell.result import Result
 
 
@@ -84,47 +86,43 @@ def test_cli_stop_no_running_server_has_stable_exit_code(
     assert "usage: tela" not in captured.out
 
 
+@pytest.mark.parametrize("replace_owner", [False, True])
 def test_stop_command_sends_sigterm(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, replace_owner: bool,
 ) -> None:
-    """Stop must send SIGTERM, wait for exit, and clean lockfile."""
-
+    """Stop waits for the signaled PID and preserves any replacement lockfile."""
     observed: list[tuple[int, int]] = []
-    delete_calls: list[bool] = []
     probe_results = iter([None, ProcessLookupError()])
+    path = tmp_path / "gateway.lock"
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", path)
+    data = LockfileData(
+        pid=43210, host="127.0.0.1", port=8080, token="token",
+        started_at="2026-04-05T00:00:00Z", config_path="/tmp/tela.yaml", version="0.1.0",
+    )
+    replacement = data.model_copy(update={"pid": 43211})
+    assert lockfile.write_lockfile(data).is_ok
+    monkeypatch.setattr("tela.commands.stop_cmd.read_lockfile", lambda: Result(value=data))
 
-    monkeypatch.setattr(
-        "tela.commands.stop_cmd.read_lockfile",
-        lambda: Result(
-            value=LockfileData(
-                pid=43210,
-                host="127.0.0.1",
-                port=8080,
-                token="token",
-                started_at="2026-04-05T00:00:00Z",
-                config_path="/tmp/tela.yaml",
-                version="0.1.0",
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        "tela.commands.stop_cmd.os.kill",
-        lambda pid, sig: (
-            observed.append((pid, sig)),
-            None if sig == signal.SIGTERM else _raise_if_needed(next(probe_results)),
-        ),
-    )
-    monkeypatch.setattr(
-        "tela.commands.stop_cmd.delete_lockfile",
-        lambda: delete_calls.append(True) or Result(value=None),
-    )
+    def signal_process(pid: int, sig: int) -> None:
+        observed.append((pid, sig))
+        if sig == signal.SIGTERM:
+            if replace_owner:
+                assert lockfile.write_lockfile(replacement).is_ok
+        else:
+            _raise_if_needed(next(probe_results))
+
+    monkeypatch.setattr("tela.commands.stop_cmd.os.kill", signal_process)
     monkeypatch.setattr("tela.commands.stop_cmd.time.sleep", lambda _seconds: None)
 
     result = stop_command()
 
     assert result.is_ok
     assert observed == [(43210, signal.SIGTERM), (43210, 0), (43210, 0)]
-    assert delete_calls == [True]
+    if replace_owner:
+        assert LockfileData.model_validate_json(path.read_bytes()) == replacement
+    else:
+        assert not path.exists()
     assert (
         "stop confirmed: tela server pid 43210 exited and lockfile cleaned"
         in capsys.readouterr().out
@@ -166,7 +164,7 @@ def test_stop_command_treats_zombie_as_exited(
 ) -> None:
     """Zombie process state must count as exited for stop cleanup."""
 
-    delete_calls: list[bool] = []
+    delete_calls: list[int] = []
 
     monkeypatch.setattr(
         "tela.commands.stop_cmd.read_lockfile",
@@ -185,14 +183,14 @@ def test_stop_command_treats_zombie_as_exited(
     monkeypatch.setattr("tela.commands.stop_cmd.os.kill", lambda _pid, _sig: None)
     monkeypatch.setattr("tela.commands.stop_cmd._is_zombie_process", lambda _pid: True)
     monkeypatch.setattr(
-        "tela.commands.stop_cmd.delete_lockfile",
-        lambda: delete_calls.append(True) or Result(value=None),
+        "tela.commands.stop_cmd.delete_lockfile_if_owned",
+        lambda pid: delete_calls.append(pid) or Result(value=True),
     )
 
     result = stop_command()
 
     assert result.is_ok
-    assert delete_calls == [True]
+    assert delete_calls == [43210]
     assert (
         "stop confirmed: tela server pid 43210 exited and lockfile cleaned"
         in capsys.readouterr().out

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import hashlib
 import io
 import json
 import os
+import sys
+import tempfile
+from types import SimpleNamespace
 from urllib import error as urllib_error
 from pathlib import Path
 
@@ -266,6 +270,302 @@ def test_wait_for_live_lockfile_does_not_delete_fresh_lockfile_after_stale_read(
     assert path.exists()
 
 
+@pytest.mark.parametrize(
+    ("path_kind", "unlinked_cwd"),
+    [("relative", False), ("relative", True), ("absolute", True), ("tilde", True)],
+)
+def test_autostart_serve_anchors_child_cwd_and_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    path_kind: str,
+    unlinked_cwd: bool,
+) -> None:
+    home = tmp_path.resolve()
+    caller_cwd = home / "caller"
+    caller_cwd.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    expected_config = (caller_cwd if path_kind == "relative" else home) / "tela.yaml"
+    raw_config = {
+        "relative": "tela.yaml",
+        "absolute": str(expected_config),
+        "tilde": "~/tela.yaml",
+    }[path_kind]
+    spawned: list[list[str]] = []
+
+    def fake_popen(
+        command: list[str], *, cwd: str, start_new_session: bool, **kwargs: object
+    ) -> SimpleNamespace:
+        assert command == [
+            sys.executable,
+            "-m",
+            "tela",
+            "serve",
+            "--config",
+            str(expected_config),
+            "--idle-timeout",
+            "300",
+            "--default-profile",
+            "dev",
+        ]
+        assert cwd == str(home)
+        assert start_new_session is True
+        spawned.append(command)
+        return SimpleNamespace(pid=42000)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(connect_cmd.subprocess, "Popen", fake_popen)
+        patch.chdir(caller_cwd)
+        if unlinked_cwd:
+            caller_cwd.rmdir()
+        result = connect_cmd._autostart_serve(config_path=raw_config, default_profile="dev")
+
+    if path_kind == "relative" and unlinked_cwd:
+        assert result.error is not None and result.error.startswith("AUTOSTART_FAILED:")
+        assert not spawned
+    else:
+        assert result == Result(value=42000)
+        assert len(spawned) == 1
+
+
+def test_autostart_serve_rejects_unexpandable_home(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        connect_cmd.subprocess, "Popen", lambda *a, **kw: pytest.fail("spawned child")
+    )
+    result = connect_cmd._autostart_serve(
+        config_path="~tela-test-nonexistent-user/tela.yaml", default_profile=None
+    )
+    assert result.error is not None and result.error.startswith("AUTOSTART_FAILED:")
+
+
+@pytest.mark.parametrize("leaf", ["tela.yaml", "missing.yaml"])
+@pytest.mark.parametrize("suffix", ["/", "/."])
+@pytest.mark.parametrize("prefix", ["", "~/"])
+def test_connect_rejects_directory_spelling_before_discovery_or_autostart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, leaf: str, suffix: str, prefix: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "tela.yaml").touch()
+    monkeypatch.setattr(
+        connect_cmd, "read_lockfile", lambda: pytest.fail("read the daemon lockfile")
+    )
+    monkeypatch.setattr(
+        connect_cmd.subprocess, "Popen", lambda *a, **kw: pytest.fail("spawned child")
+    )
+    raw_path = f"{prefix}{leaf}{suffix}"
+    for result in (
+        connect_cmd.connect_command(config_path=raw_path),
+        startup_coordinator._startup_lock_path(raw_path),
+        startup_coordinator._startup_lock_path(raw_path, owner_path=str(tmp_path / "tela.yaml")),
+        connect_cmd._autostart_serve(config_path=raw_path, default_profile=None),
+    ):
+        assert result.error is not None and result.error.startswith("CONFIG_PATH_RESOLVE_ERROR:")
+
+
+@pytest.mark.parametrize("invalid_path", ["unknown_user", "absolute_loop", "relative_loop"])
+@pytest.mark.parametrize("live_lockfile", [False, True])
+def test_discovery_rejects_unresolvable_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, invalid_path: str, live_lockfile: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    loop = tmp_path / "loop.yaml"
+    loop.symlink_to(loop.name)
+    raw_path = {
+        "unknown_user": "~tela-test-nonexistent-user/tela.yaml",
+        "absolute_loop": str(loop),
+        "relative_loop": loop.name,
+    }[invalid_path]
+    data = LockfileData(
+        pid=os.getpid(), host="127.0.0.1", port=49152, token="test-token",
+        started_at="2026-03-22T10:00:00Z", config_path=str(tmp_path / "tela.yaml"),
+        version="0.1.0",
+    )
+    monkeypatch.setattr(
+        connect_cmd, "read_lockfile",
+        lambda: Result(value=data) if live_lockfile else Result(error="missing"),
+    )
+    monkeypatch.setattr(startup_coordinator, "STARTUP_LOCK_DIR", tmp_path / "locks")
+    monkeypatch.setattr(
+        connect_cmd, "_autostart_serve", lambda **kw: pytest.fail("spawned child")
+    )
+
+    result = connect_cmd._discover_or_autostart(config_path=raw_path, default_profile=None)
+
+    assert result.error is not None and result.error.startswith("CONFIG_PATH_RESOLVE_ERROR:")
+
+
+@pytest.mark.parametrize("prefix", ["not-a-directory", "missing_dir"])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_discovery_rejects_invalid_parent_traversal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prefix: str, absolute: bool
+) -> None:
+    root = tmp_path.resolve()
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", root / "gateway.lock")
+    (root / "not-a-directory").touch()
+    config = root / "tela.yaml"
+    config.touch()
+    published = LockfileData(
+        pid=os.getpid(), host="127.0.0.1", port=49152, token="test-token",
+        started_at="2026-03-22T10:00:00Z", config_path=str(config), version="0.1.0",
+    )
+    assert lockfile.write_lockfile(published).is_ok
+    raw_path = Path(prefix) / ".." / config.name
+    if absolute:
+        raw_path = root / raw_path
+
+    result = connect_cmd._discover_or_autostart(config_path=str(raw_path), default_profile=None)
+    lock_result = startup_coordinator._startup_lock_path(str(raw_path))
+
+    assert result.error is not None and result.error.startswith("CONFIG_PATH_RESOLVE_ERROR:")
+    assert lock_result.error is not None and lock_result.error.startswith("CONFIG_PATH_RESOLVE_ERROR:")
+    assert lockfile.read_lockfile().value == published
+
+
+@pytest.mark.parametrize("publication", ["captured", "retargeted", "stale_alias"])
+def test_autostart_checks_owner_snapshotted_before_symlink_retarget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, publication: str
+) -> None:
+    first = tmp_path.resolve() / "first.yaml"
+    second = first.with_name("second.yaml")
+    first.touch()
+    second.touch()
+    link = first.with_name("link.yaml")
+    link.symlink_to(first)
+    lock_dir = tmp_path / "locks"
+    monkeypatch.setattr(startup_coordinator, "STARTUP_LOCK_DIR", lock_dir)
+    first_lock = startup_coordinator._startup_lock_path(str(first)).value
+    published = LockfileData(
+        pid=42000, host="127.0.0.1", port=49152, token="test-token",
+        started_at="2026-03-22T10:00:00Z",
+        config_path=str(first if publication == "captured" else second), version="0.1.0",
+    )
+    launched: list[str] = []
+
+    def autostart(path: str, profile: str | None) -> Result[int, str]:
+        launched.append(path)
+        link.unlink()
+        link.symlink_to(second)
+        if publication == "stale_alias" and not second.is_symlink():
+            # The reported owner predates this retarget. Even the expected
+            # spawned PID cannot make second's publication match first.
+            second.unlink()
+            second.symlink_to(first)
+        return Result(value=published.pid)
+
+    result = startup_coordinator.discover_or_autostart(
+        config_path=str(link), default_profile=None,
+        read_lockfile=lambda: Result(error="missing"),
+        wait_for_live_lockfile=lambda _, pid: (
+            Result(value=published) if pid == published.pid else Result(error="missing")
+        ),
+        autostart_serve=autostart, lockfile_wait_timeout_seconds=0.1,
+    )
+
+    if publication == "captured":
+        assert result.value == published
+    else:
+        assert result.is_err
+    assert launched and set(launched) == {str(first)}
+    assert list(lock_dir.iterdir()) == [first_lock]
+
+
+def test_follower_compares_published_owner_without_following_symlinks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path.resolve()
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", root / "gateway.lock")
+    first, second = root / "a.yaml", root / "b.yaml"
+    first.touch()
+    second.touch()
+    published = LockfileData(
+        pid=os.getpid(), host="127.0.0.1", port=49152, token="test-token",
+        started_at="2026-03-22T10:00:00Z", config_path=str(first), version="0.1.0",
+    )
+    assert lockfile.write_lockfile(published).is_ok
+    replacement = root / "replacement"
+    replacement.symlink_to(second.name)
+    replacement.replace(first)
+
+    result = startup_coordinator._wait_for_owned_live_lockfile(
+        timeout_seconds=0.15, owner_path=str(second),
+        read_lockfile=lockfile.read_lockfile,
+    )
+
+    assert result.error is not None and result.error.startswith("LOCKFILE_WAIT_TIMEOUT:")
+    assert lockfile.read_lockfile().value == published
+
+
+def test_resolve_stable_runtime_cwd_prefers_existing_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def unexpected_tempdir() -> str:
+        pytest.fail("A usable home should short-circuit tempdir lookup")
+
+    monkeypatch.setattr(tempfile, "gettempdir", unexpected_tempdir)
+    assert startup_coordinator.resolve_stable_runtime_cwd() == Result(value=tmp_path)
+
+
+@pytest.mark.parametrize("home_error", [OSError, RuntimeError])
+def test_resolve_stable_runtime_cwd_skips_unavailable_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home_error: type[Exception]
+) -> None:
+    def unavailable_home() -> Path:
+        raise home_error("home unavailable")
+
+    monkeypatch.setattr(Path, "home", unavailable_home)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    assert startup_coordinator.resolve_stable_runtime_cwd() == Result(value=tmp_path)
+
+
+def test_resolve_stable_runtime_cwd_skips_unusable_directories(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    temp = tmp_path / "not-a-directory"
+    temp.touch()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp))
+    stat = Path.stat
+
+    def denied_home(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == home:
+            raise PermissionError("home cannot be observed")
+        return stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", denied_home)
+    assert startup_coordinator.resolve_stable_runtime_cwd() == Result(value=Path("/"))
+
+
+def test_startup_lock_path_uses_stable_cwd_only_when_relative_resolution_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tmp_path = tmp_path.resolve()
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    lock_dir = startup_coordinator.STARTUP_LOCK_DIR
+
+    def expected_lock(config: Path) -> Path:
+        digest = hashlib.sha256(str(config).encode("utf-8")).hexdigest()[:16]
+        return lock_dir / f"startup.{digest}.lock"
+
+    with monkeypatch.context() as patch:
+        patch.chdir(cwd)
+        normal = startup_coordinator._startup_lock_path("tela.yaml")
+        cwd.rmdir()
+        fallback = startup_coordinator._startup_lock_path("tela.yaml")
+        absolute = startup_coordinator._startup_lock_path(str(tmp_path / "other.yaml"))
+
+    assert normal == Result(value=expected_lock(cwd / "tela.yaml"))
+    assert fallback == Result(value=expected_lock(tmp_path / "tela.yaml"))
+    assert absolute == Result(value=expected_lock(tmp_path / "other.yaml"))
+
+
 def test_startup_coordinator_follower_wait_preserves_fresh_lockfile_after_stale_read(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -299,7 +599,7 @@ def test_startup_coordinator_follower_wait_preserves_fresh_lockfile_after_stale_
 
     result = startup_coordinator._wait_for_owned_live_lockfile(
         timeout_seconds=0.3,
-        requested_config_path=str(tmp_path / "tela.yaml"),
+        owner_path=live_data.config_path,
         read_lockfile=_stale_then_live,
     )
 
@@ -309,10 +609,11 @@ def test_startup_coordinator_follower_wait_preserves_fresh_lockfile_after_stale_
 
 
 def test_connect_discovery_uses_published_lockfile_port(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Connect discovery must use the lockfile's published bound port."""
+    """A missing relative tela.yaml is a wildcard for the live lockfile."""
 
+    monkeypatch.chdir(tmp_path)
     lockfile = LockfileData(
         pid=1234,
         host="127.0.0.1",
@@ -370,10 +671,37 @@ def test_connect_discovery_uses_published_lockfile_port(
     ]
 
 
+@pytest.mark.parametrize("path_kind", ["relative", "absolute", "tilde", "symlink_parent"])
 def test_connect_discovery_passes_recovery_context_into_bridge(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path_kind: str
 ) -> None:
-    """Discovery mode must preserve config/default_profile for runtime recovery."""
+    """Initial discovery and recovery use the entry path even after cwd changes."""
+
+    home = tmp_path.resolve()
+    (home / "real.yaml").touch()
+    link = home / "custom-tela.yaml"
+    link.symlink_to("real.yaml")
+    other_cwd = home / "other"
+    other_cwd.mkdir()
+    (other_cwd / link.name).touch()
+    monkeypatch.chdir(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(startup_coordinator, "STARTUP_LOCK_DIR", home / "locks")
+    # hop/.. names home through OS resolution, not other_cwd (its lexical parent).
+    (home / "child").mkdir()
+    (other_cwd / "hop").symlink_to(home / "child", target_is_directory=True)
+    if path_kind == "symlink_parent":
+        monkeypatch.chdir(other_cwd)
+    config_path = {
+        "relative": link.name,
+        "absolute": f"{home}/./{link.name}",
+        "tilde": f"~/{link.name}",
+        "symlink_parent": f"hop/../{link.name}",
+    }[path_kind]
+    expected_recovery_path = {
+        "absolute": config_path,
+        "symlink_parent": f"{other_cwd}/{config_path}",
+    }.get(path_kind, str(link))
 
     lockfile = LockfileData(
         pid=1234,
@@ -381,9 +709,13 @@ def test_connect_discovery_passes_recovery_context_into_bridge(
         port=49152,
         token="lock-token",
         started_at="2026-03-22T10:00:00Z",
-        config_path="/tmp/custom-tela.yaml",
+        config_path=str(home / "real.yaml"),
         version="0.1.0",
     )
+
+    def read_after_cwd_change() -> Result[LockfileData, str]:
+        os.chdir(other_cwd)
+        return Result(value=lockfile)
 
     observed: dict[str, object] = {}
 
@@ -410,11 +742,14 @@ def test_connect_discovery_passes_recovery_context_into_bridge(
         return Result(value=None)
 
     monkeypatch.delenv("TELA_BEARER_TOKEN", raising=False)
-    monkeypatch.setattr(connect_cmd, "read_lockfile", lambda: Result(value=lockfile))
+    monkeypatch.setattr(connect_cmd, "read_lockfile", read_after_cwd_change)
+    monkeypatch.setattr(
+        connect_cmd, "_autostart_serve", lambda **kw: pytest.fail("already running")
+    )
     _patch_bridge_fn(monkeypatch, "_run_bridge", _fake_run_bridge)
 
     result = connect_cmd.connect_command(
-        config_path="/tmp/custom-tela.yaml",
+        config_path=config_path,
         default_profile="open-default",
         server=None,
         token=None,
@@ -427,7 +762,7 @@ def test_connect_discovery_passes_recovery_context_into_bridge(
         "port": 49152,
         "bearer_token": "lock-token",
         "max_recovery_attempts": 7,
-        "recovery_config_path": "/tmp/custom-tela.yaml",
+        "recovery_config_path": expected_recovery_path,
         "recovery_default_profile": "open-default",
     }
 

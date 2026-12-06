@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tela.shell.config_loader import load_config
 from tela.shell.result import Result
 
@@ -12,8 +14,9 @@ def test_result_is_generic_type() -> None:
     assert hasattr(Result, "__class__")
 
 
+@pytest.mark.parametrize("use_tilde", [False, True])
 def test_load_config_success_open_mode_sets_resolved_authority(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_tilde: bool
 ) -> None:
     config_file = tmp_path / "tela.yaml"
     config_file.write_text(
@@ -28,10 +31,17 @@ auth:
         encoding="utf-8",
     )
 
-    result = load_config(path=config_file)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result = load_config(path=Path("~/tela.yaml") if use_tilde else config_file)
     assert result.is_ok is True
     assert result.value is not None
     assert result.value.resolved_default_profile == "dev"
+
+
+def test_load_config_unexpandable_home_returns_error() -> None:
+    result = load_config(path=Path("~tela-test-nonexistent-user/tela.yaml"))
+    assert result.error is not None
+    assert result.error.startswith("CONFIG_PATH_RESOLVE_ERROR:")
 
 
 def test_load_config_success_token_mode(tmp_path: Path) -> None:

@@ -6,9 +6,12 @@ import ast
 import asyncio
 import inspect
 import json
+from pathlib import Path
 from typing import Any
 
+from tela.core.models import AuditConfig, AuthMode, GatewayTransport, TelaConfig
 from tela.shell import http_auth
+from tela.shell.gateway import GatewayStartupConfig, gateway_prepare_startup, gateway_shutdown
 from tela.shell.http_auth import BearerAuthMiddleware
 
 
@@ -303,13 +306,28 @@ def test_middleware_rejects_bearer_with_tab_separator() -> None:
 # -- Pass-through cases -----------------------------------------------------
 
 
-def test_middleware_passes_authenticated_request() -> None:
-    """Valid bearer token lets the request through to the inner app."""
-    mw = BearerAuthMiddleware(_passthrough_app, get_expected_token=lambda: "secret")
-    send = _ResponseCollector()
-    scope = _make_scope("/mcp", "POST", headers=_bearer_header("secret"))
-    _run(mw(scope, None, send))  # type: ignore[arg-type]  # test fake: receive not used
-    assert send.status == 200
+def test_middleware_passes_authenticated_request(tmp_path: Path) -> None:
+    """Valid bearer token lets a ready gateway pass MCP to the inner app."""
+    async def exercise() -> None:
+        try:
+            prepare = await gateway_prepare_startup(
+                GatewayStartupConfig(
+                    transport=GatewayTransport.HTTP, port=0, auth_mode=AuthMode.TOKEN,
+                    default_profile="dev",
+                ),
+                tela_config=TelaConfig(audit=AuditConfig(output=str(tmp_path / "audit.jsonl"))),
+                expected_bearer_token="secret",
+            )
+            assert prepare.is_ok, prepare.error
+            mw = BearerAuthMiddleware(_passthrough_app, get_expected_token=lambda: "secret")
+            send = _ResponseCollector()
+            scope = _make_scope("/mcp", "POST", headers=_bearer_header("secret"))
+            await mw(scope, None, send)  # type: ignore[arg-type]  # test fake: receive not used
+            assert send.status == 200
+        finally:
+            await gateway_shutdown()
+
+    _run(exercise())
 
 
 def test_middleware_passes_non_http_scope() -> None:

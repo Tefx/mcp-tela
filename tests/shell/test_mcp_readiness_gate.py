@@ -16,15 +16,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
+from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from tela.core.models import TelaConfig
+from tela.core.models import AuditConfig, TelaConfig
 from tela.shell.gateway import (
     GatewayStartupConfig,
     gateway_prepare_startup,
     gateway_shutdown,
+    gateway_status,
 )
+from tela.shell.http_auth import BearerAuthMiddleware
 from tela.shell.gateway_runtime import with_upstream_server
 from tela.shell.gateway_lifecycle import get_lifecycle_status_facts
 from tela.core.models import GatewayTransport, AuthMode
@@ -103,6 +107,34 @@ def _setup_ready_gateway_sync() -> None:
 def _teardown_gateway_sync() -> None:
     """Tear down gateway state."""
     asyncio.run(gateway_shutdown())
+
+
+def test_audit_init_failure_never_publishes_ready_or_admits_mcp(tmp_path: Path) -> None:
+    """Even a gateway with zero servers requires audit before ready admission."""
+    not_a_directory = tmp_path / "file"
+    not_a_directory.touch()
+    config = GatewayStartupConfig(
+        transport=GatewayTransport.HTTP, port=0, auth_mode=AuthMode.TOKEN,
+        default_profile="dev",
+    )
+    try:
+        result = asyncio.run(gateway_prepare_startup(
+            config,
+            tela_config=TelaConfig(audit=AuditConfig(output=str(not_a_directory / "audit.jsonl"))),
+            expected_bearer_token="test-token",
+        ))
+        assert result.error is not None and result.error.startswith("AUDIT_INIT_ERROR:")
+        status = asyncio.run(gateway_status())
+        assert status.value is not None and status.value.state != "ready"
+
+        # Exercise actual admission against failed runtime facts even if HTTP were bound.
+        middleware = BearerAuthMiddleware(Starlette(), lambda: "test-token")
+        with TestClient(middleware) as client:
+            response = client.post("/mcp", headers={"Authorization": "Bearer test-token"})
+        assert response.status_code == 503
+        assert response.json()["code"] == "ADMISSION_REJECTED_WARMING"
+    finally:
+        _teardown_gateway_sync()
 
 
 class TestMcpReadinessGate:

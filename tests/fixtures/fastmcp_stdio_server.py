@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel.server import request_ctx
@@ -34,4 +35,7 @@ def inspect_meta() -> str:
 
 
 if __name__ == "__main__":
+    expected_cwd = os.environ.get("TELA_TEST_EXPECT_CWD")
+    if expected_cwd is not None and os.getcwd() != expected_cwd:
+        raise RuntimeError("stdio fixture did not inherit the expected runtime cwd")
     server.run(transport="stdio")

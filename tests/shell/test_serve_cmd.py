@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
 
 from tela.cli import main
 from tela.commands import serve_cmd
-from tela.core.models import AuthConfig, AuthMode, TelaConfig
+from tela.core.models import AuthConfig, AuthMode, LockfileData, TelaConfig
+from tela.shell.config_loader import load_config
 from tela.shell.result import Result
 from starlette.applications import Starlette
 
@@ -19,7 +21,7 @@ from tela.shell.gateway_runtime import (
     set_runtime_running,
     set_upstream_server,
 )
-from tela.shell import serve_runtime
+from tela.shell import lockfile, serve_runtime
 from tela.shell.serve_runtime import HttpServerHandle
 
 
@@ -55,23 +57,37 @@ def test_token_override_priority_cli_over_env_over_generated(
     assert cli_selected.value == "cli-token"
 
 
-def test_serve_lockfile_written_then_deleted(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("use_tilde", [False, True])
+@pytest.mark.parametrize("replace_owner", [False, True])
+def test_serve_lockfile_written_then_deleted_if_owned(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_tilde: bool, replace_owner: bool
 ) -> None:
-    """Serve flow writes lockfile at startup and deletes it on shutdown."""
+    """The config loaded at ingress remains the lockfile and watcher authority."""
 
-    writes: list[object] = []
-    deletes: list[bool] = []
+    home = tmp_path.resolve()
+    canonical = home / "real.yaml"
+    canonical.write_text(
+        "profiles: {dev: {name: dev, default: true}}\nauth: {mode: open}\n",
+        encoding="utf-8",
+    )
+    link = home / "tela.yaml"
+    link.symlink_to(canonical.name)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    lock_path = home / ".tela" / "gateway.lock"
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", lock_path)
+    writes: list[LockfileData] = []
+    replacement: LockfileData | None = None
+    watched: list[Path] = []
 
-    def _fake_load_config(path: Path | None = None, default_profile: str | None = None):
-        _ = path
-        _ = default_profile
-        return Result(
-            value=TelaConfig(
-                auth=AuthConfig(mode=AuthMode.OPEN),
-                resolved_default_profile="dev",
-            )
-        )
+    def _fake_load_config(
+        path: Path, default_profile: str | None
+    ) -> Result[TelaConfig, str]:
+        assert path == canonical
+        result = load_config(path=path, default_profile=default_profile)
+        link.unlink()
+        link.symlink_to("replacement.yaml")
+        return result
 
     async def _fake_gateway_prepare_startup(*args, **kwargs) -> Result[None, str]:
         _ = args
@@ -81,8 +97,10 @@ def test_serve_lockfile_written_then_deleted(
         return Result(value=None)
 
     async def _fake_gateway_converge_startup(*args, **kwargs) -> Result[None, str]:
-        _ = args
-        _ = kwargs
+        nonlocal replacement
+        if replace_owner:
+            replacement = writes[0].model_copy(update={"pid": os.getpid() + 1})
+            assert lockfile.write_lockfile(replacement).is_ok
         return Result(value=None)
 
     async def _fake_launch_streamable_http_server(
@@ -108,28 +126,14 @@ def test_serve_lockfile_written_then_deleted(
         clear_runtime_connections()
         return Result(value=None)
 
-    def _fake_write_lockfile(data):
+    def _fake_write_lockfile(data: LockfileData) -> Result[None, str]:
         writes.append(data)
-        return Result(value=None)
-
-    def _fake_delete_lockfile():
-        deletes.append(True)
-        return Result(value=None)
+        return lockfile.write_lockfile(data)
 
     async def _fake_watch_config_changes(
-        *,
-        config_path: Path,
-        default_profile: str | None,
-        reaper_sweep_interval: float | None,
-        reaper_native_ttl: float | None,
-        reaper_bridge_ttl: float | None,
-        stop_event: asyncio.Event,
+        *, config_path: Path, stop_event: asyncio.Event, **kwargs: object
     ) -> None:
-        _ = config_path
-        _ = default_profile
-        _ = reaper_sweep_interval
-        _ = reaper_native_ttl
-        _ = reaper_bridge_ttl
+        watched.append(config_path)
         await stop_event.wait()
 
     async def _fake_idle_shutdown_watch(
@@ -174,13 +178,12 @@ def test_serve_lockfile_written_then_deleted(
         _fake_launch_streamable_http_server,
     )
     monkeypatch.setattr(serve_cmd, "write_lockfile", _fake_write_lockfile)
-    monkeypatch.setattr(serve_cmd, "delete_lockfile", _fake_delete_lockfile)
     monkeypatch.setattr(serve_cmd, "watch_config_changes", _fake_watch_config_changes)
     monkeypatch.setattr(serve_cmd, "idle_shutdown_watch", _fake_idle_shutdown_watch)
     monkeypatch.setattr(serve_cmd, "package_version", lambda: Result(value="0.1.0"))
 
     result = serve_cmd.serve_command(
-        config_path=str(tmp_path / "tela.yaml"),
+        config_path="~/tela.yaml" if use_tilde else "tela.yaml",
         port=8123,
         host="127.0.0.1",
         default_profile="dev",
@@ -191,10 +194,69 @@ def test_serve_lockfile_written_then_deleted(
     assert result.is_ok
     assert len(writes) == 1
     lock_data = writes[0]
-    assert getattr(lock_data, "host") == "127.0.0.1"
-    assert getattr(lock_data, "port") == 8123
-    assert getattr(lock_data, "token") == "cli-token"
-    assert len(deletes) == 1
+    assert lock_data.host == "127.0.0.1"
+    assert lock_data.port == 8123
+    assert lock_data.token == "cli-token"
+    assert lock_data.config_path == str(canonical)
+    assert watched == [canonical]
+    if replace_owner:
+        assert LockfileData.model_validate_json(lock_path.read_bytes()) == replacement
+    else:
+        assert not lock_path.exists()
+
+
+@pytest.mark.parametrize("unlinked_cwd", [False, True])
+def test_serve_rejects_unresolvable_config_before_loading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unlinked_cwd: bool
+) -> None:
+    caller_cwd = tmp_path / "caller"
+    caller_cwd.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(serve_cmd, "load_config", lambda **kw: pytest.fail("loaded config"))
+        patch.chdir(caller_cwd)
+        if unlinked_cwd:
+            caller_cwd.rmdir()
+        result = serve_cmd.serve_command(
+            config_path="tela.yaml" if unlinked_cwd else "~tela-test-nonexistent-user/tela.yaml"
+        )
+
+    assert result.error is not None
+    assert result.error.startswith("CONFIG_PATH_RESOLVE_ERROR:")
+
+
+@pytest.mark.parametrize(
+    ("config_path", "error_code"),
+    [
+        ("not-a-directory/../tela.yaml", "CONFIG_PATH_RESOLVE_ERROR"),
+        ("missing_dir/../tela.yaml", "CONFIG_PATH_RESOLVE_ERROR"),
+        ("not-a-directory/tela.yaml", "CONFIG_PATH_RESOLVE_ERROR"),
+        ("loop.yaml", "CONFIG_PATH_RESOLVE_ERROR"),
+        ("tela.yaml/.", "CONFIG_PATH_RESOLVE_ERROR"),
+        ("tela.yaml/", "CONFIG_PATH_RESOLVE_ERROR"),
+        ("missing.yaml/", "CONFIG_PATH_RESOLVE_ERROR"),
+        ("missing.yaml/.", "CONFIG_PATH_RESOLVE_ERROR"),
+        ("missing.yaml", "CONFIG_FILE_MISSING"),
+        ("existing_dir/missing.yaml", "CONFIG_FILE_MISSING"),
+        ("existing_dir/../missing.yaml", "CONFIG_FILE_MISSING"),
+        ("dangling.yaml", "CONFIG_FILE_MISSING"),
+    ],
+)
+def test_serve_config_lookup_preserves_native_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config_path: str, error_code: str
+) -> None:
+    (tmp_path / "not-a-directory").touch()
+    (tmp_path / "existing_dir").mkdir()
+    (tmp_path / "loop.yaml").symlink_to("loop.yaml")
+    (tmp_path / "dangling.yaml").symlink_to("missing.yaml")
+    # If lookup rewrites to the sibling, the real loader will report a parse error.
+    (tmp_path / "tela.yaml").write_text("[", encoding="utf-8")
+    lock_path = tmp_path / "home" / ".tela" / "gateway.lock"
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", lock_path)
+
+    result = serve_cmd.serve_command(config_path=f"{tmp_path}/{config_path}")
+
+    assert result.error is not None and result.error.startswith(f"{error_code}:")
+    assert not lock_path.exists()
 
 
 def test_serve_port_zero_writes_actual_bound_port_to_lockfile(
@@ -202,6 +264,7 @@ def test_serve_port_zero_writes_actual_bound_port_to_lockfile(
 ) -> None:
     """Port ``0`` must publish the actual OS-selected port in lockfile."""
 
+    (tmp_path / "tela.yaml").touch()
     writes: list[object] = []
     published_port = 49152
 
@@ -313,7 +376,7 @@ def test_serve_port_zero_writes_actual_bound_port_to_lockfile(
         _fake_launch_streamable_http_server,
     )
     monkeypatch.setattr(serve_cmd, "write_lockfile", _fake_write_lockfile)
-    monkeypatch.setattr(serve_cmd, "delete_lockfile", lambda: Result(value=None))
+    monkeypatch.setattr(serve_cmd, "delete_lockfile_if_owned", lambda pid: Result(value=False))
     monkeypatch.setattr(serve_cmd, "watch_config_changes", _fake_watch_config_changes)
     monkeypatch.setattr(serve_cmd, "idle_shutdown_watch", _fake_idle_shutdown_watch)
     monkeypatch.setattr(serve_cmd, "package_version", lambda: Result(value="0.1.0"))
@@ -334,7 +397,7 @@ def test_serve_port_zero_writes_actual_bound_port_to_lockfile(
 
 
 def test_serve_command_reaper_cli_overrides_win_over_config(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     captured_reaper: list[tuple[float, float, float]] = []
 
@@ -365,8 +428,10 @@ def test_serve_command_reaper_cli_overrides_win_over_config(
         serve_cmd, "_resolve_bearer_token", lambda token: Result(value=token or "tok")
     )
 
+    config = tmp_path / "tela.yaml"
+    config.touch()
     result = serve_cmd.serve_command(
-        config_path="tela.yaml",
+        config_path=str(config),
         idle_timeout=0,
         reaper_sweep_interval=60.0,
         reaper_native_ttl=0.0,
@@ -436,13 +501,17 @@ def test_idle_timeout_zero_disables_process_shutdown() -> None:
         _reset_idle_manager()
 
 
+@pytest.mark.parametrize("replace_owner", [False, True])
 def test_post_bind_convergence_failure_rolls_back_discovery_and_runtime(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replace_owner: bool
 ) -> None:
-    """Convergence failure after lockfile publish removes discovery and tears down HTTP."""
+    """Convergence failure tears down HTTP and removes only its own discovery record."""
 
+    (tmp_path / "tela.yaml").touch()
     observed: list[str] = []
-    discovery = {"published": False}
+    lock_path = tmp_path / "gateway.lock"
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", lock_path)
+    replacement: LockfileData | None = None
 
     def _fake_load_config(path: Path | None = None, default_profile: str | None = None):
         _ = path
@@ -478,26 +547,27 @@ def test_post_bind_convergence_failure_rolls_back_discovery_and_runtime(
             )
         )
 
-    def _fake_write_lockfile(data: object) -> Result[None, str]:
-        _ = data
+    def _fake_write_lockfile(data: LockfileData) -> Result[None, str]:
         observed.append("publish_lockfile")
-        discovery["published"] = True
-        return Result(value=None)
+        return lockfile.write_lockfile(data)
 
     async def _fake_gateway_converge_startup(*args, **kwargs) -> Result[None, str]:
-        _ = args
-        _ = kwargs
+        nonlocal replacement
+        current = LockfileData.model_validate_json(lock_path.read_bytes())
+        assert current.pid == os.getpid()
+        if replace_owner:
+            replacement = current.model_copy(update={"pid": current.pid + 1})
+            assert lockfile.write_lockfile(replacement).is_ok
         observed.append("convergence_failed")
         return Result(error="CONVERGENCE_FAILED: injected")
 
-    def _fake_delete_lockfile() -> Result[None, str]:
-        observed.append("remove_lockfile")
-        discovery["published"] = False
-        return Result(value=None)
-
     async def _fake_stop_http_server(server: HttpServerHandle) -> None:
-        _ = server
+        if replace_owner:
+            assert LockfileData.model_validate_json(lock_path.read_bytes()) == replacement
+        else:
+            assert not lock_path.exists()
         observed.append("teardown_http")
+        await server.task
 
     async def _fake_gateway_shutdown() -> Result[None, str]:
         observed.append("shutdown_runtime")
@@ -521,11 +591,6 @@ def test_post_bind_convergence_failure_rolls_back_discovery_and_runtime(
         "gateway_converge_startup",
         _fake_gateway_converge_startup,
     )
-    # Patch delete_lockfile on both serve_cmd and serve_runtime:
-    # rollback_after_post_bind_convergence_failure calls delete_lockfile
-    # from its own (serve_runtime) module-level import.
-    monkeypatch.setattr(serve_cmd, "delete_lockfile", _fake_delete_lockfile)
-    monkeypatch.setattr(serve_runtime, "delete_lockfile", _fake_delete_lockfile)
     # Patch stop_http_server on both serve_cmd and serve_runtime:
     # rollback_after_post_bind_convergence_failure calls stop_http_server
     # from its own (serve_runtime) module-level import.
@@ -563,18 +628,17 @@ def test_post_bind_convergence_failure_rolls_back_discovery_and_runtime(
         "bind",
         "publish_lockfile",
         "convergence_failed",
-        "remove_lockfile",
         "teardown_http",
         "shutdown_runtime",
     ]
-    assert discovery["published"] is False
+    assert lock_path.exists() is replace_owner
     runtime_state_result = is_runtime_running()
     assert runtime_state_result.is_ok
     assert runtime_state_result.value is False
 
 
 def test_serve_command_default_reaper_config_disables_native_idle_reaping(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Lifecycle contract: default TelaConfig has native_idle_ttl_seconds=0,
     ensuring live sessions survive the reaper by default."""
@@ -609,8 +673,10 @@ def test_serve_command_default_reaper_config_disables_native_idle_reaping(
         serve_cmd, "_resolve_bearer_token", lambda token: Result(value=token or "tok")
     )
 
+    config = tmp_path / "tela.yaml"
+    config.touch()
     result = serve_cmd.serve_command(
-        config_path="tela.yaml",
+        config_path=str(config),
         idle_timeout=0,
         token="tok",
     )

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+
+import pytest
 
 from tela.core.models import (
+    AuditConfig,
     AuditLevel,
     ConnectionContext,
     EnforcementResult,
@@ -13,6 +17,7 @@ from tela.core.models import (
 )
 from tela.shell.audit import (
     audit_close,
+    audit_init,
     audit_query,
     audit_write,
     build_audit_entry,
@@ -194,7 +199,23 @@ def test_param_hash_differs() -> None:
     assert e1.param_hash != e2.param_hash
 
 
-# --- audit_write / audit_query / audit_close ---
+# --- audit_init / audit_write / audit_query / audit_close ---
+
+
+def test_audit_init_rejects_relative_output_from_unlinked_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    try:
+        with monkeypatch.context() as patch:
+            patch.chdir(cwd)
+            cwd.rmdir()
+            result = asyncio.run(audit_init(AuditConfig(output="audit.jsonl")))
+    finally:
+        asyncio.run(audit_close())
+
+    assert result.error is not None and result.error.startswith("AUDIT_INIT_ERROR: ")
 
 
 def test_audit_write_stores_entry() -> None:

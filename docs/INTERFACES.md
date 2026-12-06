@@ -529,15 +529,18 @@ Tela preserves MCP `params._meta` separately from tool `arguments`, including
 opaque extension keys such as `x-codex-turn-metadata` and an explicitly supplied
 `progressToken`. Omitted `progressToken` remains absent.
 
-Every forwarded downstream call carries `params._meta["x-tela-caller"]` unless
-that key was already supplied. Its host context contains `tela_pid`, `parent_pid`,
-and `cwd`, plus `pi_session_id` / `pi_session_file` only when `PI_SESSION_ID` /
-`PI_SESSION_FILE` respectively contain non-empty values. `tela connect` captures
-this context before HTTP forwarding, so a shared gateway daemon preserves the
-bridge process's identity. Direct gateway callers receive the gateway process's
-context. Nested gateways and downstream reconnect retries preserve existing
-caller context and all other request metadata unchanged. These descriptive fields
-are not authentication or authorization claims.
+Tela adds `params._meta["x-tela-caller"]` on forwarded calls only when the key
+is absent. This best-effort observation always includes `tela_pid` and
+`parent_pid`. It omits `cwd` if reading the working directory raises `OSError`,
+and includes `pi_session_id` and `pi_session_file` only if their respective
+`PI_SESSION_ID` and `PI_SESSION_FILE` environment variables are non-empty.
+Unavailable observations do not fail `tools/call` or terminate `tela connect`.
+
+`tela connect` captures this context before HTTP forwarding, so a shared gateway
+daemon preserves the bridge process's identity. Direct gateway callers receive
+the gateway process's context. Nested gateways and downstream reconnect retries
+preserve existing caller context and all other request metadata unchanged. These
+descriptive fields are not authentication or authorization claims.
 
 Tool argument `arguments._meta` retains its separate audit-only behavior: Tela
 strips it before downstream invocation and does not merge it into protocol metadata.
@@ -623,6 +626,12 @@ activity has been recorded since connection establishment.
 ### 7.3 Lockfile Contract
 
 Location: `~/.tela/gateway.lock`
+
+When `tela connect` autostarts a shared gateway, the daemon uses a stable
+working directory (normally its home directory), not the connecting project's
+directory or the config file's directory. Relative provider commands and audit
+output paths resolve in that daemon context. A manually launched `tela serve`
+continues to use its launch directory.
 
 ```json
 {

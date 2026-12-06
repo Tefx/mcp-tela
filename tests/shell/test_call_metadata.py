@@ -57,21 +57,64 @@ def test_build_forwarded_meta_copies_mapping_without_overwriting_caller():
     assert "added" not in original
 
 
-def test_caller_meta_reports_host_observation_failure(monkeypatch):
+def test_caller_meta_omits_cwd_when_unobservable_and_skips_when_present(monkeypatch):
     from tela.shell.upstream_utils import build_caller_meta, build_forwarded_meta
     from tela.commands.connect_transport import inject_bridge_caller_meta
+
+    monkeypatch.setenv("PI_SESSION_ID", "bridge-pi")
+    monkeypatch.setenv("PI_SESSION_FILE", "")
+    cwd_attempts = 0
+
+    def missing_cwd():
+        nonlocal cwd_attempts
+        cwd_attempts += 1
+        raise OSError("working directory removed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "getcwd", missing_cwd)
+        caller = build_caller_meta()
+        forwarded = build_forwarded_meta()
+        bridge = inject_bridge_caller_meta(b'{"method":"tools/call","params":{}}')
+        attempts_after_observation = cwd_attempts
+        existing = build_forwarded_meta({"x-tela-caller": None})
+
+    expected = {
+        "tela_pid": os.getpid(),
+        "parent_pid": os.getppid(),
+        "pi_session_id": "bridge-pi",
+    }
+    assert caller.is_ok and caller.value == expected
+    assert forwarded.is_ok and forwarded.value == {"x-tela-caller": expected}
+    assert bridge.is_ok
+    assert json.loads(bridge.value)["params"]["_meta"] == {"x-tela-caller": expected}
+    assert existing.is_ok and existing.value == {"x-tela-caller": None}
+    assert attempts_after_observation == cwd_attempts == 3
+
+
+def test_gateway_preserves_bridge_metadata_without_cwd(monkeypatch):
+    from tela.commands.connect_transport import inject_bridge_caller_meta
+    from tela.shell.upstream_utils import build_forwarded_meta
 
     def missing_cwd():
         raise OSError("working directory removed")
 
-    monkeypatch.setattr(os, "getcwd", missing_cwd)
-    for result in [
-        build_caller_meta(),
-        build_forwarded_meta(),
-        inject_bridge_caller_meta(b'{"method":"tools/call","params":{}}'),
-    ]:
-        assert result.is_err
-        assert "working directory removed" in result.error
+    request = b'{"method":"tools/call","params":{"name":"echo","_meta":{"progressToken":0}}}'
+    monkeypatch.setenv("PI_SESSION_FILE", "/bridge/session.jsonl")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "getcwd", missing_cwd)
+        bridge = inject_bridge_caller_meta(request)
+    assert bridge.is_ok
+    meta = json.loads(bridge.value)["params"]["_meta"]
+
+    monkeypatch.setenv("PI_SESSION_FILE", "/gateway/session.jsonl")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "getcwd", missing_cwd)
+        forwarded = build_forwarded_meta(meta)
+    assert forwarded.is_ok
+    assert forwarded.value == meta and forwarded.value is not meta
+    assert forwarded.value["progressToken"] == 0
+    assert forwarded.value["x-tela-caller"]["pi_session_file"] == "/bridge/session.jsonl"
+    assert "cwd" not in forwarded.value["x-tela-caller"]
 
 
 def test_upstream_metadata_failure_returns_internal_error_without_false_enforcement_denial(monkeypatch):

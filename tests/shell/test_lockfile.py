@@ -142,6 +142,21 @@ def test_delete_lockfile_succeeds_when_missing(
     assert not path.exists()
 
 
+def test_delete_lockfile_if_owned_preserves_another_pid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "discovery" / "gateway.lock"
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", path)
+    data = _sample_lockfile_data()
+
+    assert lockfile.delete_lockfile_if_owned(data.pid).value is False
+    assert lockfile.write_lockfile(data).is_ok
+    assert lockfile.delete_lockfile_if_owned(data.pid + 1).value is False
+    assert lockfile.read_lockfile().value == data
+    assert lockfile.delete_lockfile_if_owned(data.pid).value is True
+    assert not path.exists()
+
+
 def test_delete_lockfile_if_stale_removes_only_stale_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

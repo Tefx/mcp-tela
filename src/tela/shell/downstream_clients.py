@@ -7,6 +7,7 @@ This module holds transport/session lifecycle primitives used by
 from __future__ import annotations
 
 import asyncio
+import os
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any
@@ -21,6 +22,7 @@ from mcp.client.streamable_http import streamable_http_client
 from tela.core.errors import DOWNSTREAM_CONNECT_FAILED
 from tela.core.models import ServerConfig
 from tela.shell.result import Result
+from tela.shell.startup_coordinator import resolve_stable_runtime_cwd
 
 
 @dataclass
@@ -74,10 +76,24 @@ async def _open_stdio_client(
             error=f"{DOWNSTREAM_CONNECT_FAILED}: server '{server_name}' is missing command"
         )
 
+    # Preserve inherited cwd for relative commands and arguments when usable.
+    cwd: str | None = None
+    try:
+        os.getcwd()
+    except OSError:
+        stable_cwd = resolve_stable_runtime_cwd()
+        if stable_cwd.is_err:
+            return Result(
+                error=f"{DOWNSTREAM_CONNECT_FAILED}: server '{server_name}' {stable_cwd.error}"
+            )
+        assert stable_cwd.value is not None
+        cwd = str(stable_cwd.value)
+
     params = StdioServerParameters(
         command=command,
         args=list(server_config.args),
         env=dict(server_config.env),
+        cwd=cwd,
     )
     stack = AsyncExitStack()
     try:

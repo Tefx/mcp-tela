@@ -80,8 +80,8 @@ def filter_tools_for_profile(
 def build_caller_meta() -> Result[dict[str, object], str]:
     """Observe non-secret host identity for the current Tela process.
 
-    Optional Pi fields are included only when their environment values are non-empty.
-    Host observation failures are returned to the transport boundary.
+    Process IDs are always included. The working directory is omitted if it
+    cannot be observed, and Pi fields are omitted when their values are empty.
 
     Examples:
         >>> caller = build_caller_meta().value
@@ -92,21 +92,21 @@ def build_caller_meta() -> Result[dict[str, object], str]:
         >>> caller["cwd"] == os.getcwd()
         True
     """
+    caller: dict[str, object] = {
+        "tela_pid": os.getpid(),
+        "parent_pid": os.getppid(),
+    }
     try:
-        caller: dict[str, object] = {
-            "tela_pid": os.getpid(),
-            "parent_pid": os.getppid(),
-            "cwd": os.getcwd(),
-        }
-        for field, variable in (
-            ("pi_session_id", "PI_SESSION_ID"),
-            ("pi_session_file", "PI_SESSION_FILE"),
-        ):
-            value = os.environ.get(variable)
-            if value:
-                caller[field] = value
-    except OSError as exc:
-        return Result(error=str(exc))
+        caller["cwd"] = os.getcwd()
+    except OSError:
+        pass
+    for field, variable in (
+        ("pi_session_id", "PI_SESSION_ID"),
+        ("pi_session_file", "PI_SESSION_FILE"),
+    ):
+        value = os.environ.get(variable)
+        if value:
+            caller[field] = value
     return Result(value=caller)
 
 
@@ -129,11 +129,12 @@ def build_forwarded_meta(
         True
     """
     forwarded_meta = dict(meta) if isinstance(meta, Mapping) else {}
-    caller_result = build_caller_meta()
-    if caller_result.is_err:
-        return Result(error=caller_result.error)
-    assert caller_result.value is not None
-    forwarded_meta.setdefault("x-tela-caller", caller_result.value)
+    if "x-tela-caller" not in forwarded_meta:
+        caller_result = build_caller_meta()
+        if caller_result.is_err:
+            return Result(error=caller_result.error)
+        assert caller_result.value is not None
+        forwarded_meta["x-tela-caller"] = caller_result.value
     return Result(value=forwarded_meta)
 
 

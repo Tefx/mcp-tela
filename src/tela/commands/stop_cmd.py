@@ -8,7 +8,7 @@ import time
 import subprocess
 
 from tela.shell.result import Result
-from tela.shell.lockfile import delete_lockfile, read_lockfile
+from tela.shell.lockfile import delete_lockfile_if_owned, read_lockfile
 
 
 STOP_WAIT_TIMEOUT_SECONDS = 5.0
@@ -43,9 +43,9 @@ def _run_stop_command() -> Result[None, str]:
     try:
         os.kill(lockfile.pid, signal.SIGTERM)
     except ProcessLookupError:
-        cleanup_result = _cleanup_lockfile_after_exit()
+        cleanup_result = delete_lockfile_if_owned(lockfile.pid)
         if cleanup_result.is_err:
-            return cleanup_result
+            return Result(error=cleanup_result.error)
         print(f"stop requested: tela server pid {lockfile.pid} already exited")
         return Result(value=None)
     except PermissionError:
@@ -58,9 +58,9 @@ def _run_stop_command() -> Result[None, str]:
     wait_result = _wait_for_process_exit(lockfile.pid)
     if wait_result.is_err:
         return wait_result
-    cleanup_result = _cleanup_lockfile_after_exit()
+    cleanup_result = delete_lockfile_if_owned(lockfile.pid)
     if cleanup_result.is_err:
-        return cleanup_result
+        return Result(error=cleanup_result.error)
     print(f"stop confirmed: tela server pid {lockfile.pid} exited and lockfile cleaned")
     return Result(value=None)
 
@@ -111,12 +111,3 @@ def _is_zombie_process(pid: int) -> bool:
         return False
 
     return "Z" in result.stdout.strip().upper()
-
-
-def _cleanup_lockfile_after_exit() -> Result[None, str]:
-    """Remove lockfile after process exit confirmation."""
-
-    delete_lockfile_result = delete_lockfile()
-    if delete_lockfile_result.is_err:
-        return Result(error=delete_lockfile_result.error)
-    return Result(value=None)

@@ -31,7 +31,11 @@ from tela.shell.gateway_runtime import (
     get_upstream_http_app,
     get_upstream_log_level,
 )
-from tela.shell.lockfile import delete_lockfile, generate_bearer_token, write_lockfile
+from tela.shell.lockfile import (
+    delete_lockfile_if_owned,
+    generate_bearer_token,
+    write_lockfile,
+)
 from tela.shell.serve_runtime import (
     await_task,
     idle_shutdown_watch,
@@ -44,6 +48,7 @@ from tela.shell.serve_runtime import (
     utc_now_iso,
     watch_config_changes,
 )
+from tela.shell.startup_coordinator import resolve_config_path
 
 
 # @shell_complexity: serve command validates CLI contracts and delegates lifecycle wiring.
@@ -95,7 +100,15 @@ def serve_command(
     if port < 0 or port > 65535:
         return Result(error="INVALID_PORT: --port must be in range 0..65535")
 
-    config_result = load_config(path=Path(config_path), default_profile=default_profile)
+    # Validate the native lookup before loading, and keep this canonical path
+    # as the single authority for loading, publication, and the watcher.
+    path_result = resolve_config_path(config_path)
+    if path_result.is_err:
+        return Result(error=path_result.error)
+    assert path_result.value is not None
+    canonical_config_path = path_result.value
+
+    config_result = load_config(path=canonical_config_path, default_profile=default_profile)
     if config_result.is_err:
         return Result(error=config_result.error)
     assert config_result.value is not None
@@ -129,7 +142,7 @@ def serve_command(
         _run_serve_gateway(
             startup_config=startup_config,
             tela_config=effective_config,
-            config_path=Path(config_path),
+            config_path=canonical_config_path,
             idle_timeout=idle_timeout,
             reaper_sweep_interval=reaper_sweep_interval,
             reaper_native_ttl=reaper_native_ttl,
@@ -203,7 +216,7 @@ async def _run_serve_gateway(
     reaper_bridge_ttl: float | None,
     bearer_token: str,
 ) -> Result[None, str]:
-    """Run HTTP gateway lifecycle with lockfile and background watchers."""
+    """Run the HTTP gateway lifecycle using the canonical ingress config path."""
     stop_event = asyncio.Event()
 
     prepare_result = await gateway_prepare_startup(
@@ -229,17 +242,14 @@ async def _run_serve_gateway(
     init_result = is_upstream_server_initialized()
     if init_result.is_err:
         await gateway_shutdown()
-        delete_lockfile()
         return Result(error=init_result.error)
     if not init_result.value:
         await gateway_shutdown()
-        delete_lockfile()
         return Result(error="STARTUP_FAILED: upstream MCP server not initialized")
 
     upstream_app_result = get_upstream_http_app()
     if upstream_app_result.is_err:
         await gateway_shutdown()
-        delete_lockfile()
         return Result(error=upstream_app_result.error)
     assert upstream_app_result.value is not None
 
@@ -259,14 +269,15 @@ async def _run_serve_gateway(
     assert http_server_result.value is not None
     http_server = http_server_result.value
 
+    owner_pid = os.getpid()
     lockfile_result = write_lockfile(
         LockfileData(
-            pid=os.getpid(),
+            pid=owner_pid,
             host=startup_config.host,
             port=http_server.bound_port,
             token=bearer_token,
             started_at=started_at_result.value,
-            config_path=str(config_path.resolve()),
+            config_path=str(config_path),
             version=version_result.value,
         )
     )
@@ -280,6 +291,7 @@ async def _run_serve_gateway(
         rollback_result = await rollback_after_post_bind_convergence_failure(
             http_server=http_server,
             convergence_error=converge_result.error,
+            owner_pid=owner_pid,
         )
         return rollback_result
 
@@ -323,7 +335,7 @@ async def _run_serve_gateway(
         except asyncio.CancelledError:
             pass
         await gateway_shutdown()
-        delete_lockfile()
+        delete_lockfile_if_owned(owner_pid)
         remove_signal_handlers()
 
     if error is not None:

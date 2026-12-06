@@ -28,7 +28,7 @@ from tela.shell.gateway_runtime import (
     get_expected_bearer_token,
 )
 from tela.shell.idle_shutdown import init_idle_manager, shutdown_idle_manager
-from tela.shell.lockfile import delete_lockfile
+from tela.shell.lockfile import delete_lockfile_if_owned
 
 
 HTTP_SERVER_BIND_TIMEOUT_SECONDS = 5.0
@@ -323,16 +323,17 @@ async def rollback_after_post_bind_convergence_failure(
     *,
     http_server: HttpServerHandle,
     convergence_error: str | None,
+    owner_pid: int,
 ) -> Result[None, str]:
     """Rollback explicit post-bind failure path.
 
     Sequence:
-    1) remove lockfile discovery artifact,
+    1) remove the lockfile discovery artifact if still owned,
     2) tear down bound HTTP server,
     3) clear lifecycle runtime state via gateway shutdown.
     """
 
-    delete_lockfile()
+    delete_lockfile_if_owned(owner_pid)
     await stop_http_server(http_server)
     await gateway_shutdown()
     return Result(error=convergence_error or "STARTUP_CONVERGENCE_FAILED")

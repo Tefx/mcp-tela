@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import os
 from pathlib import Path
+import tempfile
 import time
-from typing import IO, Callable
+from typing import IO, Callable, Literal
 
 from tela.core.models import LockfileData
 from tela.shell.result import Result
@@ -36,55 +38,102 @@ WaitForLiveLockfile = Callable[[float, int | None], Result[LockfileData, str]]
 AutostartServe = Callable[[str, str | None], Result[int, str]]
 
 
-def _normalize_config_path(raw_path: str) -> Result[str, str]:
-    """Return canonical absolute config path for ownership checks."""
+def validate_config_path_spelling(raw_path: str | Path) -> Result[None, str]:
+    """Reject directory suffixes before pathlib can discard them."""
+    spelling = os.fspath(raw_path)
+    # Home expansion only changes the prefix; check the original suffix so
+    # that even a missing leaf cannot become eligible for wildcard discovery.
+    if spelling.endswith((os.sep, f"{os.sep}.")):
+        return Result(error=f"CONFIG_PATH_RESOLVE_ERROR: expected a file path, got {spelling!r}")
+    return Result(value=None)
+
+
+# @shell_complexity: distinguish native lookup failures, missing files, and wildcard discovery.
+def resolve_config_path(
+    raw_path: str | Path, *, missing: Literal["reject", "preserve", "wildcard"] = "reject"
+) -> Result[Path | None, str]:
+    """Resolve an existing config. Only discovery permits missing configs.
+
+    Preserve mode anchors the original spelling, without rewriting the failed
+    lookup. Wildcard mode does the same for absolute paths and returns None for
+    missing relative paths.
+    """
+
+    spelling = validate_config_path_spelling(raw_path)
+    if spelling.is_err:
+        return Result(error=spelling.error)
 
     try:
-        return Result(value=str(Path(raw_path).expanduser().resolve(strict=False)))
-    except OSError as exc:
+        path = Path(raw_path).expanduser()
+        try:
+            # Python 3.12 resolve() can collapse file/.. even in strict mode.
+            path.stat()
+        except FileNotFoundError:
+            parts = path.parts
+            if ".." in parts:
+                # Check traversal through the last '..' separately from the leaf.
+                # ENOENT before that point is not an ordinary missing config.
+                end = len(parts) - parts[::-1].index("..")
+                Path(*parts[:end]).stat()
+            if missing == "wildcard" and not path.is_absolute():
+                return Result(value=None)
+            absolute_path = path.absolute()
+            if missing == "reject":
+                return Result(error=f"CONFIG_FILE_MISSING: configuration file not found at {absolute_path}")
+            # A failed lookup (including dangling symlinks) must not become a
+            # different path that might load successfully.
+            return Result(value=absolute_path)
+        return Result(value=path.resolve(strict=True))
+    except (OSError, RuntimeError) as exc:
         return Result(error=f"CONFIG_PATH_RESOLVE_ERROR: {exc}")
 
 
-def _requested_config_owner_path(raw_path: str) -> Result[str | None, str]:
-    """Return canonical requested path when ownership can be asserted."""
+def resolve_stable_runtime_cwd() -> Result[Path, str]:
+    """Select the first observable directory from home, temp, and root."""
 
-    path = Path(raw_path).expanduser()
-    if not path.is_absolute() and not path.exists():
-        return Result(value=None)
-    try:
-        return Result(value=str(path.resolve(strict=False)))
-    except OSError as exc:
-        return Result(error=f"CONFIG_PATH_RESOLVE_ERROR: {exc}")
-
-
-def _lockfile_owned_by_config(
-    lockfile: LockfileData, requested_config_path: str
-) -> Result[bool, str]:
-    """Return whether lockfile ownership matches requested config path."""
-
-    requested_owner_result = _requested_config_owner_path(requested_config_path)
-    if requested_owner_result.is_err:
-        return Result(error=requested_owner_result.error)
-    requested_owner_path = requested_owner_result.value
-    if requested_owner_path is None:
-        return Result(value=True)
-
-    lockfile_owner_result = _normalize_config_path(lockfile.config_path)
-    if lockfile_owner_result.is_err:
-        return Result(error=lockfile_owner_result.error)
-    assert lockfile_owner_result.value is not None
-    return Result(value=lockfile_owner_result.value == requested_owner_path)
+    for candidate in (Path.home, lambda: Path(tempfile.gettempdir()), lambda: Path("/")):
+        try:
+            path = candidate()
+            if path.is_dir():
+                return Result(value=path)
+        except (OSError, RuntimeError):
+            continue
+    return Result(error="RUNTIME_CWD_UNAVAILABLE: no usable home, temp, or root directory")
 
 
-def _startup_lock_path(requested_config_path: str) -> Result[Path, str]:
-    """Build per-config startup lock path in ``~/.tela``."""
+# @shell_complexity: distinguish a pinned owner, path-resolution failures, and hash-only fallback.
+def _startup_lock_path(
+    requested_config_path: str, *, owner_path: str | None = None
+) -> Result[Path, str]:
+    """Build a startup lock path; the fallback key is not a config load path."""
 
-    normalized_result = _normalize_config_path(requested_config_path)
-    if normalized_result.is_err:
-        return Result(error=normalized_result.error)
-    assert normalized_result.value is not None
-    normalized = normalized_result.value
-    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    spelling = validate_config_path_spelling(requested_config_path)
+    if spelling.is_err:
+        return Result(error=spelling.error)
+
+    key = owner_path
+    if key is None:
+        try:
+            path = Path(requested_config_path).expanduser()
+            try:
+                absolute_path = path.absolute()
+            except FileNotFoundError:
+                # Only a vanished cwd permits a hash-only fallback, never an
+                # invalid config lookup or traversal through a missing parent.
+                if ".." in path.parts:
+                    raise
+                stable_cwd = resolve_stable_runtime_cwd()
+                if stable_cwd.value is None:
+                    return Result(error=stable_cwd.error)
+                key = str(stable_cwd.value / path)
+            else:
+                resolved = resolve_config_path(absolute_path, missing="preserve")
+                if resolved.value is None:
+                    return Result(error=resolved.error)
+                key = str(resolved.value)
+        except (OSError, RuntimeError) as exc:
+            return Result(error=f"CONFIG_PATH_RESOLVE_ERROR: {exc}")
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return Result(
         value=STARTUP_LOCK_DIR / f"{STARTUP_LOCK_PREFIX}{digest}{STARTUP_LOCK_SUFFIX}"
     )
@@ -92,11 +141,11 @@ def _startup_lock_path(requested_config_path: str) -> Result[Path, str]:
 
 # @shell_complexity: Lifecycle event handlers with inherently branching behavior — routes/priorities/status modes are mutually exclusive by design.
 def _try_acquire_startup_lock(
-    requested_config_path: str,
+    requested_config_path: str, *, owner_path: str | None = None
 ) -> Result[IO[str] | None, str]:
     """Try to acquire non-blocking startup leadership lock for config."""
 
-    lock_path_result = _startup_lock_path(requested_config_path)
+    lock_path_result = _startup_lock_path(requested_config_path, owner_path=owner_path)
     if lock_path_result.is_err:
         return Result(error=lock_path_result.error)
     assert lock_path_result.value is not None
@@ -136,7 +185,7 @@ def _release_startup_lock(lock_handle: IO[str] | None) -> None:
 def _wait_for_owned_live_lockfile(
     *,
     timeout_seconds: float,
-    requested_config_path: str,
+    owner_path: str | None,
     read_lockfile: ReadLockfile,
     expected_pid: int | None = None,
 ) -> Result[LockfileData, str]:
@@ -154,11 +203,7 @@ def _wait_for_owned_live_lockfile(
             if expected_pid is not None and lockfile.pid != expected_pid:
                 time.sleep(FOLLOWER_WAIT_POLL_SECONDS)
                 continue
-            owned_result = _lockfile_owned_by_config(lockfile, requested_config_path)
-            if owned_result.is_err:
-                return Result(error=owned_result.error)
-            assert owned_result.value is not None
-            if not owned_result.value:
+            if owner_path not in (None, lockfile.config_path):
                 time.sleep(FOLLOWER_WAIT_POLL_SECONDS)
                 continue
             return Result(value=lockfile)
@@ -189,21 +234,21 @@ def discover_or_autostart(
     a leader lock is held for the same config.
     """
 
+    # Resolve the request once. The lockfile already contains the canonical
+    # owner captured by serve; resolving it again could transfer ownership.
+    requested = resolve_config_path(config_path, missing="wildcard")
+    if requested.is_err:
+        return Result(error=requested.error)
+    owner_path = str(requested.value) if requested.value is not None else None
+
     immediate_result = read_lockfile()
-    if immediate_result.is_ok:
-        assert immediate_result.value is not None
-        immediate_owned_result = _lockfile_owned_by_config(
-            immediate_result.value,
-            config_path,
-        )
-        if immediate_owned_result.is_err:
-            return Result(error=immediate_owned_result.error)
-        assert immediate_owned_result.value is not None
-        if immediate_owned_result.value:
-            return Result(value=immediate_result.value)
+    if immediate_result.value is not None and owner_path in (
+        None, immediate_result.value.config_path
+    ):
+        return immediate_result
 
     for _attempt in range(START_RACE_RETRIES):
-        lock_result = _try_acquire_startup_lock(config_path)
+        lock_result = _try_acquire_startup_lock(config_path, owner_path=owner_path)
         if lock_result.is_err:
             return Result(error=lock_result.error)
         lock_handle = lock_result.value
@@ -211,19 +256,20 @@ def discover_or_autostart(
         if lock_handle is not None:
             try:
                 race_wait_result = wait_for_live_lockfile(RACE_WAIT_SECONDS, None)
-                if race_wait_result.is_ok:
-                    assert race_wait_result.value is not None
-                    race_owned_result = _lockfile_owned_by_config(
-                        race_wait_result.value,
-                        config_path,
-                    )
-                    if race_owned_result.is_err:
-                        return Result(error=race_owned_result.error)
-                    assert race_owned_result.value is not None
-                    if race_owned_result.value:
-                        return Result(value=race_wait_result.value)
+                if race_wait_result.value is not None and owner_path in (
+                    None, race_wait_result.value.config_path
+                ):
+                    return race_wait_result
 
-                start_result = autostart_serve(config_path, default_profile)
+                launch_path = owner_path
+                if launch_path is None:
+                    # Anchor a wildcard before handing it to the launcher, so
+                    # its relative-path fallback cannot rewrite a failed lookup.
+                    resolved = resolve_config_path(config_path, missing="preserve")
+                    if resolved.value is None:
+                        return Result(error=resolved.error)
+                    launch_path = str(resolved.value)
+                start_result = autostart_serve(launch_path, default_profile)
                 if start_result.is_err:
                     continue
                 assert start_result.value is not None
@@ -233,24 +279,17 @@ def discover_or_autostart(
                     lockfile_wait_timeout_seconds,
                     spawned_pid,
                 )
-                if wait_result.is_ok:
-                    assert wait_result.value is not None
-                    wait_owned_result = _lockfile_owned_by_config(
-                        wait_result.value,
-                        config_path,
-                    )
-                    if wait_owned_result.is_err:
-                        return Result(error=wait_owned_result.error)
-                    assert wait_owned_result.value is not None
-                    if wait_owned_result.value:
-                        return Result(value=wait_result.value)
+                if wait_result.value is not None and owner_path in (
+                    None, wait_result.value.config_path
+                ):
+                    return wait_result
                 continue
             finally:
                 _release_startup_lock(lock_handle)
 
         follower_wait_result = _wait_for_owned_live_lockfile(
             timeout_seconds=lockfile_wait_timeout_seconds,
-            requested_config_path=config_path,
+            owner_path=owner_path,
             read_lockfile=read_lockfile,
         )
         if follower_wait_result.is_ok:

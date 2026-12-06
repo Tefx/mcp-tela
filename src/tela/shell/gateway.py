@@ -1161,8 +1161,6 @@ async def gateway_prepare_startup(
 ) -> Result[None, str]:
     """Prepare runtime state and upstream server before downstream convergence."""
 
-    gateway_runtime.set_runtime_converge_event(asyncio.Event())
-
     effective_config = tela_config or TelaConfig()
 
     # Build manifest snapshot before connecting (reflects config-defined servers only)
@@ -1181,6 +1179,13 @@ async def gateway_prepare_startup(
     assert upstream_server_result.value is not None
     upstream_server = upstream_server_result.value
 
+    # Audit must be available before publishing a running gateway, even if
+    # there are no downstream servers and preparation is sufficient for ready.
+    audit_result = await audit_init(effective_config.audit)
+    if audit_result.is_err:
+        return Result(error=audit_result.error)
+
+    gateway_runtime.set_runtime_converge_event(asyncio.Event())
     _wire_upstream_handlers(upstream_server)
     _register_http_routes(upstream_server)
     _wire_reload_notifications()
@@ -1216,10 +1221,6 @@ async def gateway_converge_startup(
     connect_result = await connect_all(runtime_config.servers, tool_lists=tool_lists)
     if connect_result.is_err:
         return Result(error=connect_result.error)
-
-    audit_result = await audit_init(runtime_config.audit)
-    if audit_result.is_err:
-        return Result(error=audit_result.error)
 
     reaper = ConnectionReaper(
         ReaperConfig.from_tela_config(runtime_config), use_runtime_config=True

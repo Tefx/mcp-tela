@@ -64,7 +64,10 @@ def get_lifecycle_status_facts() -> Result[LifecycleStatusFacts, str]:
     configured_servers = set(snapshot.config.servers) if snapshot.config else set()
     attempted_servers = set(startup.attempted_servers)
 
-    if server_count == 0:
+    if not snapshot.running:
+        state = "warming"
+        degraded_reason = None
+    elif server_count == 0:
         state = "ready"
         degraded_reason = None
     elif startup.in_progress_servers:

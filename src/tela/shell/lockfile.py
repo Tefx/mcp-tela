@@ -6,10 +6,12 @@ Implementation is added in the corresponding runtime step.
 
 from __future__ import annotations
 
+import fcntl
 import os
-from pathlib import Path
 import secrets
 import subprocess
+from collections.abc import Callable
+from pathlib import Path
 
 from tela.core.contracts import post, pre
 from tela.core.models import LockfileData
@@ -30,6 +32,7 @@ __all__ = [
     "write_lockfile",
     "read_lockfile",
     "delete_lockfile",
+    "delete_lockfile_if_owned",
     "delete_lockfile_if_stale",
     "generate_bearer_token",
 ]
@@ -88,6 +91,22 @@ def _is_zombie_process(pid: int) -> Result[bool, str]:
     return Result(value="Z" in result.stdout.strip().upper())
 
 
+def _lock_discovery_directory() -> Result[int | None, str]:
+    """Lock the stable directory inode, not the atomically replaced file."""
+    try:
+        fd = os.open(LOCKFILE_PATH.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return Result(value=None)
+    except OSError as exc:
+        return Result(error=f"LOCKFILE_GUARD_ERROR: {exc}")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        return Result(error=f"LOCKFILE_GUARD_ERROR: {exc}")
+    return Result(value=fd)
+
+
 @pre(lambda data: isinstance(data, LockfileData))
 @post(
     lambda result: (
@@ -97,6 +116,7 @@ def _is_zombie_process(pid: int) -> Result[bool, str]:
         )
     )
 )
+# @shell_complexity: atomic publication handles directory, guard, and temp-file cleanup failures separately.
 def write_lockfile(data: LockfileData) -> Result[None, str]:
     """Persist ``LockfileData`` to ``~/.tela/gateway.lock``.
 
@@ -110,13 +130,20 @@ def write_lockfile(data: LockfileData) -> Result[None, str]:
         ``Result[None, str]``
     """
 
-    temp_path = LOCKFILE_PATH.with_name(f"{LOCKFILE_PATH.name}{LOCKFILE_TMP_SUFFIX}")
     try:
         LOCKFILE_PATH.parent.mkdir(
             parents=True, exist_ok=True, mode=LOCKFILE_DIRECTORY_MODE
         )
         LOCKFILE_PATH.parent.chmod(LOCKFILE_DIRECTORY_MODE)
+    except OSError as exc:
+        return Result(error=f"LOCKFILE_WRITE_ERROR: {exc}")
 
+    guard = _lock_discovery_directory()
+    if guard.value is None:
+        return Result(error=f"LOCKFILE_WRITE_ERROR: {guard.error or 'directory removed'}")
+
+    temp_path = LOCKFILE_PATH.with_name(f"{LOCKFILE_PATH.name}{LOCKFILE_TMP_SUFFIX}")
+    try:
         payload = data.model_dump_json()
         temp_path.write_text(payload, encoding="utf-8")
         temp_path.chmod(LOCKFILE_FILE_MODE)
@@ -128,6 +155,8 @@ def write_lockfile(data: LockfileData) -> Result[None, str]:
         except Exception:
             pass
         return Result(error=f"LOCKFILE_WRITE_ERROR: {exc}")
+    finally:
+        os.close(guard.value)
 
 
 @post(
@@ -180,35 +209,49 @@ def read_lockfile() -> Result[LockfileData, str]:
     return Result(value=data)
 
 
-# @shell_orchestration: stale cleanup must re-read current on-disk state to avoid deleting a fresh lockfile published by a newly started live server.
-# @shell_complexity: stale compare-and-delete must branch across read failures, parse failures, live/stale distinction, and delete outcome.
 def delete_lockfile_if_stale() -> Result[bool, str]:
-    """Delete the lockfile only when the current on-disk entry is still stale.
+    """Delete the current lockfile only if its process is still stale."""
+    return _delete_matching_lockfile(is_stale)
 
-    This is the compare-and-delete form used by discovery/autostart wait loops.
-    It prevents a stale-read caller from deleting a newer live lockfile that was
-    published after the stale read but before cleanup executed.
-    """
 
-    try:
-        raw = LOCKFILE_PATH.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return Result(value=False)
-    except OSError as exc:
-        return Result(error=f"LOCKFILE_READ_ERROR: {exc}")
+def delete_lockfile_if_owned(expected_pid: int) -> Result[bool, str]:
+    """Delete the current lockfile only if it belongs to the expected PID."""
+    return _delete_matching_lockfile(lambda data: data.pid == expected_pid)
 
-    try:
-        data = LockfileData.model_validate_json(raw)
-    except Exception as exc:
-        return Result(error=f"LOCKFILE_PARSE_ERROR: {exc}")
 
-    if not is_stale(data):
+# @shell_complexity: conditional cleanup distinguishes guard, read, parse, and unlink outcomes.
+def _delete_matching_lockfile(matches: Callable[[LockfileData], bool]) -> Result[bool, str]:
+    """Keep publication excluded from the ownership read through unlink."""
+    guard = _lock_discovery_directory()
+    if guard.is_err:
+        return Result(error=guard.error)
+    if guard.value is None:
         return Result(value=False)
 
-    delete_result = delete_lockfile()
-    if delete_result.is_err:
-        return Result(error=delete_result.error)
-    return Result(value=True)
+    try:
+        try:
+            raw = LOCKFILE_PATH.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return Result(value=False)
+        except (OSError, UnicodeError) as exc:
+            return Result(error=f"LOCKFILE_READ_ERROR: {exc}")
+
+        try:
+            data = LockfileData.model_validate_json(raw)
+        except ValueError as exc:
+            return Result(error=f"LOCKFILE_PARSE_ERROR: {exc}")
+        if not matches(data):
+            return Result(value=False)
+
+        try:
+            LOCKFILE_PATH.unlink()
+        except FileNotFoundError:
+            return Result(value=False)
+        except OSError as exc:
+            return Result(error=f"LOCKFILE_DELETE_ERROR: {exc}")
+        return Result(value=True)
+    finally:
+        os.close(guard.value)
 
 
 @post(

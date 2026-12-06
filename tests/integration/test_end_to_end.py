@@ -7,13 +7,23 @@ Tests verify the full path: CLI entrypoint -> start_command -> bind_gateway_star
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
+import pytest
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.types import EmbeddedResource, TextResourceContents
+
 from tela.commands.start import start_command
-from tela.core.models import AuthMode, GatewayTransport
+from tela.core.models import AuthMode, EnforcementVerdict, GatewayTransport, LockfileData
 from tela.shell.config_loader import load_config
 from tela.shell.gateway import bind_gateway_startup, gateway_shutdown, gateway_start
 from tela.shell.upstream import handle_initialize, handle_tools_call, handle_tools_list
@@ -329,3 +339,287 @@ def test_end_to_end_real_stdio_server_enumerate_and_call() -> None:
             assert shutdown_result.is_ok
 
     asyncio.run(_run())
+
+
+def _cli_env(home: Path, runtime: Path) -> dict[str, str]:
+    return {
+        "PATH": os.defpath, "HOME": str(home), "TMPDIR": str(runtime),
+        "XDG_RUNTIME_DIR": str(runtime), "XDG_STATE_HOME": str(runtime / "state"),
+        "XDG_CONFIG_HOME": str(runtime / "config"), "NO_PROXY": "127.0.0.1,localhost",
+    }
+
+
+async def _stop_autostarted_daemon(config: Path, pid: int | None = None) -> None:
+    # Autostart detaches before publication; also find a child on startup failure.
+    processes = subprocess.check_output(
+        ["ps", "-axww", "-o", "pid=,pgid=,command="], text=True, timeout=5,
+    )
+    groups = {pid} if pid is not None else set()
+    suffix = f"-m tela serve --config {config} --idle-timeout 300"
+    for row in processes.splitlines():
+        process, group, command = row.split(maxsplit=2)
+        if process == group and command.endswith(suffix):
+            groups.add(int(group))
+    for group in groups:
+        with suppress(ProcessLookupError):
+            os.kill(group, signal.SIGTERM)
+    try:
+        async with asyncio.timeout(5):
+            while groups:
+                for group in groups.copy():
+                    try:
+                        os.killpg(group, 0)
+                    except ProcessLookupError:
+                        groups.discard(group)
+                if groups:
+                    await asyncio.sleep(0.05)
+    finally:
+        for group in groups:
+            with suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGKILL)
+
+
+_DIRECTORY_CONFIG_SPELLINGS = ("tela.yaml/.", "tela.yaml/", "missing.yaml/", "missing.yaml/.")
+
+
+def test_connect_does_not_recast_a_running_daemons_config_owner(tmp_path: Path) -> None:
+    asyncio.run(_exercise_config_owner_replacement(tmp_path))
+
+
+async def _exercise_config_owner_replacement(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    home, work, cfg = (root / name for name in ("home", "work", "config"))
+    for directory in (home, work, cfg, cfg / "child"):
+        directory.mkdir()
+    env = _cli_env(home, root)
+    a, b = cfg / "a.yaml", cfg / "b.yaml"
+    for path, profile in ((a, "alpha"), (b, "bravo")):
+        path.write_text(json.dumps({
+            "profiles": {profile: {"name": profile, "default": True}},
+            "auth": {"mode": "open"},
+        }), encoding="utf-8")
+    # Keep a distinct watcher's input stable: replacing A with this symlink
+    # must not trigger a reload that obscures which process served the call.
+    os.utime(b, (1, 1))
+    (home / "hop").symlink_to(cfg / "child", target_is_directory=True)
+    (work / "hop").symlink_to(cfg / "child", target_is_directory=True)
+    (work / "link.yaml").symlink_to(a)
+    lock_path = home / ".tela" / "gateway.lock"
+
+    async def list_profiles(config: str) -> list[dict[str, object]]:
+        server = StdioServerParameters(
+            command=sys.executable, args=["-m", "tela", "connect", "--config", config],
+            cwd=work, env=env,
+        )
+        async with asyncio.timeout(20):
+            async with stdio_client(server) as streams, ClientSession(*streams) as client:
+                await client.initialize()
+                result = await client.call_tool("tela_list_profiles", {})
+        assert not result.isError, result
+        (content,) = result.content
+        assert isinstance(content, EmbeddedResource)
+        assert isinstance(content.resource, TextResourceContents)
+        return json.loads(content.resource.text)
+
+    access_log = root / "serve.stdout"
+    with (root / "serve.stderr").open("w") as stderr, access_log.open("w") as stdout:
+        daemon = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "tela", "serve", "--config", "~/hop/../a.yaml",
+            cwd=work, env=env, stderr=stderr, stdout=stdout,
+        )
+        try:
+            async with asyncio.timeout(10):
+                while not lock_path.exists():
+                    assert daemon.returncode is None, (root / "serve.stderr").read_text()
+                    await asyncio.sleep(0.05)
+            published = LockfileData.model_validate_json(lock_path.read_bytes())
+            assert published.pid == daemon.pid and published.config_path == str(a)
+            alpha = [{"profile_id": "alpha", "capabilities": {}, "default": True}]
+            bravo = [{"profile_id": "bravo", "capabilities": {}, "default": True}]
+            for spelling in ("link.yaml", "hop/../a.yaml", "~/hop/../a.yaml", "tela.yaml"):
+                assert await list_profiles(spelling) == alpha
+                assert LockfileData.model_validate_json(lock_path.read_bytes()) == published
+
+            (work / "tela.yaml").symlink_to(a)
+            connect_requests = access_log.read_text().count('"POST /connect ')
+            assert connect_requests > 0  # Positive control: valid bridges attached.
+            for spelling in _DIRECTORY_CONFIG_SPELLINGS:
+                rejected = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-m", "tela", "connect", "--config", spelling],
+                    cwd=work, env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=10,
+                )
+                assert rejected.returncode != 0, rejected.stderr
+                assert "CONFIG_PATH_RESOLVE_ERROR:" in rejected.stderr
+                assert not rejected.stdout
+                assert LockfileData.model_validate_json(lock_path.read_bytes()) == published
+                assert not list(lock_path.parent.glob("startup.*.lock"))
+            assert access_log.read_text().count('"POST /connect ') == connect_requests
+
+            replacement = cfg / "replacement"
+            replacement.symlink_to(b.name)
+            replacement.replace(a)
+            assert await list_profiles(str(b)) == bravo
+            new_publication = LockfileData.model_validate_json(lock_path.read_bytes())
+            assert new_publication.pid != daemon.pid
+            assert new_publication.config_path == str(b)
+            assert daemon.returncode is None
+        finally:
+            if daemon.returncode is None:
+                with suppress(ProcessLookupError):
+                    daemon.terminate()
+                try:
+                    await asyncio.wait_for(daemon.wait(), timeout=5)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        daemon.kill()
+                    await daemon.wait()
+            await _stop_autostarted_daemon(b)
+
+
+@pytest.mark.parametrize("command", ["serve", "connect"])
+@pytest.mark.parametrize("prefix", ["not-a-directory", "missing_dir"])
+def test_remote_cli_rejects_invalid_parent_traversal(
+    tmp_path: Path, command: str, prefix: str
+) -> None:
+    root = tmp_path.resolve()
+    home = root / "home"
+    home.mkdir()
+    (root / "not-a-directory").touch()
+    # A lexical rewrite must not reach even the parser for the sibling file.
+    (root / "tela.yaml").write_text("[", encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, "-m", "tela", command, "--config", str(root / prefix / ".." / "tela.yaml")],
+        cwd=root, env=_cli_env(home, root), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert completed.returncode != 0
+    assert "CONFIG_PATH_RESOLVE_ERROR:" in completed.stderr
+    assert not (home / ".tela" / "gateway.lock").exists()
+
+
+@pytest.mark.parametrize("spelling", _DIRECTORY_CONFIG_SPELLINGS)
+def test_serve_cli_rejects_directory_config_spelling(tmp_path: Path, spelling: str) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (tmp_path / "tela.yaml").write_text(
+        "profiles:\n  dev:\n    name: dev\n    default: true\nauth:\n  mode: open\n",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, "-m", "tela", "serve", "--config", spelling, "--idle-timeout", "1"],
+        cwd=tmp_path, env=_cli_env(home, tmp_path), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert completed.returncode != 0, completed.stderr
+    assert "CONFIG_PATH_RESOLVE_ERROR:" in completed.stderr
+    # The lockfile writer creates this directory before publishing.
+    assert not (home / ".tela").exists()
+
+
+def test_connect_survives_unlinked_worktree_and_bridge_cwd(tmp_path: Path) -> None:
+    """Cold autostart survives both worktree deletion and loss of the live bridge cwd."""
+    asyncio.run(_exercise_unlinked_cwd(tmp_path))
+
+
+async def _exercise_unlinked_cwd(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    home, runtime, worktree, project, live_cwd = (
+        root / name for name in ("home", "runtime", "worktree", "project", "live-bridge")
+    )
+    for directory in (home, runtime, worktree, project, live_cwd):
+        directory.mkdir(mode=0o700)
+    config = root / "tela.yaml"
+    audit = runtime / "audit.jsonl"
+    lock_path = home / ".tela" / "gateway.lock"
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "fastmcp_stdio_server.py"
+    # JSON is valid YAML and quotes absolute fixture paths without shell interpolation.
+    config.write_text(json.dumps({
+        "servers": {"local_stdio": {
+            "name": "local_stdio", "command": sys.executable, "args": [str(fixture)],
+            "env": {"TELA_TEST_EXPECT_CWD": str(home)}, "default_posture": "read_only",
+        }},
+        "profiles": {"dev": {"name": "dev", "default": True,
+                             "capabilities": {"local_stdio": "read_only"}}},
+        "auth": {"mode": "open"},
+        "audit": {"output": str(audit)},
+    }), encoding="utf-8")
+    env = _cli_env(home, runtime)
+    daemon_pid: int | None = None
+
+    async def send(bridge: asyncio.subprocess.Process, message: dict[str, object]) -> None:
+        assert bridge.stdin is not None
+        bridge.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+        await bridge.stdin.drain()
+
+    async def request(bridge: asyncio.subprocess.Process, request_id: int, method: str,
+                      params: dict[str, object]) -> dict:
+        assert bridge.stdout is not None
+        async with asyncio.timeout(20):
+            await send(bridge, {"id": request_id, "method": method, "params": params})
+            while line := await bridge.stdout.readline():
+                response = json.loads(line)
+                if response.get("id") == request_id:
+                    assert "error" not in response, response
+                    return response["result"]
+        pytest.fail(f"Bridge closed before responding to {method}")
+
+    async def inspect_caller(bridge: asyncio.subprocess.Process, request_id: int) -> dict:
+        result = await request(bridge, request_id, "tools/call", {
+            "name": "inspect_meta", "arguments": {},
+        })
+        assert result["isError"] is False, result
+        caller = json.loads(result["content"][0]["text"])["x-tela-caller"]
+        assert caller["tela_pid"] == bridge.pid
+        assert caller["parent_pid"] == os.getpid()
+        assert bridge.returncode is None
+        return caller
+
+    async def run_bridge(cwd: Path, *, inspect: bool = False, unlink: bool = False) -> None:
+        nonlocal daemon_pid
+        with (runtime / f"{cwd.name}.stderr").open("wb") as stderr:
+            bridge = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "tela", "connect", "--config", str(config),
+                cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+            )
+            try:
+                init = await request(bridge, 1, "initialize", {
+                    "protocolVersion": "2025-03-26", "capabilities": {},
+                    "clientInfo": {"name": "cwd-smoke", "version": "1"},
+                })
+                assert "serverInfo" in init
+                await send(bridge, {"method": "notifications/initialized"})
+                current = LockfileData.model_validate_json(lock_path.read_bytes())
+                if daemon_pid is None:
+                    daemon_pid = current.pid
+                assert current.pid == daemon_pid
+                if inspect:
+                    caller = await inspect_caller(bridge, 2)
+                    assert caller["cwd"] == str(cwd)
+                if unlink:
+                    shutil.rmtree(cwd)
+                    caller = await inspect_caller(bridge, 3)
+                    assert "cwd" not in caller
+            finally:
+                assert bridge.stdin is not None
+                bridge.stdin.close()
+                try:
+                    await asyncio.wait_for(bridge.wait(), timeout=5)
+                except TimeoutError:
+                    bridge.kill()
+                    await bridge.wait()
+            assert bridge.returncode == 0, (runtime / f"{cwd.name}.stderr").read_text()
+
+    try:
+        assert not lock_path.exists()
+        await run_bridge(worktree)
+        shutil.rmtree(worktree)
+        await run_bridge(project, inspect=True)
+        await run_bridge(live_cwd, inspect=True, unlink=True)
+        calls = [json.loads(line) for line in audit.read_text().splitlines()]
+        verdicts = [entry["verdict"] for entry in calls if entry["tool_name"] == "inspect_meta"]
+        assert verdicts == [EnforcementVerdict.ALLOW.value] * 3
+        assert LockfileData.model_validate_json(lock_path.read_bytes()).pid == daemon_pid
+    finally:
+        await _stop_autostarted_daemon(config, daemon_pid)
