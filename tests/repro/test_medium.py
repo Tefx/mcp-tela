@@ -108,32 +108,35 @@ class TestM6BoundedAuditStore:
         asyncio.run(audit_set_max_entries(10000))
 
 
-# --- M7: FastMCP importable ---
+# M7 ledger: the 0.3 contract retires the standalone distribution, not MCP.
 
 
-class TestM7FastMCPImportable:
-    """M7: FastMCP must be importable as runtime dependency proof.
+def test_official_mcp_sdk_lists_tools_without_standalone_fastmcp() -> None:
+    from datetime import timedelta
+    from importlib.metadata import PackageNotFoundError, distribution
+    from importlib.util import find_spec
 
-    Per pyproject.toml, fastmcp>=2.0.0 is a declared runtime dependency.
-    This test proves the packaged runtime is complete by asserting the
-    dependency is available at import time.
+    from mcp.server import Server
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from mcp.types import Tool
 
-    Since fastmcp is declared in project.dependencies, a missing import
-    indicates a packaging regression, not an environment exception.
-    Test failure must surface this regression rather than skip silently.
-    """
+    with pytest.raises(PackageNotFoundError):
+        distribution("fastmcp")
+    assert find_spec("fastmcp") is None
 
-    def test_fastmcp_v2_importable(self) -> None:
-        """Assert fastmcp (FastMCP v2+) is importable via canonical path.
+    async def list_tools() -> list[Tool]:
+        server = Server("dependency-witness")
 
-        FastMCP v2+ uses 'from fastmcp import FastMCP' as the canonical import.
-        This test proves the packaged runtime dependency is available.
-        If this test fails, the packaging or dependency installation is broken.
-        """
-        from fastmcp import FastMCP  # noqa: F401
+        @server.list_tools()
+        async def tools() -> list[Tool]:
+            return [Tool(name="read", inputSchema={"type": "object"})]
 
-        # Import succeeded - the declared runtime dependency is available
-        # No exception means the packaged runtime is complete
+        async with create_connected_server_and_client_session(
+            server, read_timeout_seconds=timedelta(seconds=2)
+        ) as client:
+            return (await client.list_tools()).tools
+
+    assert asyncio.run(list_tools()) == [Tool(name="read", inputSchema={"type": "object"})]
 
 
 # --- M8: Unset env var errors ---
@@ -144,14 +147,15 @@ class TestM8UnsetEnvVar:
 
     def test_unset_env_var_raises(self) -> None:
         from tela.core.config import parse_config
-        from tela.core.errors import ConfigContractError
+        from tela.core.errors import CONFIG_ENV_UNSET, ConfigContractError
 
         raw = {
-            "auth": {"mode": "token", "secrets": ["${NONEXISTENT_VAR}"]},
+            "version": "0.3.0",
+            "servers": {"fs": {"command": "${NONEXISTENT_VAR}"}},
         }
-        with pytest.raises(ConfigContractError) as exc_info:
+        with pytest.raises(ConfigContractError, match="NONEXISTENT_VAR") as exc_info:
             parse_config(raw, {})
-        assert "NONEXISTENT_VAR" in str(exc_info.value.message)
+        assert exc_info.value.code == CONFIG_ENV_UNSET
 
 
 # --- M10: Default posture bridged to enforcement ---
@@ -166,13 +170,17 @@ class TestM10DefaultPosture:
         server = ServerConfig(name="fs", default_posture=Posture.READ_ONLY)
         assert server.default_posture == Posture.READ_ONLY
 
-    def test_default_posture_used_in_classification(self) -> None:
+    def test_default_posture_used_in_enforcement(self) -> None:
+        from tela.core.enforcement import decide_tool
         from tela.core.family import resolve_tools
-        from tela.core.models import ServerConfig
+        from tela.core.models import ProfileConfig, ServerConfig
 
-        raw_tools = [{"name": "read_file", "inputSchema": {}}]
+        raw_tools = [{"name": "read_file", "inputSchema": {"type": "object"}}]
         server = ServerConfig(
             name="fs", command="cmd", default_posture=Posture.READ_ONLY
         )
-        resolved = resolve_tools("fs", server, raw_tools)
-        assert len(resolved) == 1
+        tool, = resolve_tools("fs", server, raw_tools)
+        profile = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_ONLY})
+        assert tool.posture is None
+        assert decide_tool(tool, profile, server.default_posture).verdict is EnforcementVerdict.ALLOW
+        assert decide_tool(tool, profile, Posture.NONE).verdict is EnforcementVerdict.DENY

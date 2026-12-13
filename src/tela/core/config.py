@@ -1,35 +1,22 @@
-"""Core parsing and validation for tela configuration authority.
-
-The local config file remains runtime source of truth. Core functions transform
-already-provided data and enforce deterministic validation contracts.
-"""
+"""Pure admission of Tela configuration from decoded data and supplied env."""
 
 from __future__ import annotations
 
+import re
 from typing import Mapping
+from urllib.parse import urlsplit
 
-from tela.core.contracts import pre, post
 from pydantic import ValidationError
 
-from tela.core.models import AuthMode, ProfileConfig, TelaConfig
-from tela.core.catalog import merge_with_builtins
+from tela.core.errors import CONFIG_ENV_UNSET, CONFIG_PARSE_ERROR, ConfigContractError
+from tela.core.models import ServerConfig, TelaConfig
 
 
-# Re-export for backward compatibility
-from tela.core.errors import ConfigContractError, NESTED_TELA_PREFIX_REQUIRED  # noqa: F401
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
-@pre(
-    lambda value, env_vars: (
-        isinstance(value, str) and all(isinstance(key, str) for key in env_vars.keys())
-    )
-)
-@post(lambda result: "$\x00" not in result)
-def _expand_env_token(value: str, env_vars: Mapping[str, str]) -> str:
-    """Expand `$VAR` and `${VAR}` tokens using supplied environment map.
-
-    Unknown variables are left unchanged for deterministic parse behavior.
-    """
+def expand_env_vars(value: str, env_vars: Mapping[str, str]) -> str:
+    """Expand `$VAR` and `${VAR}` once, rejecting unset variables."""
 
     result: list[str] = []
     index = 0
@@ -40,310 +27,178 @@ def _expand_env_token(value: str, env_vars: Mapping[str, str]) -> str:
             index += 1
             continue
 
-        if index + 1 < len(value) and value[index + 1] == "{":
-            closing = value.find("}", index + 2)
-            if closing == -1:
+        start = index + 1
+        if start < len(value) and value[start] == "{":
+            end = value.find("}", start + 1)
+            if end == -1:
                 result.append(char)
                 index += 1
                 continue
-            var_name = value[index + 2 : closing]
-            replacement = env_vars.get(var_name)
-            if replacement is None:
-                raise ConfigContractError(
-                    code="CONFIG_ENV_UNSET",
-                    message=f"Environment variable '{var_name}' is not set. Unset variables cause a startup error.",
-                )
-            result.append(replacement)
-            index = closing + 1
-            continue
+            var_name = value[start + 1 : end]
+            index = end + 1
+        else:
+            end = start
+            while end < len(value) and (value[end].isalnum() or value[end] == "_"):
+                end += 1
+            if end == start:
+                result.append(char)
+                index += 1
+                continue
+            var_name = value[start:end]
+            index = end
 
-        end = index + 1
-        while end < len(value) and (value[end].isalnum() or value[end] == "_"):
-            end += 1
-        if end == index + 1:
-            result.append(char)
-            index += 1
-            continue
-        var_name = value[index + 1 : end]
         replacement = env_vars.get(var_name)
         if replacement is None:
             raise ConfigContractError(
-                code="CONFIG_ENV_UNSET",
-                message=f"Environment variable '{var_name}' is not set. Unset variables cause a startup error.",
+                CONFIG_ENV_UNSET, f"Environment variable {var_name!r} is not set."
             )
         result.append(replacement)
-        index = end
 
     return "".join(result)
 
 
-# Public alias per DESIGN.md: expand_env_vars(value: str, env_vars: dict[str, str]) -> str
-expand_env_vars = _expand_env_token
-
-
-@pre(
-    lambda value, env_vars: (
-        isinstance(value, (str, int, float, bool, list, dict, type(None)))
-        and all(isinstance(key, str) for key in env_vars.keys())
-    )
-)
-@post(
-    lambda result: isinstance(result, (str, int, float, bool, list, dict, type(None)))
-)
 def _expand_env_in_object(value: object, env_vars: Mapping[str, str]) -> object:
-    """Recursively expand env tokens in string leaves."""
-
     if isinstance(value, str):
-        return _expand_env_token(value, env_vars)
+        return expand_env_vars(value, env_vars)
     if isinstance(value, list):
         return [_expand_env_in_object(item, env_vars) for item in value]
     if isinstance(value, dict):
-        return {
-            key: _expand_env_in_object(item, env_vars) for key, item in value.items()
-        }
-    return value
+        return {key: _expand_env_in_object(item, env_vars) for key, item in value.items()}
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    raise ConfigContractError(CONFIG_PARSE_ERROR, "Unsupported configuration value type.")
 
 
-@pre(
-    lambda raw, env_vars: (
-        all(isinstance(key, str) for key in raw.keys())
-        and all(isinstance(key, str) for key in env_vars.keys())
-    )
-)
-@post(lambda result: result.auth.mode in (AuthMode.OPEN, AuthMode.TOKEN))
-def parse_config(raw: Mapping[str, object], env_vars: Mapping[str, str]) -> TelaConfig:
-    """Parse raw configuration into `TelaConfig`.
-
-    Server env contract:
-    - `servers.<name>.env` accepts `dict[str, str]`.
-    - Omitted `env` defaults to `{}`.
-    - `${VAR}` placeholders in env values are expanded using `env_vars`.
-    - Unresolved placeholders raise `ConfigContractError(code="CONFIG_ENV_UNSET", ...)`.
-
-    Args:
-        raw: Parsed YAML object graph for local runtime config.
-        env_vars: Environment mapping used for `${VAR}` expansion.
-
-    Returns:
-        A `TelaConfig` model representing the contract surface for downstream
-        validation and startup orchestration.
-
-    Raises:
-        ConfigContractError: When raw data cannot be parsed into contract model.
-
-    Examples:
-        >>> cfg = parse_config({"profiles": {}, "auth": {"mode": "token", "secrets": ["$K"]}}, {"K": "abc"})
-        >>> cfg.auth.secrets
-        ['abc']
-    """
+def parse_config(raw: object, env_vars: Mapping[str, str]) -> TelaConfig:
+    """Admit a versioned mapping; only mapping keys can supply identities."""
+    if not isinstance(raw, Mapping):
+        raise ConfigContractError(CONFIG_PARSE_ERROR, "Configuration must be a mapping.")
+    if "version" not in raw:
+        raise ConfigContractError(CONFIG_PARSE_ERROR, "The version field is required.")
 
     try:
-        expanded = _expand_env_in_object(dict(raw), env_vars)
-        if not isinstance(expanded, dict):
-            raise ConfigContractError(
-                code="CONFIG_PARSE_ERROR",
-                message="Top-level configuration must be a mapping.",
-            )
-        # Inject name from dict keys for servers and profiles sections.
-        # INTERFACES.md specifies that the YAML key IS the server/profile name.
+        data = {
+            key: value if key == "version" else _expand_env_in_object(value, env_vars)
+            for key, value in raw.items()
+        }
         for section in ("servers", "profiles"):
-            if section in expanded and isinstance(expanded[section], dict):
-                for key, value in expanded[section].items():
-                    if isinstance(value, dict):
-                        if "name" not in value:
-                            value["name"] = key
-        config = TelaConfig.model_validate(expanded)
-        # Wire in builtin profiles when user provides none
-        if not config.profiles:
-            config = config.model_copy(
-                update={"profiles": merge_with_builtins(config.profiles)}
-            )
-        return config
+            entries = data.get(section)
+            if not isinstance(entries, dict):
+                continue  # The model reports invalid collection shapes.
+            for name, entry in entries.items():
+                if not isinstance(entry, dict):
+                    continue
+                if "name" in entry or "id" in entry:
+                    raise ConfigContractError(
+                        CONFIG_PARSE_ERROR,
+                        f"{section}: inline name/id is not allowed; use the mapping key.",
+                    )
+                entry["name"] = name  # The expanded tree doesn't alias the input.
+        config = TelaConfig.model_validate(data)
+    except RecursionError:
+        raise ConfigContractError(
+            CONFIG_PARSE_ERROR, "Configuration is cyclic or nested too deeply."
+        ) from None
     except ValidationError as exc:
         details = "; ".join(
-            f"{'.'.join(str(item) for item in err['loc'])}: {err['msg']}"
-            for err in exc.errors()
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors(include_input=False, include_context=False)
         )
-        raise ConfigContractError(
-            code="CONFIG_PARSE_ERROR",
-            message=f"Configuration parse failed: {details}",
-        ) from exc
+        raise ConfigContractError(CONFIG_PARSE_ERROR, details) from None
+
+    errors = validate_config(config)
+    if errors:
+        raise errors[0]
+    return config
 
 
-@pre(
-    lambda config, cli_default_profile=None: (
-        isinstance(config, TelaConfig)
-        and (cli_default_profile is None or len(cli_default_profile) > 0)
-    )
-)
-@post(
-    lambda result: (
-        isinstance(result, list)
-        and all(isinstance(e, str) and len(e) > 0 for e in result)
-    )
-)
-def validate_config(
-    config: TelaConfig, cli_default_profile: str | None = None
-) -> list[str]:
-    """Validate cross-field config constraints.
+def _is_remote_url(value: str) -> bool:
+    try:
+        url = urlsplit(value)
+        return (
+            url.scheme in {"http", "https"}
+            and bool(url.hostname)
+            and not any(ch.isspace() for ch in value)
+            and url.username is None
+            and url.port != 0
+        )
+    except ValueError:
+        return False
 
-    Contract includes open-mode default-profile rules:
-    - CLI `--default-profile` takes precedence over config `default: true`.
-    - Open mode rejects missing default profile selection.
-    - Open mode rejects ambiguous `default: true` declarations.
 
-    Args:
-        config: Parsed config model.
-        cli_default_profile: Optional CLI override from `--default-profile`.
-
-    Returns:
-        List of validation error codes/messages. Empty list means valid.
-
-    Examples:
-        >>> cfg = TelaConfig(profiles={"dev": ProfileConfig(name="dev", default=True)}, auth={"mode": "open"})
-        >>> validate_config(cfg)
-        []
-    """
-
-    errors: list[str] = []
-
-    if requires_open_mode_default_resolution(config.auth.mode):
-        try:
-            resolve_open_mode_default_profile(
-                config.profiles,
-                cli_default_profile=cli_default_profile,
+def _validate_transport(server: ServerConfig) -> ConfigContractError | None:
+    name = server.name
+    if server.command is None and server.url is None:
+        return ConfigContractError(
+            "SERVER_MISSING_TRANSPORT", f"Server {name!r} must define command or url."
+        )
+    if server.command is not None:
+        if server.url is not None:
+            return ConfigContractError(
+                "SERVER_AMBIGUOUS_TRANSPORT",
+                f"Server {name!r} must define command or url, not both.",
             )
-        except ConfigContractError as exc:
-            errors.append(f"{exc.code}: {exc.message}")
+        if server.headers:
+            return ConfigContractError(
+                "SERVER_HEADERS_WITH_STDIO",
+                f"Server {name!r}: headers require a URL transport.",
+            )
+        if server.transport is not None:
+            return ConfigContractError(
+                "SERVER_REMOTE_TRANSPORT_WITH_STDIO",
+                f"Server {name!r}: HTTP/SSE requires a URL.",
+            )
+    elif server.url is not None:
+        if not _is_remote_url(server.url):
+            return ConfigContractError(
+                "SERVER_INVALID_URL",
+                f"Server {name!r}: expected an HTTP(S) URL without userinfo.",
+            )
+        if server.args:
+            return ConfigContractError(
+                "SERVER_ARGS_WITH_URL",
+                f"Server {name!r}: args require a command transport.",
+            )
+    return None
 
-    if config.auth.mode == AuthMode.TOKEN and len(config.auth.secrets) == 0:
-        errors.append(
-            "TOKEN_MODE_SECRETS_MISSING: token mode requires at least one secret."
-        )
 
+def validate_config(config: TelaConfig) -> list[ConfigContractError]:
+    """Check static references and constraints without downstream inventory."""
+    errors: list[ConfigContractError] = []
     for name, server in config.servers.items():
-        has_command = server.command is not None
-        has_url = server.url is not None
-        if not has_command and not has_url:
-            errors.append(
-                f"SERVER_MISSING_TRANSPORT: server '{name}' must define either 'command' or 'url'."
-            )
-        elif has_command and has_url:
-            errors.append(
-                f"SERVER_AMBIGUOUS_TRANSPORT: server '{name}' must define either 'command' or 'url', not both."
-            )
-        elif has_command and server.headers:
-            errors.append(
-                f"SERVER_HEADERS_WITH_STDIO: server '{name}' uses 'command' transport, but 'headers' are configured. Headers are only supported for 'url' HTTP/SSE transports."
-            )
-
-        if server.tool_prefix is not None:
-            if server.tool_prefix.startswith("tela_") or server.tool_prefix.startswith("tela."):
-                errors.append(
-                    f"SERVER_RESERVED_PREFIX: server '{name}' tool_prefix '{server.tool_prefix}' "
-                    "uses reserved 'tela_' or 'tela.' namespace."
-                )
-            if "." in server.tool_prefix:
-                errors.append(
-                    f"SERVER_INVALID_PREFIX: server '{name}' tool_prefix '{server.tool_prefix}' "
-                    "contains invalid dotted syntax; use snake_case."
-                )
-
-        if server.nested_gateway and not server.tool_prefix:
-            errors.append(
-                f"{NESTED_TELA_PREFIX_REQUIRED}: server '{name}' explicitly set "
-                "nested_gateway but omitted tool_prefix."
-            )
-
+        if server.name != name:
+            errors.append(ConfigContractError(
+                CONFIG_PARSE_ERROR, f"Server {name!r} has inconsistent identity."
+            ))
+        transport_error = _validate_transport(server)
+        if transport_error is not None:
+            errors.append(transport_error)
+        if (
+            any("\x00" in arg for arg in server.args)
+            or any("=" in key or "\x00" in value for key, value in server.env.items())
+        ):
+            errors.append(ConfigContractError(
+                CONFIG_PARSE_ERROR, f"Server {name!r} has invalid arguments or environment."
+            ))
+        headers = server.headers
+        if len({key.lower() for key in headers}) != len(headers) or any(
+            _HEADER_NAME.fullmatch(key) is None
+            or value != value.strip(" \t")
+            or any(ch != "\t" and not 32 <= ord(ch) <= 126 for ch in value)
+            for key, value in headers.items()
+        ):
+            errors.append(ConfigContractError(
+                "SERVER_INVALID_HEADERS", f"Server {name!r} has invalid or duplicate HTTP headers."
+            ))
+    for name, profile in config.profiles.items():
+        if profile.name != name:
+            errors.append(ConfigContractError(
+                CONFIG_PARSE_ERROR, f"Profile {name!r} has inconsistent identity."
+            ))
+        for provider in profile.tool_overrides:
+            if provider not in config.servers:
+                errors.append(ConfigContractError(
+                    "CONFIG_UNKNOWN_PROVIDER",
+                    f"Profile {name!r} refers to unknown provider {provider!r}.",
+                ))
     return errors
-
-
-@pre(
-    lambda profiles, cli_default_profile=None: (
-        all(isinstance(name, str) for name in profiles.keys())
-        and (cli_default_profile is None or len(cli_default_profile) > 0)
-    )
-)
-@post(lambda result: len(result) > 0)
-def resolve_open_mode_default_profile(
-    profiles: Mapping[str, ProfileConfig],
-    cli_default_profile: str | None = None,
-) -> str:
-    """Resolve profile binding for open mode.
-
-    Precedence contract:
-    1. CLI `--default-profile` if provided.
-    2. Else exactly one profile with `default=True`.
-
-    Rejection contract:
-    - raise `ConfigContractError(code="PROFILE_NOT_FOUND", ...)` when CLI
-      profile name is not present in `profiles`.
-    - raise `ConfigContractError(code="OPEN_MODE_DEFAULT_PROFILE_MISSING", ...)`
-      when neither source yields a default profile.
-    - raise `ConfigContractError(code="OPEN_MODE_DEFAULT_PROFILE_AMBIGUOUS", ...)`
-      when multiple profiles are marked `default=True`.
-
-    Args:
-        profiles: Name-to-profile map from local config.
-        cli_default_profile: Optional CLI override.
-
-    Returns:
-        Resolved profile name for open-mode connection binding.
-
-    Raises:
-        ConfigContractError: For missing, unknown, or ambiguous defaults.
-
-    Examples:
-        >>> resolve_open_mode_default_profile({"dev": ProfileConfig(name="dev", default=True)})
-        'dev'
-    """
-
-    if cli_default_profile is not None:
-        if cli_default_profile not in profiles:
-            raise ConfigContractError(
-                code="PROFILE_NOT_FOUND",
-                message=(
-                    f"CLI default profile '{cli_default_profile}' was not found "
-                    "in local configuration profiles."
-                ),
-            )
-        return cli_default_profile
-
-    defaults = [name for name, profile in profiles.items() if profile.default]
-    if len(defaults) == 1:
-        return defaults[0]
-    if len(defaults) == 0:
-        raise ConfigContractError(
-            code="OPEN_MODE_DEFAULT_PROFILE_MISSING",
-            message=(
-                "Open mode requires either CLI --default-profile or exactly one "
-                "profile with default=true."
-            ),
-        )
-
-    conflicts = ", ".join(sorted(defaults))
-    raise ConfigContractError(
-        code="OPEN_MODE_DEFAULT_PROFILE_AMBIGUOUS",
-        message=(f"Open mode has multiple default profiles marked true: {conflicts}."),
-    )
-
-
-@pre(lambda auth_mode: auth_mode in (AuthMode.OPEN, AuthMode.TOKEN))
-@post(lambda result: isinstance(result, bool))
-def requires_open_mode_default_resolution(auth_mode: AuthMode) -> bool:
-    """Declare whether open-mode default resolution must execute.
-
-    Args:
-        auth_mode: Parsed authentication mode.
-
-    Returns:
-        `True` only when mode is `AuthMode.OPEN`.
-
-    Examples:
-        >>> requires_open_mode_default_resolution(AuthMode.OPEN)
-        True
-        >>> requires_open_mode_default_resolution(AuthMode.TOKEN)
-        False
-    """
-
-    return auth_mode == AuthMode.OPEN

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 
 import pytest
 
@@ -14,35 +13,30 @@ from tela.core.models import (
 )
 
 
-# --- H1: Contracts must actually check ---
+# H1 ledger: the 0.3 contract retires decorator enforcement and the identity-
+# lambda source scan. Keep behavioral checks for real admission and policy
+# preconditions; run the same tests under ordinary and optimized Python.
 
 
-class TestH1ContractEnforcement:
-    """H1: @pre/@post must not be identity lambdas."""
+class TestH1ExplicitPreconditions:
+    def test_empty_provider_identity_is_rejected(self) -> None:
+        from tela.core.family import resolve_tools
+        from tela.core.models import ServerConfig
 
-    def test_pre_post_actually_check(self) -> None:
-        """Trigger a contract violation and verify it raises."""
-        from tela.core.config import parse_config
-        from tela.core.errors import ConfigContractError
+        server = ServerConfig(name="fs", command="cmd")
+        inventory = [{"name": "read", "inputSchema": {"type": "object"}}]
+        assert len(resolve_tools("fs", server, inventory)) == 1
+        with pytest.raises(ValueError, match="provider id must be a non-empty identifier"):
+            resolve_tools("", server, inventory)
 
-        with pytest.raises((ConfigContractError, Exception)):
-            parse_config({"auth": {"mode": "invalid_mode"}}, {})
+    def test_explicit_none_cannot_inherit_an_allowing_default(self) -> None:
+        from tela.core.enforcement import check_posture
+        from tela.core.models import Posture
 
-    def test_no_pure_identity_lambda_in_core_contracts(self) -> None:
-        """Core modules must not have pure identity lambdas in @pre/@post."""
-        from pathlib import Path
-
-        core_dir = Path("src/tela/core")
-        # Match only EXACT identity: "lambda x: x)" or "lambda result: result)"
-        identity_re = re.compile(r"@(?:pre|post)\(\s*lambda\s+(\w+)\s*:\s*\1\s*\)")
-
-        for py_file in core_dir.glob("*.py"):
-            if py_file.name == "__init__.py":
-                continue
-            source = py_file.read_text()
-            matches = identity_re.findall(source)
-            if matches:
-                pytest.fail(f"{py_file.name} has pure identity lambda in contract")
+        default = Posture.READ_ONLY
+        ceiling = Posture.READ_WRITE
+        assert check_posture(None, ceiling, default).verdict is EnforcementVerdict.ALLOW
+        assert check_posture(Posture.NONE, ceiling, default).verdict is EnforcementVerdict.DENY
 
 
 # --- H2: Concurrent audit writes ---

@@ -1,197 +1,74 @@
-"""Tests for the 3-step enforcement chain."""
+"""Complete profile authority matrix, including explicit and effective NONE."""
 
-from __future__ import annotations
+from itertools import product
 
-from tela.core.enforcement import (
-    check_family_admission,
-    check_posture,
-    check_tool_override,
-    enforce,
-    posture_le,
-)
+import pytest
+from hypothesis import given, strategies as st
+
+from tela.core.enforcement import check_posture, decide_tool, enforce, posture_le
+from tela.core.family import resolve_tools
 from tela.core.models import (
-    EnforcementResult,
-    EnforcementVerdict,
-    Posture,
-    ProfileConfig,
-    ProfileToolOverrides,
-    ResolvedTool,
+    EnforcementResult, EnforcementVerdict, Posture, ProfileConfig,
+    ProfileToolOverrides, ServerConfig, ToolOverride,
 )
 
-ALLOW = EnforcementResult(verdict=EnforcementVerdict.ALLOW)
+
+_ALLOW = EnforcementVerdict.ALLOW
+_DENY = EnforcementVerdict.DENY
+_POSTURES = tuple(Posture)
 
 
-# --- posture_le ---
-
-
-def test_posture_le_same() -> None:
-    assert posture_le(Posture.READ_ONLY, Posture.READ_ONLY) is True
-
-
-def test_posture_le_lower() -> None:
-    assert posture_le(Posture.READ_ONLY, Posture.DESTRUCTIVE) is True
-
-
-def test_posture_le_higher() -> None:
-    assert posture_le(Posture.DESTRUCTIVE, Posture.READ_ONLY) is False
-
-
-# --- check_family_admission ---
-
-
-def test_family_admission_allowed() -> None:
-    p = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_WRITE})
-    assert check_family_admission("fs", p).verdict == EnforcementVerdict.ALLOW
-
-
-def test_family_admission_denied() -> None:
-    p = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_WRITE})
-    r = check_family_admission("shell", p)
-    assert r.verdict == EnforcementVerdict.DENY
-    assert r.denied_by == "family_admission"
-
-
-# --- check_tool_override ---
-
-
-def test_tool_override_none() -> None:
-    p = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_WRITE})
-    assert check_tool_override("read_file", "fs", p) is None
-
-
-def test_tool_override_deny() -> None:
-    p = ProfileConfig(
-        name="dev",
-        capabilities={"fs": Posture.READ_WRITE},
-        tool_overrides={
-            "fs": ProfileToolOverrides(
-                overrides={"delete_file": EnforcementVerdict.DENY}
-            )
-        },
-    )
-    r = check_tool_override("delete_file", "fs", p)
-    assert r is not None
-    assert r.verdict == EnforcementVerdict.DENY
-
-
-def test_tool_override_allow() -> None:
-    p = ProfileConfig(
-        name="dev",
-        capabilities={"fs": Posture.READ_ONLY},
-        tool_overrides={
-            "fs": ProfileToolOverrides(overrides={"special": EnforcementVerdict.ALLOW})
-        },
-    )
-    r = check_tool_override("special", "fs", p)
-    assert r is not None
-    assert r.verdict == EnforcementVerdict.ALLOW
-
-
-# --- check_posture ---
-
-
-def test_posture_within_ceiling() -> None:
-    assert (
-        check_posture(Posture.READ_ONLY, Posture.READ_WRITE, Posture.NONE).verdict
-        == EnforcementVerdict.ALLOW
-    )
-
-
-def test_posture_exceeds_ceiling() -> None:
-    r = check_posture(Posture.DESTRUCTIVE, Posture.READ_ONLY, Posture.NONE)
-    assert r.verdict == EnforcementVerdict.DENY
-
-
-def test_posture_unclassified_with_default() -> None:
-    assert (
-        check_posture(None, Posture.READ_WRITE, Posture.READ_ONLY).verdict
-        == EnforcementVerdict.ALLOW
-    )
-
-
-def test_posture_unclassified_with_none_default() -> None:
-    r = check_posture(None, Posture.READ_WRITE, Posture.NONE)
-    assert r.verdict == EnforcementVerdict.DENY
-    assert r.error_code == "TOOL_UNCLASSIFIED"
-
-
-# --- enforce (full chain) ---
-
-
-def test_enforce_allows_valid_tool() -> None:
-    tool = ResolvedTool(
-        name="read_file", server_name="fs", family="fs", posture=Posture.READ_ONLY
-    )
-    profile = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_WRITE})
-    assert (
-        enforce("read_file", tool, profile, ALLOW, Posture.NONE).verdict
-        == EnforcementVerdict.ALLOW
-    )
-
-
-def test_enforce_denies_unadmitted_family() -> None:
-    tool = ResolvedTool(
-        name="cmd", server_name="shell", family="shell", posture=Posture.DESTRUCTIVE
-    )
-    profile = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_WRITE})
-    r = enforce("cmd", tool, profile, ALLOW, Posture.NONE)
-    assert r.verdict == EnforcementVerdict.DENY
-    assert r.denied_by == "family_admission"
-
-
-def test_enforce_denies_posture_exceedance() -> None:
-    tool = ResolvedTool(
-        name="write_file", server_name="fs", family="fs", posture=Posture.READ_WRITE
-    )
-    profile = ProfileConfig(name="reader", capabilities={"fs": Posture.READ_ONLY})
-    r = enforce("write_file", tool, profile, ALLOW, Posture.NONE)
-    assert r.verdict == EnforcementVerdict.DENY
-
-
-def test_enforce_override_allow_does_not_bypass_posture_ceiling() -> None:
-    tool = ResolvedTool(
-        name="special", server_name="fs", family="fs", posture=Posture.DESTRUCTIVE
-    )
+@pytest.mark.parametrize("classified,ceiling,default,rule", product(
+    (None, *_POSTURES), (None, *_POSTURES), _POSTURES, (None, _ALLOW, _DENY),
+))
+def test_decision_matrix(classified, ceiling, default, rule) -> None:
+    facts = resolve_tools("fs", ServerConfig(
+        name="fs", command="cmd", family="io", tool_prefix="disk_",
+        tool_overrides={"read": ToolOverride(posture=classified)},
+    ), [{"name": "read", "inputSchema": {}}], target_revision="handle-1")
     profile = ProfileConfig(
-        name="dev",
-        capabilities={"fs": Posture.READ_ONLY},
-        tool_overrides={
-            "fs": ProfileToolOverrides(overrides={"special": EnforcementVerdict.ALLOW})
-        },
+        name="configured", capabilities={} if ceiling is None else {"io": ceiling},
+        tool_overrides={} if rule is None else {"fs": ProfileToolOverrides(overrides={"read": rule})},
     )
-    result = enforce("special", tool, profile, ALLOW, Posture.NONE)
-    assert result.verdict == EnforcementVerdict.DENY
-    assert result.denied_by == "posture_ceiling"
+    result = decide_tool(facts[0], profile, default)
+    effective = default if classified is None else classified
+    allowed_postures = {
+        None: (), Posture.NONE: (), Posture.READ_ONLY: (Posture.READ_ONLY,),
+        Posture.READ_WRITE: (Posture.READ_ONLY, Posture.READ_WRITE),
+        Posture.DESTRUCTIVE: (Posture.READ_ONLY, Posture.READ_WRITE, Posture.DESTRUCTIVE),
+    }
+    expected_stage = (
+        "family_admission" if ceiling is None else
+        "tool_override" if rule is _DENY else
+        None if effective in allowed_postures[ceiling] else "posture_ceiling"
+    )
+    assert result.verdict is (_ALLOW if expected_stage is None else _DENY)
+    assert result.denied_by == expected_stage
+    if expected_stage == "posture_ceiling" and classified is None and default is Posture.NONE:
+        assert result.error_code == "TOOL_UNCLASSIFIED"
 
 
-def test_enforce_override_denies() -> None:
-    tool = ResolvedTool(
-        name="danger", server_name="fs", family="fs", posture=Posture.READ_ONLY
-    )
-    profile = ProfileConfig(
-        name="dev",
-        capabilities={"fs": Posture.READ_WRITE},
-        tool_overrides={
-            "fs": ProfileToolOverrides(overrides={"danger": EnforcementVerdict.DENY})
-        },
-    )
-    r = enforce("danger", tool, profile, ALLOW, Posture.NONE)
-    assert r.verdict == EnforcementVerdict.DENY
-    assert r.denied_by == "tool_override"
+def test_explicit_none_is_denied_even_with_higher_ceiling_and_default() -> None:
+    assert check_posture(Posture.NONE, Posture.READ_WRITE, Posture.NONE).verdict is _DENY
+    assert check_posture(Posture.NONE, Posture.READ_WRITE, Posture.READ_ONLY).verdict is _DENY
 
 
-def test_enforce_override_allow_within_ceiling_still_allows() -> None:
-    tool = ResolvedTool(
-        name="read_special", server_name="fs", family="fs", posture=Posture.READ_ONLY
-    )
-    profile = ProfileConfig(
-        name="dev",
-        capabilities={"fs": Posture.READ_ONLY},
-        tool_overrides={
-            "fs": ProfileToolOverrides(
-                overrides={"read_special": EnforcementVerdict.ALLOW}
-            )
-        },
-    )
-    r = enforce("read_special", tool, profile, ALLOW, Posture.NONE)
-    assert r.verdict == EnforcementVerdict.ALLOW
+@given(st.sampled_from(_POSTURES), st.sampled_from(_POSTURES), st.sampled_from(_POSTURES))
+def test_posture_order_is_reflexive_antisymmetric_transitive(a, b, c) -> None:
+    assert posture_le(a, a)
+    if posture_le(a, b) and posture_le(b, a):
+        assert a is b
+    if posture_le(a, b) and posture_le(b, c):
+        assert posture_le(a, c)
+
+
+def test_call_adapter_cannot_substitute_routing_name_or_override_transport_denial() -> None:
+    cfg = ServerConfig(name="fs", command="cmd", tool_prefix="disk_")
+    fact, = resolve_tools("fs", cfg, [{"name": "read", "inputSchema": {}}], target_revision="h1")
+    profile = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_ONLY})
+    admission = EnforcementResult(verdict=_ALLOW)
+    assert enforce("read", fact, profile, admission, Posture.READ_ONLY).verdict is _ALLOW
+    assert enforce(fact.name, fact, profile, admission, Posture.READ_ONLY).verdict is _DENY
+    assert enforce("", fact, profile, admission, Posture.READ_ONLY).verdict is _DENY
+    denial = EnforcementResult(verdict=_DENY, denied_by="transport")
+    assert enforce("read", fact, profile, denial, Posture.READ_ONLY) is denial

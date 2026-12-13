@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 
-from tela.core.contracts import post, pre
 from tela.core.errors import DOWNSTREAM_UNAVAILABLE
 from tela.core.models import TelaError
 
@@ -14,8 +13,6 @@ _ELIGIBLE_RUNTIME_ERRORS: tuple[str, ...] = (
 )
 
 
-@pre(lambda exc: isinstance(exc, Exception))
-@post(lambda result: isinstance(result, str) and len(result) > 0)
 def get_exception_text(exc: Exception) -> str:
     """Return normalized exception text for recovery diagnostics.
 
@@ -24,11 +21,11 @@ def get_exception_text(exc: Exception) -> str:
         'RuntimeError: boom'
     """
 
+    if not isinstance(exc, Exception):
+        raise TypeError("exc must be an Exception")
     return f"{type(exc).__name__}: {exc}"
 
 
-@pre(lambda exc: isinstance(exc, Exception))
-@post(lambda result: isinstance(result, bool))
 def is_recovery_eligible_exception(exc: Exception) -> bool:
     """Classify transport failures that are safe for one automatic retry.
 
@@ -39,6 +36,8 @@ def is_recovery_eligible_exception(exc: Exception) -> bool:
         False
     """
 
+    if not isinstance(exc, Exception):
+        raise TypeError("exc must be an Exception")
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return False
     if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
@@ -49,7 +48,6 @@ def is_recovery_eligible_exception(exc: Exception) -> bool:
     return False
 
 
-@post(lambda result: isinstance(result, TelaError))
 def build_recovery_error(
     server_name: str,
     *,

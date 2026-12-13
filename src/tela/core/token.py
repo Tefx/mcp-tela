@@ -12,7 +12,6 @@ import json
 from datetime import datetime
 from typing import Literal, Mapping
 
-from tela.core.contracts import pre, post
 from tela.core.models import (
     CapabilityToken,
     EnforcementResult,
@@ -21,16 +20,6 @@ from tela.core.models import (
 )
 
 
-@pre(lambda token_fields: isinstance(token_fields, Mapping))
-@post(
-    lambda result: (
-        isinstance(result, dict)
-        and "signature" not in result
-        and result.get("token_version") == "0.1.0"
-        and isinstance(result.get("persona_ref"), str)
-        and isinstance(result.get("instance_id"), str)
-    )
-)
 def canonicalize_token_fields(token_fields: Mapping[str, object]) -> dict[str, object]:
     """Return the canonical capability-token payload used for signing.
 
@@ -51,6 +40,9 @@ def canonicalize_token_fields(token_fields: Mapping[str, object]) -> dict[str, o
     Raises:
         ValueError: If a required signing field is missing or ``None``.
     """
+    if not isinstance(token_fields, Mapping):
+        raise AssertionError("Precondition failed for canonicalize_token_fields")
+
     canonical = {
         key: value
         for key, value in token_fields.items()
@@ -71,15 +63,15 @@ def canonicalize_token_fields(token_fields: Mapping[str, object]) -> dict[str, o
             "Capability token payload missing required signing fields: "
             + ", ".join(missing)
         )
+    if (
+        canonical["token_version"] != "0.1.0"
+        or not isinstance(canonical["persona_ref"], str)
+        or not isinstance(canonical["instance_id"], str)
+    ):
+        raise AssertionError("Postcondition failed for canonicalize_token_fields")
     return canonical
 
 
-@pre(
-    lambda token_fields, secret: (
-        isinstance(token_fields, dict) and isinstance(secret, str) and len(secret) > 0
-    )
-)
-@post(lambda result: isinstance(result, str) and len(result) > 0)
 def compute_signature(token_fields: dict, secret: str) -> str:
     """Compute HMAC-SHA256 signature over token fields.
 
@@ -98,6 +90,9 @@ def compute_signature(token_fields: dict, secret: str) -> str:
     Returns:
         Hex-encoded HMAC-SHA256 signature.
     """
+    if not isinstance(token_fields, dict) or not isinstance(secret, str) or not secret:
+        raise AssertionError("Precondition failed for compute_signature")
+
     canonical = json.dumps(token_fields, sort_keys=True, separators=(",", ":"))
     return hmac.new(
         secret.encode("utf-8"),
@@ -106,10 +101,6 @@ def compute_signature(token_fields: dict, secret: str) -> str:
     ).hexdigest()
 
 
-@pre(
-    lambda expires_at, now_iso: isinstance(expires_at, str) and isinstance(now_iso, str)
-)
-@post(lambda result: isinstance(result, bool))
 def is_expired(expires_at: str, now_iso: str) -> bool:
     """Check if a token has expired.
 
@@ -128,21 +119,14 @@ def is_expired(expires_at: str, now_iso: str) -> bool:
     Returns:
         True if the token has expired.
     """
+    if not isinstance(expires_at, str) or not isinstance(now_iso, str):
+        raise AssertionError("Precondition failed for is_expired")
+
     expires_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
     now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
     return now_dt >= expires_dt
 
 
-@pre(
-    lambda token, secrets, now_iso: (
-        isinstance(token, CapabilityToken)
-        and isinstance(secrets, list)
-        and len(secrets) > 0
-        and isinstance(now_iso, str)
-        and len(now_iso) > 0
-    )
-)
-@post(lambda result: isinstance(result, EnforcementResult))
 def validate_token(
     token: CapabilityToken,
     secrets: list[str],
@@ -168,6 +152,15 @@ def validate_token(
     Returns:
         EnforcementResult with verdict ALLOW or DENY.
     """
+    if not (
+        isinstance(token, CapabilityToken)
+        and isinstance(secrets, list)
+        and secrets
+        and isinstance(now_iso, str)
+        and now_iso
+    ):
+        raise AssertionError("Precondition failed for validate_token")
+
     token_fields = canonicalize_token_fields(token.model_dump())
 
     # Try each secret (dual-key rotation)
@@ -198,19 +191,6 @@ def validate_token(
     return EnforcementResult(verdict=EnforcementVerdict.ALLOW)
 
 
-@pre(
-    lambda token, secrets, now_iso: (
-        isinstance(token, CapabilityToken)
-        and len(token.token_id) > 0
-        and len(token.profile_id) > 0
-        and len(token.signature) > 0
-        and isinstance(secrets, list)
-        and len(secrets) > 0
-        and isinstance(now_iso, str)
-        and len(now_iso) > 0
-    )
-)
-@post(lambda result: isinstance(result, TokenInitBinding))
 def resolve_token_init_binding(
     token: CapabilityToken,
     secrets: list[str],
@@ -244,30 +224,22 @@ def resolve_token_init_binding(
     Returns:
         TokenInitBinding with validation result and profile binding.
     """
+    if not (
+        isinstance(token, CapabilityToken)
+        and token.token_id
+        and token.profile_id
+        and token.signature
+        and isinstance(secrets, list)
+        and secrets
+        and isinstance(now_iso, str)
+        and now_iso
+    ):
+        raise AssertionError("Precondition failed for resolve_token_init_binding")
+
     token_result = validate_token(token, secrets, now_iso)
     return TokenInitBinding(token_result=token_result, profile_id=token.profile_id)
 
 
-@pre(
-    lambda profile, secret, token_id="tok_auto", expires_at="2099-12-31T23:59:59Z", issued_at="2026-01-01T00:00:00Z", persona_ref="persona.default", instance_id="instance.default", token_version="0.1.0": (
-        isinstance(profile, str)
-        and len(profile) > 0
-        and isinstance(secret, str)
-        and len(secret) > 0
-        and isinstance(token_id, str)
-        and len(token_id) > 0
-        and isinstance(expires_at, str)
-        and len(expires_at) > 0
-        and isinstance(issued_at, str)
-        and len(issued_at) > 0
-        and isinstance(persona_ref, str)
-        and len(persona_ref) > 0
-        and isinstance(instance_id, str)
-        and len(instance_id) > 0
-        and token_version == "0.1.0"
-    )
-)
-@post(lambda result: isinstance(result, CapabilityToken))
 def create_token(
     profile: str,
     secret: str,
@@ -303,6 +275,14 @@ def create_token(
     Returns:
         Signed CapabilityToken.
     """
+    if token_version != "0.1.0" or not all(
+        isinstance(value, str) and value
+        for value in (
+            profile, secret, token_id, expires_at, issued_at, persona_ref, instance_id
+        )
+    ):
+        raise AssertionError("Precondition failed for create_token")
+
     fields: dict[str, str] = {
         "token_id": token_id,
         "profile_id": profile,

@@ -6,15 +6,17 @@ instead of fragile source-text matching.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from pydantic import ValidationError
 
 from tela.core.models import (
     AuditConfig,
     AuditLevel,
-    AuthConfig,
     AuthMode,
     ConnectionContext,
+    CredentialRole,
     EnforcementResult,
     EnforcementVerdict,
     GatewayTransport,
@@ -29,6 +31,7 @@ from tela.core.models import (
     DefaultProfileResolutionStatus,
     ConnectRequest,
     DisconnectRequest,
+    VerifiedGrant,
 )
 
 
@@ -36,9 +39,9 @@ from tela.core.models import (
 
 
 class TestProfileConfig:
-    def test_default_field_defaults_to_false(self) -> None:
-        p = ProfileConfig(name="dev")
-        assert p.default is False
+    def test_default_field_is_retired(self) -> None:
+        with pytest.raises(ValidationError, match="Extra inputs"):
+            ProfileConfig.model_validate({"name": "dev", "default": False})
 
 
 class TestConnectRequest:
@@ -66,10 +69,6 @@ class TestDisconnectRequest:
         with pytest.raises(ValidationError):
             DisconnectRequest.model_validate({"connection_id": 1})
 
-    def test_default_field_can_be_set_true(self) -> None:
-        p = ProfileConfig(name="dev", default=True)
-        assert p.default is True
-
     def test_capabilities_default_empty(self) -> None:
         p = ProfileConfig(name="dev")
         assert p.capabilities == {}
@@ -92,36 +91,17 @@ class TestDisconnectRequest:
 
 
 class TestTelaConfig:
-    def test_resolved_default_profile_defaults_to_none(self) -> None:
+    def test_empty_runtime_model_has_version_and_no_implicit_profiles(self) -> None:
         cfg = TelaConfig()
-        assert cfg.resolved_default_profile is None
-
-    def test_resolved_default_profile_can_be_set(self) -> None:
-        cfg = TelaConfig(resolved_default_profile="dev")
-        assert cfg.resolved_default_profile == "dev"
-
-    def test_empty_config_is_valid(self) -> None:
-        cfg = TelaConfig()
+        assert cfg.version == "0.3.0"
         assert cfg.servers == {}
         assert cfg.profiles == {}
-
-    def test_auth_default(self) -> None:
-        cfg = TelaConfig()
-        assert cfg.auth.mode == AuthMode.TOKEN
-
-    def test_audit_default(self) -> None:
-        cfg = TelaConfig()
         assert cfg.audit.level == AuditLevel.L2
 
     def test_roundtrip_serialization(self) -> None:
-        cfg = TelaConfig(
-            profiles={"dev": ProfileConfig(name="dev", default=True)},
-            auth=AuthConfig(mode=AuthMode.OPEN),
-        )
-        data = cfg.model_dump()
-        restored = TelaConfig.model_validate(data)
-        assert restored.profiles["dev"].default is True
-        assert restored.auth.mode == AuthMode.OPEN
+        cfg = TelaConfig(profiles={"dev": ProfileConfig(name="dev", capabilities={"fs": Posture.READ_ONLY})})
+        restored = TelaConfig.model_validate(cfg.model_dump())
+        assert restored == cfg
 
 
 # --- Enum behavioral tests ---
@@ -137,6 +117,11 @@ class TestEnums:
     def test_auth_mode_values(self) -> None:
         assert AuthMode.TOKEN.value == "token"
         assert AuthMode.OPEN.value == "open"
+
+    def test_credential_role_values(self) -> None:
+        assert {role.value for role in CredentialRole} == {"data", "operator"}
+        assert CredentialRole("data") is CredentialRole.DATA
+        assert CredentialRole("operator") is CredentialRole.OPERATOR
 
     def test_gateway_transport_values(self) -> None:
         assert GatewayTransport.STDIO.value == "stdio"
@@ -197,17 +182,172 @@ class TestAuditConfig:
 # --- Runtime model behavioral tests ---
 
 
+@pytest.fixture
+def data_grant_input() -> dict[str, str]:
+    return {
+        "grant_id": "grant-1",
+        "grant_digest": "digest-1",
+        "subject": "alice",
+        "audience": "gateway",
+        "role": "data",
+        "profile_id": "dev",
+        "expires_at": "2026-01-01T01:00:00Z",
+    }
+
+
+class TestVerifiedGrant:
+    def test_data_grant_roundtrip(self, data_grant_input: dict[str, str]) -> None:
+        grant = VerifiedGrant.model_validate(data_grant_input)
+        assert grant.role is CredentialRole.DATA
+        assert grant.profile_id == "dev"
+        assert grant.expires_at == datetime(2026, 1, 1, 1, tzinfo=UTC)
+        assert grant.issued_at is None
+        assert grant.not_before is None
+        assert grant.revoked is False
+        assert VerifiedGrant.model_validate_json(grant.model_dump_json()) == grant
+
+    def test_operator_grant_has_no_profile(self, data_grant_input: dict[str, str]) -> None:
+        grant = VerifiedGrant.model_validate(
+            data_grant_input | {"role": "operator", "profile_id": None}
+        )
+        assert grant.role is CredentialRole.OPERATOR
+        assert grant.profile_id is None
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({"profile_id": None}, "data grants require a profile_id"),
+            ({"profile_id": " "}, "non-empty identifier"),
+            ({"role": "operator"}, "operator grants must not have a profile_id"),
+            ({"role": "admin"}, "'data' or 'operator'"),
+            ({"expires_at": "2026-01-01T01:00:00"}, "timezone"),
+            ({"not_before": "2026-01-01T00:00:00"}, "timezone"),
+            ({"issued_at": "2026-01-01T00:00:00"}, "timezone"),
+            (
+                {"issued_at": "2026-01-01T00:30:00-01:00"},
+                "issued_at must be at or before expires_at",
+            ),
+            (
+                {"issued_at": "2026-01-01T00:30:00Z", "not_before": "2026-01-01T01:00:00+01:00"},
+                "issued_at must be at or before not_before",
+            ),
+            (
+                {"not_before": "2026-01-01T00:30:00-01:00"},
+                "not_before must be at or before",
+            ),
+            ({"revoked": "false"}, "valid boolean"),
+        ],
+    )
+    def test_invalid_grant(
+        self,
+        data_grant_input: dict[str, str],
+        overrides: dict[str, object],
+        message: str,
+    ) -> None:
+        with pytest.raises(ValidationError, match=message):
+            VerifiedGrant.model_validate(data_grant_input | overrides)
+
+    def test_lifetime_bounds_may_be_equal(self, data_grant_input: dict[str, str]) -> None:
+        grant = VerifiedGrant.model_validate(data_grant_input | {
+            "issued_at": "2026-01-01T02:00:00+01:00",
+            "not_before": "2026-01-01T00:00:00-01:00",
+        })
+        assert grant.issued_at == grant.not_before == grant.expires_at
+
+    def test_rejects_raw_bearer_without_echoing_its_value(
+        self, data_grant_input: dict[str, str],
+    ) -> None:
+        raw_bearer = "example-secret-bearer"
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted") as exc:
+            VerifiedGrant.model_validate(data_grant_input | {"token": raw_bearer})
+        assert raw_bearer not in str(exc.value)
+        assert raw_bearer not in repr(exc.value)
+
+
 class TestRuntimeModels:
     def test_resolved_tool_construction(self) -> None:
         t = ResolvedTool(name="read_file", server_name="fs", family="filesystem")
         assert t.name == "read_file"
         assert t.posture is None
+        assert t.target_revision is None
+        assert t.contract_revision is None
+        assert t.meta is None
+
+    def test_resolved_tool_preserves_independent_revisions_and_metadata(self) -> None:
+        definition = {
+            "name": "read_file",
+            "raw_name": "read",
+            "server_name": "fs",
+            "family": "filesystem",
+            "target_revision": "target-1",
+            "contract_revision": "contract-1",
+            "meta": {"example.org/tool": {"labels": ["filesystem"], "enabled": True}},
+        }
+        tool = ResolvedTool.model_validate(definition)
+        refreshed = ResolvedTool.model_validate(
+            definition | {"contract_revision": "contract-2"}
+        )
+        assert tool.target_revision == refreshed.target_revision == "target-1"
+        assert tool.contract_revision == "contract-1"
+        assert refreshed.contract_revision == "contract-2"
+        assert tool.meta == refreshed.meta == definition["meta"]
+        assert ResolvedTool.model_validate_json(refreshed.model_dump_json()) == refreshed
 
     def test_connection_context_defaults(self) -> None:
         c = ConnectionContext(
             connection_id="c1", profile_id="dev", connected_at="2026-01-01T00:00:00Z"
         )
         assert c.tool_call_count == 0
+        assert (c.grant_id, c.grant_digest, c.subject, c.audience) == (None,) * 4
+        assert c.grant_expires_at is None
+
+    def test_connection_context_accepts_grant_binding(
+        self, data_grant_input: dict[str, str],
+    ) -> None:
+        grant = VerifiedGrant.model_validate(data_grant_input)
+        c = ConnectionContext(
+            connection_id="c1",
+            profile_id="dev",
+            connected_at="2026-01-01T00:00:00Z",
+            grant_id=grant.grant_id,
+            grant_digest=grant.grant_digest,
+            subject=grant.subject,
+            audience=grant.audience,
+            grant_expires_at=grant.expires_at,
+        )
+        assert (c.grant_id, c.grant_digest, c.subject, c.audience) == (
+            "grant-1", "digest-1", "alice", "gateway",
+        )
+        assert c.grant_expires_at == grant.expires_at
+        assert ConnectionContext.model_validate_json(c.model_dump_json()) == c
+
+    @pytest.mark.parametrize(
+        ("field", "value", "message"),
+        [
+            ("grant_id", None, "requires all grant identity fields and expiry"),
+            ("grant_digest", None, "requires all grant identity fields and expiry"),
+            ("subject", None, "requires all grant identity fields and expiry"),
+            ("audience", None, "requires all grant identity fields and expiry"),
+            ("grant_expires_at", None, "requires all grant identity fields and expiry"),
+            ("grant_digest", " ", "non-empty identifier"),
+            ("grant_expires_at", "2026-01-01T01:00:00", "timezone"),
+        ],
+    )
+    def test_connection_context_rejects_malformed_binding(
+        self, field: str, value: str | None, message: str,
+    ) -> None:
+        payload = {
+            "connection_id": "c1",
+            "profile_id": "dev",
+            "connected_at": "2026-01-01T00:00:00Z",
+            "grant_id": "grant-1",
+            "grant_digest": "digest-1",
+            "subject": "alice",
+            "audience": "gateway",
+            "grant_expires_at": "2026-01-01T01:00:00Z",
+        }
+        with pytest.raises(ValidationError, match=message):
+            ConnectionContext.model_validate(payload | {field: value})
 
     def test_enforcement_result_allow(self) -> None:
         r = EnforcementResult(verdict=EnforcementVerdict.ALLOW)

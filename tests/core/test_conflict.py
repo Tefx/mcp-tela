@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tela.core.conflict import ToolConflict, detect_conflicts
+from tela.core.conflict import ConflictType, ToolConflict, detect_conflicts
 from tela.core.models import ResolvedTool
 
 
@@ -50,3 +50,19 @@ def test_tool_conflict_model() -> None:
     c = ToolConflict(tool_name="t", servers=["a", "b"])
     assert c.tool_name == "t"
     assert c.servers == ["a", "b"]
+
+
+def test_detect_conflicts_retains_duplicates_within_one_provider() -> None:
+    tool = ResolvedTool(name="read", server_name="fs", family="fs")
+    assert detect_conflicts({"fs": [tool, tool]}) == [
+        ToolConflict(tool_name="read", servers=["fs"], conflict_type=ConflictType.NAME_COLLISION),
+    ]
+
+
+def test_detect_invalid_names_without_a_builtin_reservation() -> None:
+    invalid = ["tela.read", "other.read", "Invalid Name", "", "bad\nname"]
+    valid = ["tela_read", "readFile", "get-user", "x" * 128, "b" * 129]
+    tools = [ResolvedTool(name=name, server_name="fs", family="fs") for name in invalid + valid]
+    assert [(c.tool_name, c.conflict_type) for c in detect_conflicts({"fs": tools})] == [
+        (name, ConflictType.INVALID_NAME) for name in sorted(invalid)
+    ]

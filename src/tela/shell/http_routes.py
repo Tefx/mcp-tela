@@ -14,9 +14,6 @@ from typing import Mapping
 from tela.core.errors import (
     CONNECTION_NOT_FOUND,
     GATEWAY_NOT_STARTED,
-    is_auth_error,
-    is_connection_not_found_error,
-    is_gateway_not_started_error,
 )
 from tela.core.models import (
     ConnectRequest,
@@ -29,7 +26,6 @@ from tela.core.classification import (
     Recoverability,
     classify_attachment_display_state,
 )
-from tela.core.contracts import post, pre
 from tela.shell.result import Result
 from tela.shell.audit import (
     AuditPage,
@@ -123,14 +119,6 @@ def operator_audit_payload(page: AuditPage) -> Result[dict[str, object], str]:
     )
 
 
-@post(
-    lambda result: (
-        result.is_ok
-        and result.value is not None
-        and result.value.status == "ok"
-        and result.value.pid > 0
-    )
-)
 def handle_health() -> Result[HealthResponse, str]:
     """HTTP handler for `GET /health`.
 
@@ -153,36 +141,6 @@ def handle_health() -> Result[HealthResponse, str]:
     return Result(value=HealthResponse(status="ok", pid=os.getpid()))
 
 
-@pre(
-    lambda request_token, expected_token: (
-        isinstance(request_token, str) and isinstance(expected_token, str)
-    )
-)
-@post(
-    lambda result: (
-        (
-            result.is_ok
-            and result.value is not None
-            and result.value.active_connections == len(result.value.connections)
-            and isinstance(result.value.connected_servers, list)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_auth_error(result.error)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_gateway_not_started_error(result.error)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and result.error.startswith("AUDIT_QUERY_ERROR")
-        )
-    )
-)
 # @shell_complexity: status handler branches on auth/config/uptime/server-list patterns
 def handle_status(
     request_token: str, expected_token: str
@@ -214,6 +172,9 @@ def handle_status(
         >>> result.error.startswith("GATEWAY_NOT_STARTED")
         True
     """
+
+    if not isinstance(request_token, str) or not isinstance(expected_token, str):
+        raise AssertionError("Precondition failed for handle_status")
 
     auth_result = validate_bearer_token(request_token, expected_token)
     if auth_result.is_err:
@@ -271,21 +232,6 @@ def handle_status(
 
 
 # @shell_complexity: operator probe distinguishes absent runtime, status errors, lifecycle facts, and degraded fallback.
-@pre(lambda timeout_seconds=5.0: isinstance(timeout_seconds, int | float) and timeout_seconds > 0)
-@post(
-    lambda result: (
-        (
-            result.is_ok
-            and result.value is not None
-            and result.value.active_connections == len(result.value.connections)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_gateway_not_started_error(result.error)
-        )
-    )
-)
 def handle_operator_probe(
     timeout_seconds: float = 5.0,
 ) -> Result[OperatorProbeSnapshot, str]:
@@ -311,6 +257,9 @@ def handle_operator_probe(
         >>> result.is_err
         True
     """
+
+    if not (isinstance(timeout_seconds, int | float) and timeout_seconds > 0):
+        raise AssertionError("Precondition failed for handle_operator_probe")
 
     snapshot_result = get_runtime_status_snapshot()
     if snapshot_result.is_err:
@@ -342,21 +291,6 @@ def handle_operator_probe(
 
 
 # @shell_complexity: operator clients must preserve read-only absent-runtime, snapshot-error, registry-error, and success branches.
-@post(
-    lambda result: (
-        (result.is_ok and result.value is not None and isinstance(result.value, list))
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_gateway_not_started_error(result.error)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and result.error.startswith("ATTACHMENT_REGISTRY_")
-        )
-    )
-)
 def handle_operator_clients() -> Result[list[ClientAttachment], str]:
     """HTTP-equivalent handler for ``tela status --clients`` diagnostics.
 
@@ -415,28 +349,6 @@ def handle_operator_clients() -> Result[list[ClientAttachment], str]:
     return Result(value=clients)
 
 
-@pre(
-    lambda cursor=None, limit=None: (
-        (cursor is None or isinstance(cursor, str))
-        and (limit is None or isinstance(limit, int))
-    )
-)
-@post(
-    lambda result: (
-        (
-            result.is_ok
-            and result.value is not None
-            and isinstance(result.value.entries, list)
-            and isinstance(result.value.has_more, bool)
-            and (result.value.next_cursor is None or isinstance(result.value.next_cursor, str))
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and result.error.startswith("AUDIT_QUERY_ERROR")
-        )
-    )
-)
 async def handle_operator_audit(
     cursor: str | None = None,
     limit: int | None = None,
@@ -451,36 +363,14 @@ async def handle_operator_audit(
         Result containing a bounded audit page or an audit query error.
     """
 
+    if (cursor is not None and not isinstance(cursor, str)) or (
+        limit is not None and not isinstance(limit, int)
+    ):
+        raise AssertionError("Precondition failed for handle_operator_audit")
+
     return await audit_query_paginated(cursor=cursor, limit=limit)
 
 
-@pre(
-    lambda request_token, expected_token, payload: (
-        isinstance(payload, ConnectRequest)
-        and isinstance(request_token, str)
-        and isinstance(expected_token, str)
-    )
-)
-@post(
-    lambda result: (
-        (
-            result.is_ok
-            and result.value is not None
-            and result.value.get("status") == "connected"
-            and isinstance(result.value.get("connection_id"), str)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_auth_error(result.error)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_gateway_not_started_error(result.error)
-        )
-    )
-)
 # @shell_complexity: connect endpoint must branch across auth, runtime availability, lifecycle facts, and bridge registration results.
 def handle_connect(
     request_token: str,
@@ -518,6 +408,13 @@ def handle_connect(
         True
     """
 
+    if not (
+        isinstance(payload, ConnectRequest)
+        and isinstance(request_token, str)
+        and isinstance(expected_token, str)
+    ):
+        raise AssertionError("Precondition failed for handle_connect")
+
     auth_result = validate_bearer_token(request_token, expected_token)
     if auth_result.is_err:
         return Result(error=auth_result.error)
@@ -542,38 +439,6 @@ def handle_connect(
     )
 
 
-@pre(
-    lambda request_token, expected_token, payload: (
-        isinstance(payload, DisconnectRequest)
-        and isinstance(request_token, str)
-        and isinstance(expected_token, str)
-    )
-)
-@post(
-    lambda result: (
-        (
-            result.is_ok
-            and result.value is not None
-            and result.value.get("status") == "disconnected"
-            and isinstance(result.value.get("connection_id"), str)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_auth_error(result.error)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_gateway_not_started_error(result.error)
-        )
-        or (
-            result.is_err
-            and isinstance(result.error, str)
-            and is_connection_not_found_error(result.error)
-        )
-    )
-)
 # @shell_complexity: disconnect endpoint must branch across auth, runtime state, cleanup outcomes, and not-found semantics.
 def handle_disconnect(
     request_token: str,
@@ -619,6 +484,13 @@ def handle_disconnect(
         >>> missing.error.startswith("CONNECTION_NOT_FOUND")
         True
     """
+
+    if not (
+        isinstance(payload, DisconnectRequest)
+        and isinstance(request_token, str)
+        and isinstance(expected_token, str)
+    ):
+        raise AssertionError("Precondition failed for handle_disconnect")
 
     auth_result = validate_bearer_token(request_token, expected_token)
     if auth_result.is_err:

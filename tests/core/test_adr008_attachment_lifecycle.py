@@ -7,11 +7,19 @@ in place.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
 
+from tela.core import (
+    adr008_status,
+    bridge_protocol,
+    downstream_startup,
+    http_transient,
+    recovery_helpers,
+)
 from tela.core.classification import (
     AttachmentDisplayState,
     AttachmentRegistry,
@@ -25,6 +33,79 @@ from tela.core.classification import (
     classify_runtime_state,
     compact_attachment_registry,
 )
+
+
+# Run these cases unchanged in ordinary and optimized Python.
+@pytest.mark.parametrize(
+    ("helper", "args", "error", "field"),
+    [
+        (adr008_status.classify_shared_runtime_state, (1, False, None), TypeError, "lockfile_present"),
+        (adr008_status.classify_shared_runtime_state, (False, 0, None), TypeError, "lockfile_stale"),
+        (adr008_status.classify_shared_runtime_state, (False, False, 1), TypeError, "probed_state"),
+        (adr008_status.classify_shared_runtime_state, (False, False, None, 0), TypeError, "startup_in_progress"),
+        (adr008_status.classify_status_recoverability, ("invalid", None, True), ValueError, "runtime_state"),
+        (adr008_status.classify_status_recoverability, ("ready", 1, True), TypeError, "last_error"),
+        (adr008_status.classify_status_recoverability, ("ready", None, 1), TypeError, "recovery_command_available"),
+        (adr008_status.make_status_recommendation, ("invalid", "unknown"), ValueError, "runtime_state"),
+        (adr008_status.make_status_recommendation, ("ready", "invalid"), ValueError, "recoverability_state"),
+        (bridge_protocol.extract_jsonrpc_method, (bytearray(b"{}"),), TypeError, "payload"),
+        (bridge_protocol.extract_bridge_error_messages, (bytearray(b"{}"),), TypeError, "payload"),
+        (bridge_protocol.jsonrpc_request_id, (bytearray(b"{}"),), TypeError, "payload"),
+        (bridge_protocol.jsonrpc_is_notification, (bytearray(b"{}"),), TypeError, "payload"),
+        (bridge_protocol.bridge_replay_policy, (bytearray(b"{}"),), TypeError, "payload"),
+        (bridge_protocol.response_requires_bridge_recovery, ((),), TypeError, "response_messages"),
+        (bridge_protocol.response_requires_bridge_recovery, ([b'{"error":{"message":"RECONNECT_REQUIRED: stale"}}', "invalid"],), TypeError, "response_messages"),
+        (downstream_startup.failure_reason, (None,), TypeError, "failure"),
+        (downstream_startup.degraded_reason_from_failures, ([],), TypeError, "failures"),
+        (downstream_startup.startup_failure_from_error, (1, None), TypeError, "server_name"),
+        (downstream_startup.startup_failure_from_error, ("srv", 0), TypeError, "error"),
+        (http_transient.is_transient_url_error, (ValueError(),), TypeError, "reason"),
+        (recovery_helpers.get_exception_text, ("boom",), TypeError, "exc"),
+        (recovery_helpers.is_recovery_eligible_exception, ("boom",), TypeError, "exc"),
+    ],
+)
+def test_core_helpers_validate_before_classifying(
+    helper: Callable[..., object], args: tuple[object, ...], error: type[Exception], field: str
+) -> None:
+    with pytest.raises(error, match=field):
+        helper(*args)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("bearer_token", None, TypeError),
+        ("bearer_token", "", ValueError),
+        ("payload_length", True, TypeError),
+        ("payload_length", -1, ValueError),
+        ("session_id", 1, TypeError),
+    ],
+)
+def test_bridge_headers_validate_inputs(
+    field: str, value: object, error: type[Exception]
+) -> None:
+    inputs: dict[str, object] = {
+        "bearer_token": "token", "payload_length": 0, "session_id": None
+    }
+    inputs[field] = value
+    validate: Callable[..., object] = bridge_protocol.bridge_http_headers
+    with pytest.raises(error, match=field):
+        validate(**inputs)
+
+
+@pytest.mark.parametrize(
+    "field", ["connect_timeout_seconds", "write_timeout_seconds", "response_timeout_seconds"]
+)
+def test_bridge_timeouts_reject_bool(field: str) -> None:
+    inputs = {
+        "connect_timeout_seconds": 1.0,
+        "write_timeout_seconds": 1.0,
+        "response_timeout_seconds": None,
+    }
+    inputs[field] = True
+    validate: Callable[..., object] = bridge_protocol.bridge_http_timeouts_valid
+    with pytest.raises(TypeError, match=field):
+        validate(**inputs)
 
 
 # --------------------------------------------------------------------

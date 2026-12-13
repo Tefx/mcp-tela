@@ -13,7 +13,6 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-from tela.core.contracts import post, pre
 from tela.core.models import LockfileData
 from tela.shell.result import Result
 
@@ -107,15 +106,6 @@ def _lock_discovery_directory() -> Result[int | None, str]:
     return Result(value=fd)
 
 
-@pre(lambda data: isinstance(data, LockfileData))
-@post(
-    lambda result: (
-        isinstance(result, Result)
-        and (
-            (result.value is None and result.error is None) or result.error is not None
-        )
-    )
-)
 # @shell_complexity: atomic publication handles directory, guard, and temp-file cleanup failures separately.
 def write_lockfile(data: LockfileData) -> Result[None, str]:
     """Persist ``LockfileData`` to ``~/.tela/gateway.lock``.
@@ -129,6 +119,9 @@ def write_lockfile(data: LockfileData) -> Result[None, str]:
     Returns:
         ``Result[None, str]``
     """
+
+    if not isinstance(data, LockfileData):
+        raise AssertionError("Precondition failed for write_lockfile")
 
     try:
         LOCKFILE_PATH.parent.mkdir(
@@ -159,15 +152,6 @@ def write_lockfile(data: LockfileData) -> Result[None, str]:
         os.close(guard.value)
 
 
-@post(
-    lambda result: (
-        isinstance(result, Result)
-        and (
-            (result.value is None and result.error is not None)
-            or (isinstance(result.value, LockfileData) and result.error is None)
-        )
-    )
-)
 # @shell_complexity: lockfile I/O branches on file-read, JSON-parse, and stale-PID detection.
 def read_lockfile() -> Result[LockfileData, str]:
     """Read and parse ``~/.tela/gateway.lock``.
@@ -254,14 +238,6 @@ def _delete_matching_lockfile(matches: Callable[[LockfileData], bool]) -> Result
         os.close(guard.value)
 
 
-@post(
-    lambda result: (
-        isinstance(result, Result)
-        and (
-            (result.value is None and result.error is None) or result.error is not None
-        )
-    )
-)
 def delete_lockfile() -> Result[None, str]:
     """Delete ``~/.tela/gateway.lock`` during shutdown.
 
@@ -280,14 +256,6 @@ def delete_lockfile() -> Result[None, str]:
         return Result(error=f"LOCKFILE_DELETE_ERROR: {exc}")
 
 
-@post(
-    lambda result: (
-        isinstance(result, Result)
-        and result.error is None
-        and isinstance(result.value, str)
-        and len(result.value) >= 43
-    )
-)
 def generate_bearer_token() -> Result[str, str]:
     """Generate bearer token for gateway startup.
 

@@ -1,144 +1,121 @@
-"""Prebuilt profile catalog for tela.
-
-Provides a set of built-in profiles matching the INTERFACES.md specification.
-These are templates -- deployment-local configuration remains runtime source
-of truth.
-
-Core zone: no I/O imports allowed.
-"""
+"""Pure tool facts with separate public names and callable bindings."""
 
 from __future__ import annotations
 
-from typing import Mapping
+import re
+from copy import deepcopy
+from hashlib import sha256
+from json import dumps
 
-from tela.core.contracts import pre, post
-from tela.core.models import Posture, ProfileConfig
+from pydantic import Field
+
+from tela.core.models import Posture, ResolvedTool
 
 
-# The 7 prebuilt profiles from INTERFACES.md v1 catalog.
-#
-# Each profile maps tool families to posture ceilings. The exact families
-# are deployment-specific; these use the canonical family names from the spec.
-BUILTIN_PROFILES: dict[str, ProfileConfig] = {
-    "read_only": ProfileConfig(
-        name="read_only",
-        capabilities={"filesystem": Posture.READ_ONLY},
-        default=False,
-    ),
-    "fetch_external": ProfileConfig(
-        name="fetch_external",
-        capabilities={
-            "filesystem": Posture.READ_ONLY,
-            "network": Posture.READ_ONLY,
+_PUBLIC_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_STANDARD_FIELDS = frozenset({
+    "name", "inputSchema", "outputSchema", "description", "annotations", "title", "_meta",
+})
+
+
+def valid_public_name(name: str) -> bool:
+    """Require a non-empty public name matching ``[A-Za-z0-9_-]+``."""
+    return _PUBLIC_NAME.fullmatch(name) is not None
+
+
+def valid_identifier(value: object) -> bool:
+    return (
+        isinstance(value, str) and bool(value.strip())
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    )
+
+
+def _digest(value: object) -> str:
+    return sha256(dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _binding_key(tool: ResolvedTool) -> tuple[str, str | None, str | None, str | None]:
+    return tool.server_name, tool.raw_name, tool.target_revision, tool.contract_revision
+
+
+def verify_tool_binding(discovered: ResolvedTool | None, current: ResolvedTool | None) -> bool:
+    """Verify facts matched by public name by the caller; an unbound fact never matches."""
+    if discovered is None or current is None:
+        return False
+    key = _binding_key(discovered)
+    return all(key) and key == _binding_key(current)
+
+
+class CatalogTool(ResolvedTool):
+    """A tool fact with full MCP metadata, optionally bound to a runtime handle."""
+
+    raw_name: str
+    contract_revision: str
+    definition_extensions: dict[str, object] = Field(default_factory=dict)
+
+    @property
+    def base_name(self) -> str:
+        return self.name
+
+    @property
+    def binding_digest(self) -> str:
+        return _digest(_binding_key(self))
+
+    def mcp_definition(self) -> dict[str, object]:
+        """Project the full public tool definition without leaking internal fields."""
+        definition: dict[str, object] = {
+            **self.definition_extensions,
+            "name": self.name,
+            "inputSchema": self.schema_,
+        }
+        for wire_name, value in (
+            ("title", self.title),
+            ("description", self.description if "description" in self.model_fields_set else None),
+            ("annotations", self.annotations),
+            ("outputSchema", self.output_schema),
+            ("_meta", self.meta),
+        ):
+            if value is not None:
+                definition[wire_name] = value
+        return deepcopy(definition)
+
+
+def project_tool(
+    raw: dict[str, object],
+    *,
+    provider_id: str,
+    raw_name: str,
+    base_name: str,
+    family: str,
+    posture: Posture | None,
+) -> CatalogTool:
+    """Project an already identified/classified tool without assuming a handle."""
+    if not valid_public_name(base_name):
+        raise ValueError("invalid public tool name: expected a non-empty name matching [A-Za-z0-9_-]+")
+    definition = deepcopy(raw)
+    fields = {
+        "name": base_name,
+        "raw_name": raw_name,
+        "server_name": provider_id,
+        "contract_revision": _digest(definition),
+        "family": family,
+        "posture": posture,
+        "schema_": definition["inputSchema"],
+        "annotations": definition.get("annotations"),
+        "title": definition.get("title"),
+        "output_schema": definition.get("outputSchema"),
+        "meta": definition.get("_meta"),
+        "definition_extensions": {
+            key: value for key, value in definition.items() if key not in _STANDARD_FIELDS
         },
-        default=False,
-    ),
-    "modify_local": ProfileConfig(
-        name="modify_local",
-        capabilities={
-            "filesystem": Posture.READ_WRITE,
-        },
-        default=False,
-    ),
-    "send_external": ProfileConfig(
-        name="send_external",
-        capabilities={
-            "filesystem": Posture.READ_ONLY,
-            "network": Posture.READ_WRITE,
-        },
-        default=False,
-    ),
-    "orchestrate": ProfileConfig(
-        name="orchestrate",
-        capabilities={
-            "filesystem": Posture.READ_ONLY,
-            "network": Posture.READ_ONLY,
-            "orchestration": Posture.READ_WRITE,
-        },
-        default=False,
-    ),
-    "execute_safe": ProfileConfig(
-        name="execute_safe",
-        capabilities={
-            "filesystem": Posture.READ_WRITE,
-            "network": Posture.READ_WRITE,
-            "orchestration": Posture.READ_WRITE,
-            "execution": Posture.READ_WRITE,
-        },
-        default=False,
-    ),
-    "execute_full": ProfileConfig(
-        name="execute_full",
-        capabilities={
-            "filesystem": Posture.DESTRUCTIVE,
-            "network": Posture.DESTRUCTIVE,
-            "orchestration": Posture.DESTRUCTIVE,
-            "execution": Posture.DESTRUCTIVE,
-        },
-        default=False,
-    ),
-}
+    }
+    if definition.get("description") is not None:
+        fields["description"] = definition["description"]
+    return CatalogTool.model_validate(fields, strict=True)
 
 
-@pre(lambda name: isinstance(name, str) and len(name) > 0)
-@post(lambda result: result is None or isinstance(result, ProfileConfig))
-def get_builtin_profile(name: str) -> ProfileConfig | None:
-    """Look up a single builtin profile by name.
-
-    Args:
-        name: Profile name to look up.
-
-    Returns:
-        The ProfileConfig if found, else None.
-
-    Examples:
-        >>> get_builtin_profile("read_only").capabilities["filesystem"]
-        <Posture.READ_ONLY: 'read_only'>
-        >>> get_builtin_profile("nonexistent") is None
-        True
-    """
-    return BUILTIN_PROFILES.get(name)
-
-
-@post(lambda result: len(result) == 7 and all(isinstance(n, str) for n in result))
-def list_builtin_profiles() -> list[str]:
-    """List all builtin profile names.
-
-    Returns:
-        Sorted list of builtin profile names.
-
-    Examples:
-        >>> list_builtin_profiles()[0]
-        'execute_full'
-    """
-    return sorted(BUILTIN_PROFILES.keys())
-
-
-@pre(lambda user_profiles: all(isinstance(k, str) for k in user_profiles.keys()))
-@post(lambda result: len(result) >= len(BUILTIN_PROFILES))
-def merge_with_builtins(
-    user_profiles: Mapping[str, ProfileConfig],
-) -> dict[str, ProfileConfig]:
-    """Merge user profiles with builtins, user takes precedence.
-
-    If user_profiles is empty, returns builtins as defaults.
-    User-defined profiles with the same name override builtins entirely.
-
-    Args:
-        user_profiles: User-defined profiles from config.
-
-    Returns:
-        Merged profile dict with user profiles taking precedence.
-
-    Examples:
-        >>> result = merge_with_builtins({})
-        >>> len(result) == 7
-        True
-        >>> custom = ProfileConfig(name="read_only", capabilities={}, default=True)
-        >>> result = merge_with_builtins({"read_only": custom})
-        >>> result["read_only"].default
-        True
-    """
-    merged = dict(BUILTIN_PROFILES)
-    merged.update(user_profiles)
-    return merged
+def admit_tool(tool: CatalogTool, *, target_revision: str) -> CatalogTool:
+    """Bind a projected fact to a trusted handle revision, not downstream metadata."""
+    if not valid_identifier(target_revision):
+        raise ValueError("target revision must be a non-empty identifier")
+    return tool.model_copy(update={"target_revision": target_revision})

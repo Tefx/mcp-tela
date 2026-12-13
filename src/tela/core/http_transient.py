@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-from tela.core.contracts import post, pre
-from tela.shell.transient_types import (
-    TRANSIENT_CONNECTION_EXCEPTIONS,
-    TRANSIENT_ERRNOS,
+import errno
+
+TRANSIENT_CONNECTION_EXCEPTIONS = (
+    ConnectionRefusedError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    TimeoutError,
+)
+TRANSIENT_ERRNOS = frozenset(
+    {errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE, errno.ETIMEDOUT}
 )
 
 
-@pre(lambda exc: hasattr(exc, "reason"))
-@post(lambda result: isinstance(result, bool))
 def is_transient_url_error(exc: Exception) -> bool:
     """Return whether a URLError is a transient connection failure.
 
@@ -24,7 +29,10 @@ def is_transient_url_error(exc: Exception) -> bool:
         False
     """
 
-    reason = getattr(exc, "reason", None)
+    try:
+        reason = getattr(exc, "reason")
+    except AttributeError:
+        raise TypeError("exc must have a reason attribute") from None
     if isinstance(reason, OSError):
         if isinstance(reason, TRANSIENT_CONNECTION_EXCEPTIONS):
             return True

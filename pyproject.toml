@@ -4,17 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-tela"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP gateway with role-based tool filtering"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "deal>=4.24.6",
-    "fastmcp>=2.0.0",
+    "httpx>=0.28.1",
     "mcp>=1.30.0,<2",
     "pydantic>=2.0",
     "pyyaml>=6.0",
-    "types-PyYAML>=6.0.12.20250915",
     "starlette>=0.27.0",
     "uvicorn>=0.27.0",
 ]
@@ -25,49 +23,12 @@ tela = "tela.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/tela"]
 
-[tool.invar.guard]
-# Escape hatch budget: file_size (6×3=18) + shell_result (16×3=48) = 66 weighted.
-# Shell complexity addressed via @shell_complexity: native markers (not escape hatches).
-# Bootstrap exemption: contracts.py defines @pre/@post — cannot self-reference.
-escape_budget_limit = 75
+[tool.ruff]
+target-version = "py311"
 
-# Per-rule expensive budget: file_size (6 hatches), shell_result (16 hatches).
-# Set per-project limit to accommodate the largest rule count (shell_result=16).
-# shell_too_complex uses native @shell_complexity: markers, not escape hatches.
-escape_expensive_per_file = 4
-escape_expensive_per_project = 17
-
-# Bootstrap exemption: contracts.py defines @pre/@post decorators; these functions
-# cannot carry @pre/@post because they ARE the contract system. Exempt from
-# missing_contract checks.
-rule_exclusions = [
-    { pattern = "**/core/contracts.py", rules = ["missing_contract"] },
-]
-
-exclude_paths = [
-    "tests",
-    "test",
-    "scripts",
-    ".venv",
-    "venv",
-    ".env",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    "dist",
-    "build",
-    ".tox",
-    "templates",
-    ".invar/examples",
-    ".claude/worktrees",
-    ".vectl/worktrees",
-    "artifacts",
-]
+[tool.ruff.lint]
+# Keep the lint baseline stable across changes to Ruff's default rule set.
+select = ["E4", "E7", "E9", "F"]
 
 [tool.pytest.ini_options]
 markers = [
@@ -76,11 +37,11 @@ markers = [
 
 [dependency-groups]
 dev = [
+    "hypothesis",
     "jsonschema>=4.0",
-    "rfc3339-validator>=0.1.4",
-    # `invar-guard==1.20.3` is not published in the default registry; use the
-    # published CLI carrier package that provides `uv run invar guard ...`.
-    "invar-tools==1.20.3",
     "mypy>=1.19.1",
     "pytest>=9.0.2",
+    "rfc3339-validator>=0.1.4",
+    "ruff",
+    "types-PyYAML>=6.0.12.20250915",
 ]

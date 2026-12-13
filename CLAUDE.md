@@ -1,51 +1,3 @@
-<!--invar:begin-->
-## Invar
-
-**CRITICAL: Write `@pre`/`@post` contracts and at least one doctest BEFORE implementing a Core function. Guard rejects uncontracted Core code.**
-
-### Architecture
-
-| Zone | Path | Rules |
-|------|------|-------|
-| Core | `**/core/**` | `@pre` + `@post` + doctest, no I/O imports |
-| Shell | `**/shell/**` | returns `Result[T, E]`, handles I/O |
-
-If code touches files, network, env vars, time, randomness, or subprocesses, use Shell.
-
-### Verification
-
-Run `invar guard` after changes. Fix errors before committing.
-
-### Tools
-
-| Tool | Use |
-|------|-----|
-| `invar guard` | verify architecture and contracts |
-| `invar sig <file>` | inspect signatures and contracts |
-| `invar map [path]` | inspect entry points |
-| `invar refs <file>::<symbol>` | inspect references |
-
-### Contract Traps
-
-```python
-# @pre must include all parameters, including defaults
-@pre(lambda x, y=0: x >= 0)
-def calc(x: int, y: int = 0): ...
-
-# @post only receives result
-@post(lambda result: result >= 0)
-```
-
-### Escape Hatches
-
-```python
-# @invar:allow dead_export: CLI entry point called by framework
-```
-
-Exact syntax and repair patterns: `INVAR.md`
-<!--invar:end-->
-
-
 <!-- VECTL:AGENTS:BEGIN -->
 ## Plan Tracking (vectl)
 
@@ -105,38 +57,13 @@ directly as a workaround. Use `vectl guide stuck` for troubleshooting.
 
 ## Shared Contract Discipline
 
-`mcp-tela` is the shared gateway/profile/token enforcement runtime. It is not
-allowed to redefine canonical contract meaning locally.
+Use [`docs/TELA-0.3-CONTRACT.md`](docs/TELA-0.3-CONTRACT.md) as the repo-local
+Tela 0.3.0 target contract. Follow the shared contract, architecture,
+verification, and evidence guidance in
+[`.agents/instructions.md`](.agents/instructions.md).
 
-### Canonical Inputs
-
-Before changing any shared surface, read:
-
-- `../opifex/design/final-canonical-contract.md`
-- `../opifex/contracts/capability_token.schema.json`
-- `../opifex/contracts/tela_profile_list.schema.json`
-- `../opifex/conformance/shared_surfaces.yaml`
-- `../opifex/conformance/case_matrix/mcp-tela/*`
-
-### Hard Rules
-
-1. Do not invent local interpretations of shared fields.
-2. Do not add compatibility aliases on shared surfaces.
-3. Do not accept-and-clean malformed shared input.
-4. Builtin, downstream, bridge, and HTTP paths must obey the same shared
-   contract.
-5. Profile truth must come from the configured registry state, not hidden
-   fallback behavior.
-6. Shared audit semantics must not be skipped on alternate paths.
-
-### Evidence Standard
-
-For every shared-surface blocker:
-
-- provide pre-fix red proof
-- provide at least one runtime/integration-level proof when applicable
-- rerun full repo tests and `invar guard`
-- rerun docs/tests parity scans
-- perform a fresh self-review before claiming PASS
-
-Never return PASS with `Open Problems` or `Residual Risk` other than `none`.
+Run `uv run pytest`, `uv run python -O -m pytest`, and `uv run mypy src`.
+Keep Core pure and verify import direction with
+`uv run pytest tests/core/test_core_purity.py` once that focused test lands.
+Add `uv run ruff check` when the follow-up tooling step adds Ruff to the project
+dependencies and lockfile.

@@ -2,22 +2,9 @@
 
 from __future__ import annotations
 
-from tela.core.contracts import post, pre
 from tela.core.models import ResolvedTool, ServerConfig
 
 
-@pre(
-    lambda servers, connected_names, tools_by_server: (
-        isinstance(servers, dict)
-        and isinstance(connected_names, set)
-        and isinstance(tools_by_server, dict)
-    )
-)
-@post(
-    lambda result: (
-        isinstance(result, str) and result.startswith("Connected at startup:")
-    )
-)
 def build_manifest_header(
     servers: dict[str, ServerConfig],
     connected_names: set[str],
@@ -31,6 +18,13 @@ def build_manifest_header(
         >>> build_manifest_header(servers, {"fs"}, tools)
         'Connected at startup: fs (1 tools)'
     """
+
+    if not (
+        isinstance(servers, dict)
+        and isinstance(connected_names, set)
+        and isinstance(tools_by_server, dict)
+    ):
+        raise AssertionError("Precondition failed for build_manifest_header")
 
     parts: list[str] = []
     for server_name in sorted(servers.keys()):

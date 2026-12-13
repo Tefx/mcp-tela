@@ -12,7 +12,7 @@ from enum import Enum
 
 from pydantic import BaseModel, Field
 
-from tela.core.contracts import post, pre
+from tela.core.catalog import valid_identifier
 from tela.core.models import Posture, ServerConfig
 
 
@@ -110,19 +110,6 @@ class AttachmentRegistry(BaseModel):
     attachments: list[ClientAttachment] = Field(default_factory=list)
 
 
-@pre(
-    lambda registry, now, terminal_ttl, terminal_limit: (
-        isinstance(registry, AttachmentRegistry)
-        and isinstance(now, datetime)
-        and now.tzinfo is not None
-        and isinstance(terminal_ttl, timedelta)
-        and terminal_ttl >= timedelta(0)
-        and isinstance(terminal_limit, int)
-        and not isinstance(terminal_limit, bool)
-        and terminal_limit >= 0
-    )
-)
-@post(lambda result: isinstance(result, AttachmentRegistry))
 def compact_attachment_registry(
     registry: AttachmentRegistry,
     now: datetime,
@@ -156,6 +143,13 @@ def compact_attachment_registry(
     Returns:
         A new attachment registry with terminal-history policy applied.
     """
+
+    if not isinstance(now, datetime) or now.utcoffset() is None:
+        raise ValueError("compaction time must be timezone-aware")
+    if not isinstance(terminal_ttl, timedelta) or terminal_ttl < timedelta(0):
+        raise ValueError("terminal TTL must be a non-negative timedelta")
+    if type(terminal_limit) is not int or terminal_limit < 0:
+        raise ValueError("terminal limit must be a non-negative integer")
 
     def _timestamp(attachment: ClientAttachment) -> datetime | None:
         try:
@@ -222,8 +216,7 @@ class RuntimeEventKind(str, Enum):
 class RuntimeEvent(BaseModel):
     """ADR-008 runtime event for diagnostics logging.
 
-    Guard validation is pure only where it remains I/O-free.
-    Forbids extra fields. Rejects events larger than 16 KiB when serialized.
+    Forbids extra fields and can check the 16 KiB serialized size limit.
 
     Examples:
         >>> evt = RuntimeEvent(kind=RuntimeEventKind.CLIENT_ATTACHMENT_STARTED, client_id="c1", client_kind="cli", timestamp="2026-01-01T00:00:00Z")
@@ -241,7 +234,6 @@ class RuntimeEvent(BaseModel):
     timestamp: str = Field(..., min_length=1)
     details: dict[str, object] = Field(default_factory=dict)
 
-    @post(lambda result: isinstance(result, bool))
     def guard_size(self) -> bool:
         """Return True if event is within the 16 KiB size limit.
 
@@ -261,8 +253,6 @@ class RuntimeEvent(BaseModel):
 # --------------------------------------------------------------------
 
 
-@pre(lambda runtime_state, recoverability, stale_candidate, unknown_state: isinstance(runtime_state, RuntimeState) and isinstance(recoverability, Recoverability) and isinstance(stale_candidate, bool) and isinstance(unknown_state, bool))
-@post(lambda result: isinstance(result, AttachmentDisplayState))
 def classify_attachment_display_state(
     runtime_state: RuntimeState,
     recoverability: Recoverability,
@@ -308,8 +298,6 @@ def classify_attachment_display_state(
     return AttachmentDisplayState.UNKNOWN
 
 
-@pre(lambda client_kind, init_mode, connection_active: isinstance(client_kind, str) and len(client_kind) > 0 and isinstance(init_mode, str | None) and isinstance(connection_active, bool))
-@post(lambda result: isinstance(result, RuntimeState))
 def classify_runtime_state(
     client_kind: str,
     init_mode: str | None,
@@ -335,6 +323,8 @@ def classify_runtime_state(
         >>> classify_runtime_state("cli", "normal", False)
         <RuntimeState.EXITED: 'exited'>
     """
+    if not valid_identifier(client_kind):
+        raise ValueError("client kind must be a non-empty identifier")
     if client_kind == "unknown":
         return RuntimeState.UNKNOWN
     if not connection_active:
@@ -348,8 +338,6 @@ def classify_runtime_state(
     return RuntimeState.IDLE
 
 
-@pre(lambda client_kind, runtime_state, last_heartbeat_age_seconds: isinstance(client_kind, str) and len(client_kind) > 0 and isinstance(runtime_state, RuntimeState) and (last_heartbeat_age_seconds is None or isinstance(last_heartbeat_age_seconds, (int, float))))
-@post(lambda result: isinstance(result, Recoverability))
 def classify_recoverability(
     client_kind: str,
     runtime_state: RuntimeState,
@@ -376,6 +364,8 @@ def classify_recoverability(
         >>> classify_recoverability("unknown", RuntimeState.ACTIVE, 30.0)
         <Recoverability.UNKNOWN: 'unknown'>
     """
+    if not valid_identifier(client_kind):
+        raise ValueError("client kind must be a non-empty identifier")
     if client_kind == "unknown":
         return Recoverability.UNKNOWN
     if runtime_state == RuntimeState.EXITED:
@@ -396,8 +386,6 @@ def classify_recoverability(
 # --------------------------------------------------------------------
 
 
-@pre(lambda tool_name, server_config, mcp_annotations=None: isinstance(tool_name, str) and len(tool_name) > 0 and isinstance(server_config, ServerConfig) and (mcp_annotations is None or isinstance(mcp_annotations, dict)))
-@post(lambda result: result is None or isinstance(result, Posture))
 def classify_tool(
     tool_name: str,
     server_config: ServerConfig,
@@ -426,18 +414,15 @@ def classify_tool(
         Classified Posture, or None if unclassified.
     """
 
+    if not valid_identifier(tool_name):
+        raise ValueError("raw tool name must be a non-empty identifier")
+    annotated = None if mcp_annotations is None else posture_from_annotations(mcp_annotations)
     override = server_config.tool_overrides.get(tool_name)
     if override is not None and override.posture is not None:
         return override.posture
-
-    if mcp_annotations is not None:
-        return posture_from_annotations(mcp_annotations)
-
-    return None
+    return annotated
 
 
-@pre(lambda annotations: isinstance(annotations, dict))
-@post(lambda result: result is None or isinstance(result, Posture))
 def posture_from_annotations(annotations: dict) -> Posture | None:
     """Extract posture from MCP tool annotations.
 
@@ -465,20 +450,18 @@ def posture_from_annotations(annotations: dict) -> Posture | None:
         Classified Posture, or None if no relevant annotations.
     """
 
+    if not isinstance(annotations, dict):
+        raise ValueError("tool annotations must be an object")
     read_only = annotations.get("readOnlyHint")
     destructive = annotations.get("destructiveHint")
-
-    if read_only is None and destructive is None:
-        return None
+    if any(value is not None and not isinstance(value, bool) for value in (read_only, destructive)):
+        raise ValueError("tool posture hints must be booleans")
 
     if destructive is True:
         return Posture.DESTRUCTIVE
 
     if read_only is True:
         return Posture.READ_ONLY
-
-    if read_only is False and destructive is False:
-        return Posture.READ_WRITE
 
     if read_only is False:
         return Posture.READ_WRITE

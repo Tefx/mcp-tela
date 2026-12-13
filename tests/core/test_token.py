@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from tela.core.models import EnforcementVerdict, TokenInitBinding
 from tela.core.token import (
+    canonicalize_token_fields,
     compute_signature,
     create_token,
     is_expired,
@@ -55,6 +56,13 @@ def test_compute_signature_is_deterministic() -> None:
     assert sig1 == sig2
 
 
+def test_compute_signature_rejects_empty_secret() -> None:
+    with pytest.raises(
+        AssertionError, match="Precondition failed for compute_signature"
+    ):
+        compute_signature({}, "")
+
+
 def test_compute_signature_differs_for_different_secrets() -> None:
     fields = {
         "token_id": "tok_1",
@@ -86,6 +94,12 @@ def test_validate_token_valid() -> None:
     tok = create_token("dev", "secret1")
     result = validate_token(tok, ["secret1"], "2026-06-01T00:00:00Z")
     assert result.verdict == EnforcementVerdict.ALLOW
+
+
+def test_validate_token_rejects_empty_secret_list() -> None:
+    tok = create_token("dev", "secret1")
+    with pytest.raises(AssertionError, match="Precondition failed for validate_token"):
+        validate_token(tok, [], "2026-06-01T00:00:00Z")
 
 
 def test_validate_token_expired() -> None:
@@ -157,6 +171,21 @@ def test_validate_token_rejects_signature_missing_token_version() -> None:
     result = validate_token(token, ["secret1"], "2026-06-01T00:00:00Z")
     assert result.verdict == EnforcementVerdict.DENY
     assert result.error_code == "TOKEN_INVALID"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("token_version", "1.0.0"), ("persona_ref", 123), ("instance_id", 123)],
+)
+def test_canonicalize_token_fields_rejects_invalid_signing_fields(
+    field: str, value: object
+) -> None:
+    token = create_token("dev", "secret1")
+    fields = token.model_dump() | {field: value}
+    with pytest.raises(
+        AssertionError, match="Postcondition failed for canonicalize_token_fields"
+    ):
+        canonicalize_token_fields(fields)
 
 
 @given(payload=_missing_token_version_payloads())
@@ -257,7 +286,22 @@ def test_create_token_profile() -> None:
     assert tok.token_version == "0.1.0"
 
 
+def test_create_token_rejects_empty_profile() -> None:
+    with pytest.raises(AssertionError, match="Precondition failed for create_token"):
+        create_token("", "secret1")
+
+
 # --- resolve_token_init_binding tests ---
+
+
+@pytest.mark.parametrize("field", ["profile_id", "signature"])
+def test_resolve_token_init_binding_rejects_empty_binding_fields(field: str) -> None:
+    token = create_token("dev", "secret1")
+    token = type(token).model_validate(token.model_dump() | {field: ""})
+    with pytest.raises(
+        AssertionError, match="Precondition failed for resolve_token_init_binding"
+    ):
+        resolve_token_init_binding(token, ["secret1"], "2026-06-01T00:00:00Z")
 
 
 def test_resolve_token_init_binding_valid_token_binds_to_profile() -> None:

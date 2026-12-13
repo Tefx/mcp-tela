@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from tela.core.contracts import post, pre
-
 ADR008_RUNTIME_STATES = frozenset(
     {"absent", "degraded", "ready", "stale", "starting", "unknown"}
 )
@@ -23,15 +21,6 @@ ADR008_RECOVERABILITY_STATES = frozenset(
 )
 
 
-@pre(
-    lambda lockfile_present, lockfile_stale, probed_state, startup_in_progress=False: isinstance(
-        lockfile_present, bool
-    )
-    and isinstance(lockfile_stale, bool)
-    and (probed_state is None or isinstance(probed_state, str))
-    and isinstance(startup_in_progress, bool)
-)
-@post(lambda result: result in ADR008_RUNTIME_STATES)
 def classify_shared_runtime_state(
     lockfile_present: bool,
     lockfile_stale: bool,
@@ -58,6 +47,15 @@ def classify_shared_runtime_state(
         'degraded'
     """
 
+    if not isinstance(lockfile_present, bool):
+        raise TypeError("lockfile_present must be a bool")
+    if not isinstance(lockfile_stale, bool):
+        raise TypeError("lockfile_stale must be a bool")
+    if probed_state is not None and not isinstance(probed_state, str):
+        raise TypeError("probed_state must be a str or None")
+    if not isinstance(startup_in_progress, bool):
+        raise TypeError("startup_in_progress must be a bool")
+
     if startup_in_progress:
         return "starting"
     if not lockfile_present:
@@ -81,13 +79,6 @@ def classify_shared_runtime_state(
     return "unknown"
 
 
-@pre(
-    lambda runtime_state, last_error, recovery_command_available: runtime_state
-    in ADR008_RUNTIME_STATES
-    and (last_error is None or isinstance(last_error, str))
-    and isinstance(recovery_command_available, bool)
-)
-@post(lambda result: result in ADR008_RECOVERABILITY_STATES)
 def classify_status_recoverability(
     runtime_state: str,
     last_error: str | None,
@@ -110,6 +101,13 @@ def classify_status_recoverability(
         'recoverable'
     """
 
+    if not isinstance(runtime_state, str) or runtime_state not in ADR008_RUNTIME_STATES:
+        raise ValueError("runtime_state must be a recognized ADR-008 runtime state")
+    if last_error is not None and not isinstance(last_error, str):
+        raise TypeError("last_error must be a str or None")
+    if not isinstance(recovery_command_available, bool):
+        raise TypeError("recovery_command_available must be a bool")
+
     if runtime_state == "ready":
         return "not_recoverable"
     if runtime_state == "starting":
@@ -119,11 +117,6 @@ def classify_status_recoverability(
     return "unknown"
 
 
-@pre(
-    lambda runtime_state, recoverability_state: runtime_state in ADR008_RUNTIME_STATES
-    and recoverability_state in ADR008_RECOVERABILITY_STATES
-)
-@post(lambda result: isinstance(result, str) and len(result) > 0)
 def make_status_recommendation(runtime_state: str, recoverability_state: str) -> str:
     """Build ADR-008 human recovery guidance.
 
@@ -140,6 +133,14 @@ def make_status_recommendation(runtime_state: str, recoverability_state: str) ->
         >>> 'tela status --probe' in make_status_recommendation('unknown', 'unknown')
         True
     """
+
+    if not isinstance(runtime_state, str) or runtime_state not in ADR008_RUNTIME_STATES:
+        raise ValueError("runtime_state must be a recognized ADR-008 runtime state")
+    if (
+        not isinstance(recoverability_state, str)
+        or recoverability_state not in ADR008_RECOVERABILITY_STATES
+    ):
+        raise ValueError("recoverability_state must be a recognized ADR-008 recoverability state")
 
     if runtime_state == "ready":
         return "Runtime is ready; no recovery action is needed."

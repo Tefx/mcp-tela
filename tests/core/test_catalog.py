@@ -1,131 +1,129 @@
-"""Tests for the prebuilt profile catalog."""
+"""The catalog preserves MCP definitions and verifies callable bindings."""
 
-from __future__ import annotations
+from copy import deepcopy
 
 import pytest
+from mcp.types import Tool
 
-from tela.core.catalog import (
-    BUILTIN_PROFILES,
-    get_builtin_profile,
-    list_builtin_profiles,
-    merge_with_builtins,
-)
-from tela.core.models import Posture, ProfileConfig
-
-
-class TestBuiltinProfiles:
-    """Verify the 7 builtin profiles match INTERFACES.md specification."""
-
-    def test_catalog_has_seven_profiles(self) -> None:
-        assert len(BUILTIN_PROFILES) == 7
-
-    def test_expected_profile_ids(self) -> None:
-        expected = {
-            "read_only",
-            "fetch_external",
-            "modify_local",
-            "send_external",
-            "orchestrate",
-            "execute_safe",
-            "execute_full",
-        }
-        assert set(BUILTIN_PROFILES.keys()) == expected
-
-    def test_read_only_profile(self) -> None:
-        p = BUILTIN_PROFILES["read_only"]
-        assert p.name == "read_only"
-        assert p.default is False
-        # read_only: local read only, no mutation
-        for posture in p.capabilities.values():
-            assert posture == Posture.READ_ONLY
-
-    def test_fetch_external_profile(self) -> None:
-        p = BUILTIN_PROFILES["fetch_external"]
-        assert p.name == "fetch_external"
-        assert "network" in p.capabilities
-
-    def test_modify_local_profile(self) -> None:
-        p = BUILTIN_PROFILES["modify_local"]
-        assert p.name == "modify_local"
-        assert p.capabilities.get("filesystem") == Posture.READ_WRITE
-
-    def test_send_external_profile(self) -> None:
-        p = BUILTIN_PROFILES["send_external"]
-        assert p.name == "send_external"
-        assert "network" in p.capabilities
-
-    def test_orchestrate_profile(self) -> None:
-        p = BUILTIN_PROFILES["orchestrate"]
-        assert p.name == "orchestrate"
-        assert "orchestration" in p.capabilities
-
-    def test_execute_safe_profile(self) -> None:
-        p = BUILTIN_PROFILES["execute_safe"]
-        assert p.name == "execute_safe"
-        assert "execution" in p.capabilities
-        # execute_safe does NOT have destructive posture
-        for posture in p.capabilities.values():
-            assert posture != Posture.DESTRUCTIVE
-
-    def test_execute_full_profile(self) -> None:
-        p = BUILTIN_PROFILES["execute_full"]
-        assert p.name == "execute_full"
-        # execute_full has destructive posture
-        for posture in p.capabilities.values():
-            assert posture == Posture.DESTRUCTIVE
-
-    def test_no_builtin_is_default(self) -> None:
-        """Builtins should not be marked as default."""
-        for name, profile in BUILTIN_PROFILES.items():
-            assert profile.default is False, f"{name} should not be default"
+from tela.core.catalog import CatalogTool, project_tool, verify_tool_binding
+from tela.core.config import parse_config
+from tela.core.family import resolve_tools
+from tela.core.models import ServerConfig
+from tela.shell.downstream_registry import DownstreamRegistry
 
 
-class TestGetBuiltinProfile:
-    def test_existing_profile(self) -> None:
-        p = get_builtin_profile("read_only")
-        assert p is not None
-        assert p.name == "read_only"
-
-    def test_nonexistent_profile(self) -> None:
-        assert get_builtin_profile("nonexistent") is None
-
-    def test_contract_rejects_empty_name(self) -> None:
-        with pytest.raises(Exception):
-            get_builtin_profile("")
+def test_only_configured_profiles_exist() -> None:
+    assert parse_config({"version": "0.3.0"}, {}).profiles == {}
+    configured = parse_config({"version": "0.3.0", "profiles": {"read_only": {}}}, {})
+    assert set(configured.profiles) == {"read_only"}
+    assert configured.profiles["read_only"].capabilities == {}
 
 
-class TestListBuiltinProfiles:
-    def test_returns_seven(self) -> None:
-        names = list_builtin_profiles()
-        assert len(names) == 7
+def test_full_mcp_definition_round_trip_and_snapshot() -> None:
+    downstream = Tool.model_validate({
+        "name": "read", "title": "Read", "description": "", "inputSchema": {"type": "object"},
+        "outputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True},
+        "_meta": {"key": {"values": [1, 2]}}, "icons": [{"src": "https://example.com/icon.png"}],
+        "execution": {"taskSupport": "optional"}, "x-example": {"extension": True},
+    })
+    raw = downstream.model_dump(by_alias=True, exclude_none=True)
+    expected = deepcopy(raw)
+    config = ServerConfig(name="fs", command="cmd")
+    fact, = resolve_tools("fs", config, [raw], target_revision="handle-1")
+    raw["_meta"]["key"]["values"].append(3)
+    assert isinstance(fact, CatalogTool)
+    projected = fact.mcp_definition()
+    assert fact.name == fact.base_name == expected["name"]
+    assert projected == expected
+    assert Tool.model_validate(projected).model_dump(by_alias=True, exclude_none=True) == expected
+    assert (fact.server_name, fact.raw_name, fact.target_revision) == ("fs", "read", "handle-1")
+    projected.clear()
+    assert fact.mcp_definition() == expected
 
-    def test_sorted(self) -> None:
-        names = list_builtin_profiles()
-        assert names == sorted(names)
+
+@pytest.mark.parametrize("length", [128, 129, 256])
+def test_composed_public_name_round_trips_through_mcp_sdk(length: int) -> None:
+    prefix = "disk_"
+    raw_name = "r" * (length - len(prefix))
+    cfg = ServerConfig(name="fs", command="cmd", tool_prefix=prefix)
+    fact, = resolve_tools("fs", cfg, [{"name": raw_name, "inputSchema": {}}])
+    assert isinstance(fact, CatalogTool)
+    assert Tool.model_validate(fact.mcp_definition()).name == prefix + raw_name
 
 
-class TestMergeWithBuiltins:
-    def test_empty_user_profiles_returns_builtins(self) -> None:
-        result = merge_with_builtins({})
-        assert len(result) == 7
-        assert "read_only" in result
+@pytest.mark.parametrize("name", ["", "a.b", "a b", "name\n", "a\x00b"])
+def test_catalog_rejects_invalid_public_name(name: str) -> None:
+    with pytest.raises(ValueError, match="invalid public tool name"):
+        project_tool(
+            {"name": "read", "inputSchema": {}}, provider_id="fs", raw_name="read",
+            base_name=name, family="fs", posture=None,
+        )
 
-    def test_user_profile_overrides_builtin(self) -> None:
-        custom = ProfileConfig(name="read_only", capabilities={}, default=True)
-        result = merge_with_builtins({"read_only": custom})
-        assert result["read_only"].default is True
-        assert result["read_only"].capabilities == {}
 
-    def test_user_custom_profile_added(self) -> None:
-        custom = ProfileConfig(name="my_profile")
-        result = merge_with_builtins({"my_profile": custom})
-        assert len(result) == 8
-        assert "my_profile" in result
+@pytest.mark.parametrize("change", ["contract", "reconnect", "restart", "provider", "raw_name"])
+def test_same_public_name_cannot_verify_against_a_replaced_binding(change: str) -> None:
+    cfg = ServerConfig(name="fs", command="cmd", tool_prefix="fs_")
+    raw = {"name": "read", "inputSchema": {"type": "object"}}
+    old, = resolve_tools("fs", cfg, [raw], target_revision="handle-1")
+    registry = DownstreamRegistry()
+    registry.register("fs", [old])
+    assert registry.get_tool(old.name) is old
 
-    def test_mixed_override_and_add(self) -> None:
-        override = ProfileConfig(name="read_only", default=True)
-        new = ProfileConfig(name="custom")
-        result = merge_with_builtins({"read_only": override, "custom": new})
-        assert len(result) == 8
-        assert result["read_only"].default is True
-        assert "custom" in result
+    provider, handle = "fs", "handle-1"
+    if change == "contract":
+        raw["outputSchema"] = {"type": "object"}
+    elif change in {"reconnect", "restart"}:
+        handle = f"{change}-handle-2"
+    elif change == "provider":
+        provider = "other"
+    else:
+        raw["name"] = "fs_read"
+        cfg = ServerConfig(name="fs", command="cmd")  # Same proposed name.
+    new, = resolve_tools(provider, cfg, [raw], target_revision=handle)
+    if change == "restart":
+        registry = DownstreamRegistry()
+    else:
+        registry.unregister("fs")
+    registry.register(provider, [new])
+    assert isinstance(old, CatalogTool) and isinstance(new, CatalogTool)
+    assert new.name == new.base_name == old.name == "fs_read"
+    assert new.binding_digest != old.binding_digest
+    current = registry.get_tool(old.name)
+    assert current is new
+    assert not verify_tool_binding(old, current)
+    assert verify_tool_binding(new, current)  # An updated tools/list fact can verify.
+    assert new.raw_name == raw["name"]
+
+
+def test_unrelated_tool_and_refresh_keep_their_names() -> None:
+    cfg = ServerConfig(name="fs", command="cmd")
+    read = {"name": "read", "inputSchema": {"type": "object", "properties": {"a": {}, "b": {}}}}
+    write = {"name": "write", "inputSchema": {"type": "object"}}
+    old_read, old_write = resolve_tools("fs", cfg, [read, write], target_revision="same-handle")
+    write["outputSchema"] = {"type": "object"}
+    read["inputSchema"]["properties"] = {"b": {}, "a": {}}
+    new_write, new_read = resolve_tools("fs", cfg, [write, read], target_revision="same-handle")
+    assert isinstance(old_read, CatalogTool) and isinstance(new_read, CatalogTool)
+    assert new_read.name == old_read.name == "read"
+    assert new_read.contract_revision == old_read.contract_revision
+    assert new_read.binding_digest == old_read.binding_digest
+    assert verify_tool_binding(old_read, new_read)
+    assert isinstance(old_write, CatalogTool) and isinstance(new_write, CatalogTool)
+    assert new_write.name == old_write.name == "write"
+    assert new_write.binding_digest != old_write.binding_digest
+    assert not verify_tool_binding(old_write, new_write)
+
+
+def test_projected_inventory_without_a_handle_cannot_verify() -> None:
+    cfg = ServerConfig(name="fs", command="cmd")
+    raw = [{"name": "read", "inputSchema": {}}]
+    projected, = resolve_tools("fs", cfg, raw)
+    bound, = resolve_tools("fs", cfg, raw, target_revision="handle")
+    assert projected.name == bound.name == "read"
+    assert projected.target_revision is None
+    assert projected.contract_revision == bound.contract_revision
+    assert not verify_tool_binding(projected, projected)
+    assert not verify_tool_binding(projected, bound)
+    assert not verify_tool_binding(bound, projected)
+    assert not verify_tool_binding(None, bound)
+    assert not verify_tool_binding(bound, None)

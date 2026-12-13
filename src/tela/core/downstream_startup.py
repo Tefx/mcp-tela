@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from tela.core.contracts import post, pre
-
 
 @dataclass(frozen=True)
 class ProviderStartupFailure:
@@ -30,8 +28,6 @@ class DownstreamStartupSnapshot:
     degraded_reason: str | None
 
 
-@pre(lambda failure: isinstance(failure, ProviderStartupFailure))
-@post(lambda result: result.startswith("provider_") and ":" in result)
 def failure_reason(failure: ProviderStartupFailure) -> str:
     """Return a compact status degraded_reason token for one provider failure.
 
@@ -42,12 +38,13 @@ def failure_reason(failure: ProviderStartupFailure) -> str:
         'provider_tools_list_timeout:slow'
     """
 
+    if not isinstance(failure, ProviderStartupFailure):
+        raise TypeError("failure must be a ProviderStartupFailure")
+
     suffix = "timeout" if failure.timeout else "failed"
     return f"provider_{failure.phase}_{suffix}:{failure.server_name}"
 
 
-@pre(lambda failures: isinstance(failures, dict))
-@post(lambda result: result is None or isinstance(result, str))
 def degraded_reason_from_failures(
     failures: dict[str, ProviderStartupFailure],
 ) -> str | None:
@@ -60,13 +57,13 @@ def degraded_reason_from_failures(
         'provider_tools_list_timeout:a;provider_initialize_failed:b'
     """
 
+    if not isinstance(failures, dict):
+        raise TypeError("failures must be a dict")
     if not failures:
         return None
     return ";".join(failure_reason(failures[name]) for name in sorted(failures.keys()))
 
 
-@pre(lambda server_name, error: isinstance(server_name, str) and (error is None or isinstance(error, str)))
-@post(lambda result: isinstance(result, ProviderStartupFailure))
 def startup_failure_from_error(
     server_name: str,
     error: str | None,
@@ -81,6 +78,11 @@ def startup_failure_from_error(
         >>> startup_failure_from_error("srv", "DOWNSTREAM_ENUMERATE_FAILED: boom").phase
         'tools_list'
     """
+
+    if not isinstance(server_name, str):
+        raise TypeError("server_name must be a str")
+    if error is not None and not isinstance(error, str):
+        raise TypeError("error must be a str or None")
 
     message = error or "unknown"
     if f"provider_initialize_timeout:{server_name}" in message:

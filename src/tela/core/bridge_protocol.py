@@ -6,16 +6,17 @@ import enum
 import json
 import math
 
-from tela.core.contracts import post, pre
-
 
 class BridgeReplayPolicy(enum.Enum):
     SAFE = "safe"
     UNSAFE = "unsafe"
 
 
-@pre(lambda payload: isinstance(payload, bytes))
-@post(lambda result: result is None or isinstance(result, str))
+def _require_bytes_payload(payload: bytes) -> None:
+    if not isinstance(payload, bytes):
+        raise TypeError("payload must be bytes")
+
+
 def extract_jsonrpc_method(payload: bytes) -> str | None:
     """Return the JSON-RPC method name from a payload when present.
 
@@ -26,6 +27,7 @@ def extract_jsonrpc_method(payload: bytes) -> str | None:
         True
     """
 
+    _require_bytes_payload(payload)
     try:
         decoded = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -37,8 +39,6 @@ def extract_jsonrpc_method(payload: bytes) -> str | None:
     return method if isinstance(method, str) else None
 
 
-@pre(lambda payload: isinstance(payload, bytes))
-@post(lambda result: isinstance(result, list))
 def extract_bridge_error_messages(payload: bytes) -> list[str]:
     """Return error-text candidates from a JSON-RPC response payload.
 
@@ -49,6 +49,7 @@ def extract_bridge_error_messages(payload: bytes) -> list[str]:
         []
     """
 
+    _require_bytes_payload(payload)
     try:
         decoded = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -79,13 +80,6 @@ def extract_bridge_error_messages(payload: bytes) -> list[str]:
     return messages
 
 
-@pre(
-    lambda response_messages: (
-        isinstance(response_messages, list)
-        and all(isinstance(item, bytes) for item in response_messages)
-    )
-)
-@post(lambda result: isinstance(result, bool))
 def response_requires_bridge_recovery(response_messages: list[bytes]) -> bool:
     """Return True when a gateway-owned JSON-RPC error requires recovery.
 
@@ -105,6 +99,11 @@ def response_requires_bridge_recovery(response_messages: list[bytes]) -> bool:
         >>> response_requires_bridge_recovery([])
         False
     """
+
+    if not isinstance(response_messages, list) or not all(
+        isinstance(item, bytes) for item in response_messages
+    ):
+        raise TypeError("response_messages must be a list of bytes")
 
     recovery_markers = (
         "reconnect_required:",
@@ -130,14 +129,6 @@ def response_requires_bridge_recovery(response_messages: list[bytes]) -> bool:
     return False
 
 
-@pre(lambda payload: isinstance(payload, bytes))
-@post(
-    lambda result: (
-        (isinstance(result, int) and not isinstance(result, bool))
-        or isinstance(result, str)
-        or result is None
-    )
-)
 def jsonrpc_request_id(payload: bytes) -> object | None:
     """Return a single JSON-RPC object request ID when safely usable.
 
@@ -160,6 +151,7 @@ def jsonrpc_request_id(payload: bytes) -> object | None:
         >>> jsonrpc_request_id(b'[{"id":1}]') is None
         True
     """
+    _require_bytes_payload(payload)
     try:
         decoded = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -175,8 +167,6 @@ def jsonrpc_request_id(payload: bytes) -> object | None:
     return None
 
 
-@pre(lambda payload: isinstance(payload, bytes))
-@post(lambda result: isinstance(result, bool))
 def jsonrpc_is_notification(payload: bytes) -> bool:
     """Return True only for a single object with string method and no id.
 
@@ -194,6 +184,7 @@ def jsonrpc_is_notification(payload: bytes) -> bool:
         >>> jsonrpc_is_notification(b'[]')
         False
     """
+    _require_bytes_payload(payload)
     try:
         decoded = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -204,8 +195,6 @@ def jsonrpc_is_notification(payload: bytes) -> bool:
     return isinstance(decoded.get("method"), str) and "id" not in decoded
 
 
-@pre(lambda payload: isinstance(payload, bytes))
-@post(lambda result: isinstance(result, BridgeReplayPolicy))
 def bridge_replay_policy(payload: bytes) -> BridgeReplayPolicy:
     """Determine whether a single JSON-RPC request is replay-safe.
 
@@ -227,6 +216,7 @@ def bridge_replay_policy(payload: bytes) -> BridgeReplayPolicy:
         >>> bridge_replay_policy(b'not json').value
         'unsafe'
     """
+    _require_bytes_payload(payload)
     try:
         decoded = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -242,25 +232,6 @@ def bridge_replay_policy(payload: bytes) -> BridgeReplayPolicy:
     return BridgeReplayPolicy.SAFE
 
 
-@pre(
-    lambda *, bearer_token, payload_length, session_id: (
-        isinstance(bearer_token, str)
-        and len(bearer_token) > 0
-        and type(payload_length) is int
-        and payload_length >= 0
-        and (session_id is None or isinstance(session_id, str))
-    )
-)
-@post(
-    lambda result: (
-        isinstance(result, dict)
-        and result.get("Authorization", "").startswith("Bearer ")
-        and result.get("Content-Type") == "application/json"
-        and result.get("Accept") == "application/json, text/event-stream"
-        and "Content-Length" in result
-        and "X-Tela-Session-Id" not in result
-    )
-)
 def bridge_http_headers(
     *, bearer_token: str, payload_length: int, session_id: str | None
 ) -> dict[str, str]:
@@ -284,6 +255,17 @@ def bridge_http_headers(
         >>> hdrs["mcp-session-id"]
         'abc'
     """
+    if not isinstance(bearer_token, str):
+        raise TypeError("bearer_token must be a str")
+    if not bearer_token:
+        raise ValueError("bearer_token must not be empty")
+    if type(payload_length) is not int:
+        raise TypeError("payload_length must be an int")
+    if payload_length < 0:
+        raise ValueError("payload_length must be non-negative")
+    if session_id is not None and not isinstance(session_id, str):
+        raise TypeError("session_id must be a str or None")
+
     headers = {
         "Authorization": f"Bearer {bearer_token}",
         "Content-Type": "application/json",
@@ -295,22 +277,6 @@ def bridge_http_headers(
     return headers
 
 
-@pre(
-    lambda *, connect_timeout_seconds, write_timeout_seconds, response_timeout_seconds: (
-        isinstance(connect_timeout_seconds, (int, float))
-        and not isinstance(connect_timeout_seconds, bool)
-        and isinstance(write_timeout_seconds, (int, float))
-        and not isinstance(write_timeout_seconds, bool)
-        and (
-            response_timeout_seconds is None
-            or (
-                isinstance(response_timeout_seconds, (int, float))
-                and not isinstance(response_timeout_seconds, bool)
-            )
-        )
-    )
-)
-@post(lambda result: isinstance(result, bool))
 def bridge_http_timeouts_valid(
     *,
     connect_timeout_seconds: float,
@@ -334,6 +300,16 @@ def bridge_http_timeouts_valid(
         >>> bridge_http_timeouts_valid(connect_timeout_seconds=1.0, write_timeout_seconds=2.0, response_timeout_seconds=float("nan"))
         False
     """
+    timeouts: tuple[tuple[str, float], ...] = (
+        ("connect_timeout_seconds", connect_timeout_seconds),
+        ("write_timeout_seconds", write_timeout_seconds),
+    )
+    if response_timeout_seconds is not None:
+        timeouts += (("response_timeout_seconds", response_timeout_seconds),)
+    for name, timeout in timeouts:
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
+            raise TypeError(f"{name} must be an int or float")
+
     if not math.isfinite(connect_timeout_seconds):
         return False
     if not math.isfinite(write_timeout_seconds):

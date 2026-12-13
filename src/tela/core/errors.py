@@ -1,15 +1,9 @@
-"""Error code definitions and error model for Core zone.
-
-Consolidates error types per DESIGN.md specification.
-"""
+"""Tela-owned error codes and structured configuration rejection."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Literal
-
-from tela.core.contracts import pre
-
 
 @dataclass(frozen=True)
 class ConfigContractError(Exception):
@@ -28,10 +22,11 @@ class ConfigContractError(Exception):
     code: str
     message: str
 
+    def __str__(self) -> str:
+        return f"{self.code}: {self.message}"
 
-# Stable error code constants per DESIGN.md
+
 AUTHZ_DENY: str = "AUTHZ_DENY"
-AUTH_RATE_LIMITED: str = "AUTH_RATE_LIMITED"
 PROFILE_NOT_FOUND: str = "PROFILE_NOT_FOUND"
 TOKEN_INVALID: str = "TOKEN_INVALID"
 TOKEN_EXPIRED: str = "TOKEN_EXPIRED"
@@ -108,7 +103,6 @@ ERROR_TO_HTTP_STATUS: dict[ErrorPrefix, int] = {
 DEFAULT_HTTP_ERROR_STATUS: int = 400
 
 
-@pre(lambda error: isinstance(error, str))
 def is_auth_error(error: str) -> bool:
     """Return True when an error message has AUTH_INVALID_TOKEN prefix.
 
@@ -121,7 +115,6 @@ def is_auth_error(error: str) -> bool:
     return error.startswith(AUTH_INVALID_TOKEN)
 
 
-@pre(lambda error: isinstance(error, str))
 def is_gateway_not_started_error(error: str) -> bool:
     """Return True when an error message has GATEWAY_NOT_STARTED prefix.
 
@@ -134,7 +127,6 @@ def is_gateway_not_started_error(error: str) -> bool:
     return error.startswith(GATEWAY_NOT_STARTED)
 
 
-@pre(lambda error: isinstance(error, str))
 def is_connection_not_found_error(error: str) -> bool:
     """Return True when an error message has CONNECTION_NOT_FOUND prefix.
 
@@ -147,7 +139,6 @@ def is_connection_not_found_error(error: str) -> bool:
     return error.startswith(CONNECTION_NOT_FOUND)
 
 
-@pre(lambda error: isinstance(error, str))
 def is_admission_rejected_warming_error(error: str) -> bool:
     """Return True when an error message has ADMISSION_REJECTED_WARMING prefix.
 
@@ -160,7 +151,6 @@ def is_admission_rejected_warming_error(error: str) -> bool:
     return error.startswith(ADMISSION_REJECTED_WARMING)
 
 
-@pre(lambda error: isinstance(error, str))
 def error_to_http_status(error: str) -> int:
     """Return HTTP status code for an error message using shared classification.
 

@@ -92059,7 +92059,7 @@ phases:
 - id: tela03.foundation
   name: 'Tela 0.3.0 Foundation: Core Mechanism (M1/M2), Explicit Admission & Invar
     Retirement'
-  status: pending
+  status: done
   gate: Obsolete Invar workflow mandate/hooks/INVAR.md retired first without bypassing
     active checks or removing runtime validation early; pre-fix python -O red witnesses
     recorded for empty server name and explicit NONE; M1 versioned 0.3.0 config/admission/grants
@@ -92072,7 +92072,7 @@ phases:
   steps:
   - id: tela03.foundation.m1_config_admission
     name: M1 versioned 0.3.0 config, explicit python -O admission & pure-core test
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -92189,9 +92189,54 @@ phases:
     depends_on:
     - tela03.foundation.retire_invar_mandate
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T11:42:37.948448Z'
+    done_at: '2026-12-13T11:59:04.630323+00:00'
+    evidence: '## Pre-fix Red Witnesses (python -O)
+
+      - Empty server name (`python -O`): `PYTHONPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/python
+      -O -c "...parse_config({''servers'': {'''': {''command'': ''cmd''}}}, {}).servers[''''].name"`
+      -> `empty server name: ''''` (post-fix raises `ConfigContractError: CONFIG_PARSE_ERROR`
+      under both ordinary and `python -O`).
+
+      - Explicit NONE (`python -O`): `check_posture(Posture.NONE, Posture.READ_WRITE,
+      Posture.NONE).verdict.value` -> `explicit NONE: allow` (also reproduced under
+      ordinary Python at `src/tela/core/enforcement.py:189`, addressed in M2 step
+      `tela03.foundation.m2_catalog_decision`).
+
+
+      ## Verification
+
+      - Ordinary pytest: `PYTHONPATH="$PWD/src" pytest -x tests/core/{test_config,test_models,test_env_field,test_errors,test_hard_cut_vocab}.py
+      tests/shell/test_config_loader.py` -> 202 passed.
+
+      - Optimized parity: `PYTHONPATH="$PWD/src" python -O -m pytest -x tests/core/{test_config,test_models,test_env_field,test_errors,test_hard_cut_vocab}.py
+      tests/shell/test_config_loader.py` -> 202 passed.
+
+      - Core purity (`tests/core/test_core_purity.py`): exposes only pre-existing
+      out-of-scope Core->Shell import at `src/tela/core/http_transient.py:6` (`tela.shell.transient_types`),
+      tracked for remediation in `tela03.foundation.strip_core_contracts_a`; zero
+      violations in M1 files.
+
+      - `mypy src/tela/core/config.py src/tela/core/models.py src/tela/core/errors.py
+      src/tela/shell/config_loader.py` -> Success: no issues found in 4 source files.
+
+      - Import smoke check (`import tela, tela.core, tela.shell, tela.commands`) passed;
+      `feat/tela-0.3.0` fast-forwarded to `00a5641e0a9d9bbf2c67470572a072bc9af9253a`.
+
+      - Regression accounting: retained/ported env expansion + unset env error, safe
+      remote headers, stdio/HTTP/SSE transport disjointness, exclusions/prefixing/instructions/audit/reaper,
+      Hypothesis properties; added literal `version: ''0.3.0''`, competing identity
+      rejection, unknown provider ref rejection, YAML duplicate key SafeLoader; retired
+      open/token config, default/builtin profile fallback, `AUTH_RATE_LIMITED`, `nested_gateway`,
+      and `tests/core/test_nested_gateway_contract.py` (exclusion admission moved
+      to `tests/core/test_config.py`).
+
+      - Gaps: none within M1 scope (`http_transient.py:6` purity & `catalog.py` `ProfileConfig(default=False)`
+      / `enforcement.py:189` belong to scheduled downstream Phase 1 steps).'
   - id: tela03.foundation.m1_grant_auth
     name: M1 opaque Bearer grant verification, revocation & isolated credential resolution
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -92278,9 +92323,39 @@ phases:
     depends_on:
     - tela03.foundation.m1_config_admission
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T11:59:06.208514Z'
+    done_at: '2026-12-13T12:14:15.815396+00:00'
+    evidence: '## M1 Grant Auth & Isolated Credential Resolution
+
+      - Merged `e5bd63be913d330260cdc497b4660628938e8e6c` fast-forward onto `feat/tela-0.3.0`
+      (after upstream shared `VerifiedGrant`/`CredentialRole`/`ConnectionContext`
+      model extension `b407d08a`).
+
+      - `src/tela/core/bearer.py`: RFC 6750 bounded Bearer extraction, UTC half-open
+      lifetime & independent revocation (`grant_is_active`), `bind_connection`, `session_matches_grant`
+      (rejects grant reuse even for same subject).
+
+      - `src/tela/shell/http_auth.py` & `gateway_http_auth.py`: `GrantVerifier` digest
+      lookup + independent revocation callback, strict `DATA` (`/mcp`) vs `OPERATOR`
+      (`/status`, `/operator/*`) credential separation, duplicate/ambiguous header
+      rejection, Authorization header stripping before downstream ASGI scope, warming
+      503 gated post-auth.
+
+      - `src/tela/shell/credential_store.py`: symlink-free (`O_NOFOLLOW | O_NONBLOCK`),
+      owner-UID & `0o077`-checked private file credential resolution for local cold
+      start, loopback reuse, and explicit HTTPS remote endpoints.
+
+      - Verification: `pytest -x tests/shell/test_http_auth.py tests/shell/test_bearer_token.py`
+      -> 72 passed (ordinary & `python -O`); `mypy` on 4 owned prod files -> Success
+      (0 issues); `bearer.py` has 0 Core purity violations.
+
+      - Gaps: none within M1 Phase 1 scope (`upstream.py`/`gateway.py` session/SSE
+      wiring belongs to Phase 2 `tela03.runtime.s1_mcp_gateway`; `http_transient.py:6`
+      purity belongs to `tela03.foundation.strip_core_contracts_a`).'
   - id: tela03.foundation.m2_catalog_decision
     name: M2 single tool fact, projection, conflict rejection & pure decision
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -92392,10 +92467,39 @@ phases:
     depends_on:
     - tela03.foundation.m1_config_admission
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T11:59:06.209157Z'
+    done_at: '2026-12-13T12:19:52.121357+00:00'
+    evidence: '## M2 Single Tool Fact & Pure Decision
+
+      - Rebased & fast-forward merged `360866c18b00cd7f948aa9e394d3b813c6eaf84a` onto
+      `feat/tela-0.3.0` (after shared `ResolvedTool.target_revision`/`contract_revision`/`meta`
+      model extension `b407d08a`).
+
+      - `src/tela/core/{catalog,classification,conflict,enforcement,family}.py` &
+      `src/tela/shell/authorization_explain.py`: retired `BUILTIN_PROFILES`/`default=False`
+      and `nested_gateway`; fixed explicit `NONE` bug (`enforcement.py`); implemented
+      `CatalogTool`/`project_tool`/`admit_tool`/`verify_tool_binding` preserving clean
+      MCP names (`[A-Za-z0-9_-]{1,128}` without dotted names), structured `(provider_id,
+      raw_name, target_revision, contract_revision)`, raw exclusions/overrides before
+      projection, same-provider description rewriting, and single pure `decide_tool`
+      serving list, call, explain, and doc visibility.
+
+      - Verification: `pytest -x` on 8 M2 test files -> 422 passed (ordinary & `python
+      -O`); `mypy` on 6 owned prod files -> Success (0 issues); `test_core_purity.py`
+      reports zero violations in owned M2 Core files (only pre-existing `http_transient.py:6`).
+
+      - Regression accounting: 300+ authorization matrix cases & Hypothesis properties
+      ported; legacy builtin/default/nested_gateway/token-mode explain cases retired
+      per ledger.
+
+      - Gaps: none within M2 Phase 1 scope (live handle revision supply & session
+      discovery binding enforcement belong to Phase 2 `m3_downstream_pool`/`m3_atomic_reload`/`s1_mcp_gateway`,
+      and `upstream.py:85` legacy snake-case check belongs to `s1_mcp_gateway`).'
   - id: tela03.foundation.strip_core_contracts_a
     name: Replace decorators with explicit checks in remaining core helpers (batch
       A)
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -92471,10 +92575,33 @@ phases:
     - tela03.foundation.m1_grant_auth
     - tela03.foundation.m2_catalog_decision
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T12:19:53.722896Z'
+    done_at: '2026-12-13T12:24:34.114556+00:00'
+    evidence: '## Strip Core Contracts Batch A
+
+      - Rebased & fast-forward merged `08757bb584ea7bea73b933597c5e87f74779701d` onto
+      `feat/tela-0.3.0`.
+
+      - Stripped `tela.core.contracts`, `deal`, `@pre`/`@post`, and `@invar` from
+      `adr008_status.py`, `bridge_protocol.py`, `downstream_startup.py`, `http_transient.py`,
+      `recovery_helpers.py`; replaced with explicit runtime checks enforced under
+      ordinary Python & `python -O`.
+
+      - Resolved pre-existing Core->Shell violation at `src/tela/core/http_transient.py:6`
+      by defining `TRANSIENT_CONNECTION_EXCEPTIONS` and `TRANSIENT_ERRNOS` directly
+      in Core.
+
+      - Verification: `pytest -x tests/core/test_adr008_attachment_lifecycle.py tests/core/test_core_purity.py`
+      -> 82 passed (ordinary & `python -O`, `test_core_purity.py` 0 violations across
+      all of `src/tela/core/`); `mypy` on 5 owned files -> 0 issues; 18 doctests &
+      91 regression tests passed.
+
+      - Gaps: none'
   - id: tela03.foundation.strip_core_contracts_b
     name: Strip core.contracts imports from remaining shell & transition modules (batch
       B)
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -92550,9 +92677,26 @@ phases:
     - tela03.foundation.m1_grant_auth
     - tela03.foundation.m2_catalog_decision
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T12:19:53.723516Z'
+    done_at: '2026-12-13T12:24:35.654535+00:00'
+    evidence: '## Strip Core Contracts Batch B
+
+      - Fast-forward merged `3a68ab26f6ce785222765df0bd7f48e9bc166376` onto `feat/tela-0.3.0`.
+
+      - Stripped `tela.core.contracts`, `@pre`/`@post`, and `@invar` from `core/{token,surface_manifest}.py`
+      and `shell/{http_routes,lockfile}.py` while keeping `token.py` & `surface_manifest.py`
+      importable and preserving domain behavior.
+
+      - Verification: `pytest -x tests/core/test_token.py` -> 35 passed (ordinary
+      & `python -O`, including empty-secret `-O` regression); `mypy` on 4 owned files
+      -> 0 issues; repo-wide scan confirms zero `core.contracts`/`deal`/`@pre`/`@post`
+      outside `core/contracts.py`.
+
+      - Gaps: none'
   - id: tela03.foundation.retire_invar_tooling
     name: Retire core/contracts.py, Invar, deal, standalone fastmcp & update tooling/guidance
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -92669,9 +92813,44 @@ phases:
     - tela03.foundation.strip_core_contracts_a
     - tela03.foundation.strip_core_contracts_b
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T12:24:37.148548Z'
+    done_at: '2026-12-13T12:28:46.431532+00:00'
+    evidence: '## Deletion & Dependency Audit
+
+      - Confirmed `git rm`: `src/tela/core/contracts.py`, `INVAR.md` (commit `7956d17fc6bb39f462aa433b4965bf72924498c3`
+      fast-forward merged onto `feat/tela-0.3.0`).
+
+      - Zero-hit grep (`deal|invar|core\.contracts|fastmcp` in `src/tela/core/`, `pyproject.toml`,
+      `.pre-commit-config.yaml`, `.agents/`, `CLAUDE.md`, `uv.lock`): exit 1 (0 matches).
+
+      - `pyproject.toml` & `uv.lock`: version `0.3.0` (`src/tela/__init__.py` `__version__
+      = "0.3.0"`); runtime `httpx>=0.28.1` + `mcp>=1.30.0,<2`; dev `types-PyYAML`,
+      `ruff`, `hypothesis`; `deal`, `invar-tools`, `[tool.invar.guard]`, standalone
+      `fastmcp` removed; wheel strictly `packages = ["src/tela"]`; `uv lock` resolved
+      48 packages & `uv sync --python 3.12` synced root `.venv` cleanly.
+
+      - Ignored local files check (`AGENTS.md`, `GEMINI.md` untouched & not staged):
+      verified.
+
+
+      ## Verification
+
+      - `uv run ruff check src/tela/__init__.py src/tela/core tests/core tests/repro/test_high.py
+      tests/repro/test_medium.py` -> All checks passed!
+
+      - `uv run pytest -x tests/core tests/shell/test_config_loader.py tests/shell/test_http_auth.py
+      tests/shell/test_bearer_token.py tests/repro/test_high.py tests/repro/test_medium.py`
+      -> 851 passed (ordinary) & 851 passed, 1 warning (`python -O`).
+
+      - `uv run mypy src/tela/__init__.py src/tela/core src/tela/shell/config_loader.py
+      src/tela/shell/http_auth.py src/tela/shell/gateway_http_auth.py src/tela/shell/authorization_explain.py`
+      -> Success: no issues found in 23 source files.
+
+      - Gaps: none'
   - id: tela03.foundation.gate
     name: 'Phase 1 Gate: Core M1/M2 & Invar/Dependency Retirement'
-    status: pending
+    status: done
     description: 'step_type: gate
 
       repo_change_policy: no_repo_change
@@ -92744,12 +92923,38 @@ phases:
     - .agents/instructions.md
     - CLAUDE.md
     depends_on:
-    - tela03.foundation.retire_invar_tooling
+    - tela03.foundation.gate_fix_1
     agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-13T12:41:04.642210Z'
+    done_at: '2026-12-13T12:43:27.987723+00:00'
+    evidence: '## Gate Report (gate.report.v2)
+
+      - Verdict: PASS (FULL at `4589ceef` identified F1-F3; repaired in `tela03.foundation.gate_fix_1`;
+      DELTA PASS at `8b84e7d5d642b1322a1ffed2a57cab526c07f339`)
+
+      - Validator: `review_report_validator.py --kind gate` -> `valid: true, binding_checked:
+      true, evidence_disposition: POSITIVE_GATE_EVIDENCE, errors: []`
+
+      - Diff audited: `c6b386b93a1ca8edc7d0a5c904c03fa72020316f..8b84e7d5d642b1322a1ffed2a57cab526c07f339`
+
+      - Commands & outputs: `ruff check` -> All checks passed!; `mypy` (24 source
+      files) -> Success (0 issues); unfiltered Phase 1 `pytest` -> 876 passed; `python
+      -O -m pytest` -> 876 passed, 1 warning; zero-remnant grep across `src/tela/core`,
+      `pyproject.toml`, `.pre-commit-config.yaml`, `.agents`, `CLAUDE.md`, `uv.lock`
+      -> 0 matches.
+
+      - Cross-version baseline parity findings: F1-F3 verified closed in both ordinary
+      and `python -O` modes (grant lifetime consistency, `tool_prefix: ""` no-op parity,
+      >128-char MCP tool names with official `mcp` 1.30.0 SDK).
+
+      - Open Problems: none
+
+      - Residual Risk: none'
   - id: tela03.foundation.retire_invar_mandate
     name: Retire obsolete Invar workflow mandate, hook & tracked instructions before
       Core edits
-    status: pending
+    status: done
     description: "step_type: implementation\nrepo_change_policy: modifies_repo\n[REQUIRES_SKILL:\
       \ system-rewrite]\nbaseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f\n\n\
       Deliver:\n- [B2-MANDATE] Retire ONLY the obsolete Invar workflow mandate, hook,\
@@ -92807,10 +93012,136 @@ phases:
     - .agents/mcp.json
     - CLAUDE.md
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T11:39:18.456464Z'
+    done_at: '2026-12-13T11:42:32.330710+00:00'
+    evidence: '## Workflow Mandate Retirement Audit
+
+      - Confirmed `git rm INVAR.md` (commit `5f0020ceea4fa17863a6a53625a736053a56bc6c`
+      merged fast-forward onto `feat/tela-0.3.0`).
+
+      - Zero-hit grep (`invar|../opifex` in `.pre-commit-config.yaml`, `.agents/instructions.md`,
+      `.agents/mcp.json`, `CLAUDE.md`): exit 1 (0 matches).
+
+      - Ignored local files check (`AGENTS.md`, `GEMINI.md` untracked & untouched):
+      verified absent and ignored before and after.
+
+      - Still-active baseline check (`invar guard` on untouched `src/tela/`): `invar
+      guard` and `invar guard --all` passed cleanly (69 files, 0 errors, 59 warnings);
+      `mypy src` passed (68 source files, 0 issues).
+
+      - Gaps: none'
+  - id: tela03.foundation.gate_fix_1
+    name: 'Phase 1 Gate Repair 1: Grant lifetime, empty tool_prefix & public name
+      length'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: dse-closure]
+
+      baseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f
+
+      gate_fail_ref: 4589ceefdfa8ae3f063473d5a29f44e8b01a22ee
+
+
+      Deliver:
+
+      - [F1-GRANT-LIFETIME] In `src/tela/core/models.py` (`VerifiedGrant`) and `src/tela/core/bearer.py`
+      (`grant_is_active` / `bind_connection`), require timezone-aware `issued_at`
+      when present (`AwareDatetime | None`), reject chronologically impossible grant
+      lifetimes (`issued_at > expires_at`, `issued_at > not_before`), and reject `now
+      < issued_at` in `grant_is_active` (and consequently `bind_connection`) under
+      both ordinary Python and `python -O`.
+
+      - [F2-EMPTY-TOOL-PREFIX] In `src/tela/core/models.py` (`ServerConfig._validate_tool_prefix`)
+      and `src/tela/core/family.py`, preserve baseline 0.2 behavior where `tool_prefix:
+      ""` is accepted as an optional no-op affix equivalent to `None` (without admitting
+      empty identifiers elsewhere or restoring `nested_gateway`), while continuing
+      to reject whitespace-only, control-char, and dotted prefixes.
+
+      - [F3-PUBLIC-NAME-LENGTH] In `src/tela/core/catalog.py` (`_PUBLIC_NAME`, `valid_public_name`,
+      `project_tool`), replace `[A-Za-z0-9_-]{1,128}` with `[A-Za-z0-9_-]+` (and update
+      corresponding docstring/error text) so baseline-accepted composed names > 128
+      chars (e.g. `disk_` + 124-char raw name = 129 chars) continue to be admitted
+      just like 0.2 and official `mcp` 1.30.0 SDK.
+
+      - [TESTS] Update tests in `tests/core/{test_models,test_config,test_catalog,test_tool_prefix_contract}.py`
+      and `tests/shell/test_bearer_token.py` covering F1, F2, and F3 (including discriminating
+      boundary cases and negative controls) under both ordinary Python and `python
+      -O`.
+
+
+      Boundary:
+
+      - scope.allowed_paths: `src/tela/core/{models,bearer,catalog,family}.py`, `tests/core/{test_models,test_config,test_catalog,test_tool_prefix_contract}.py`,
+      `tests/shell/test_bearer_token.py`. (4 mutable prod files.)
+
+      - scope.blocked_paths: `plan.yaml`, `docs/TELA-0.3-CONTRACT.md`, `.git/**`,
+      `artifacts/session-expiry-fix/**`, `AGENTS.md`, `GEMINI.md`.
+
+
+      Admit:
+
+      - F1, F2, and F3 closed with zero regressions to M1/M2 invariants (`Identifier`
+      stays non-empty, `nested_gateway` stays retired, whitespace/control/dotted `tool_prefix`
+      stays rejected); `ruff check`, `mypy`, and unfiltered Phase 1 `pytest` + `python
+      -O -m pytest` pass cleanly.
+
+
+      Recovery:
+
+      - If any finding reveals a contract contradiction with `docs/TELA-0.3-CONTRACT.md`,
+      stop and report `BLOCKED` with minimal counterexample.'
+    verification: uv run ruff check src/tela/__init__.py src/tela/core src/tela/shell/config_loader.py
+      src/tela/shell/http_auth.py src/tela/shell/gateway_http_auth.py src/tela/shell/authorization_explain.py
+      tests/core/test_models.py tests/core/test_config.py tests/core/test_catalog.py
+      tests/core/test_tool_prefix_contract.py tests/shell/test_bearer_token.py &&
+      uv run mypy src/tela/core src/tela/shell/config_loader.py src/tela/shell/http_auth.py
+      src/tela/shell/gateway_http_auth.py src/tela/shell/authorization_explain.py
+      && uv run pytest -x tests/core tests/shell/test_config_loader.py tests/shell/test_http_auth.py
+      tests/shell/test_bearer_token.py tests/repro/test_high.py tests/repro/test_medium.py
+      && uv run python -O -m pytest -x tests/core tests/shell/test_config_loader.py
+      tests/shell/test_http_auth.py tests/shell/test_bearer_token.py tests/repro/test_high.py
+      tests/repro/test_medium.py
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - src/tela/core/models.py
+    - src/tela/core/bearer.py
+    - src/tela/core/catalog.py
+    - src/tela/core/family.py
+    - tests/core/test_models.py
+    - tests/core/test_config.py
+    - tests/core/test_catalog.py
+    - tests/core/test_tool_prefix_contract.py
+    - tests/shell/test_bearer_token.py
+    depends_on:
+    - tela03.foundation.retire_invar_tooling
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T12:35:46.574727Z'
+    done_at: '2026-12-13T12:41:03.052634+00:00'
+    evidence: 'Artifact: commits `02e08204` + `78f02c78d7987e68ec73203f34a53ecc4a104c3a`
+      fast-forward merged onto `feat/tela-0.3.0`.
+
+      Fixes: (F1) `VerifiedGrant` (`models.py`) + `grant_is_active` (`bearer.py`)
+      reject naive `issued_at`, `issued_at > expires_at`, `issued_at > not_before`,
+      and `now < issued_at` in both ordinary and `python -O`; (F2) `ServerConfig._validate_tool_prefix`
+      (`models.py`) + `resolve_tools` (`family.py`) preserve baseline 0.2 no-op `tool_prefix:
+      ""` equivalent to `None` while rejecting whitespace/control/dotted prefixes;
+      (F3) `catalog.py` removes uncontracted 128-char cap on `_PUBLIC_NAME` (`[A-Za-z0-9_-]+`)
+      and `test_conflict.py` updated for 129-char valid name.
+
+      Verification: `ruff check` -> All checks passed!; `mypy` (24 source files) ->
+      Success (0 issues); `pytest` -> 876 passed; `python -O -m pytest` -> 876 passed,
+      1 warning.
+
+      Gaps: none'
 - id: tela03.runtime
   name: 'Tela 0.3.0 Runtime & Surfaces: M3/M4 Mechanisms + S1/S2 Gateway, Bridge &
     Operator CLI'
-  status: locked
+  status: pending
   gate: M3 downstream pool & atomic reload (rejecting failed replacement atomically,
     proven by real call), M4 dual-hop non-replay transport & L1/L2/L3 audit, S1 standard
     /mcp + full-duplex stdio bridge + authorized instruction resources (with obsolete

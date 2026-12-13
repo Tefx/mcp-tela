@@ -1,39 +1,32 @@
-"""Core configuration and runtime model contracts for tela.
-
-This file defines type-only model surfaces used by configuration parsing,
-validation contracts, and runtime boundaries. It intentionally contains no
-business-rule logic.
-"""
-
-# @invar:allow file_size: configuration schemas, token models, and shared runtime payloads are the authoritative Pydantic contract surfaces for tela; splitting them here would scatter the canonical model boundary across multiple modules.
+"""Tela configuration schemas and shared runtime payloads."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 import re
-from typing import TypedDict, Any
+from typing import Annotated, Literal, Self, TypedDict
 
-from typing import Literal
-
-from pydantic import BaseModel, Field, field_validator, model_validator
-
-from tela.core.contracts import post, pre
-from tela.core.errors import NESTED_TELA_PREFIX_REQUIRED
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 from tela.core.reaper_config import ReaperPolicyConfig
 
 
 _CAPABILITY_TOKEN_DATETIME_PATTERN = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
-_NESTED_GATEWAY_PREFIX_REQUIRED_MESSAGE = (
-    f"{NESTED_TELA_PREFIX_REQUIRED}: nested_gateway true requires a non-empty tool_prefix"
-)
 
 
-@pre(lambda value: isinstance(value, str) and len(value) > 0)
-@post(lambda result: isinstance(result, str) and len(result) > 0)
 def _validate_capability_token_datetime(value: str) -> str:
     """Validate canonical CapabilityToken date-time fields.
 
@@ -74,6 +67,13 @@ class AuthMode(str, Enum):
     OPEN = "open"
 
 
+class CredentialRole(str, Enum):
+    """Disjoint access roles for verified Bearer grants."""
+
+    DATA = "data"
+    OPERATOR = "operator"
+
+
 class GatewayTransport(str, Enum):
     """Gateway transport contract for runtime startup.
 
@@ -109,201 +109,102 @@ class AuditLevel(str, Enum):
     L3 = "L3"
 
 
-# --- Server Configuration ---
+# --- Configuration ---
 
 
-class ToolOverride(BaseModel):
+def _validate_identifier(value: str) -> str:
+    if not value.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("must be a non-empty identifier without control characters")
+    return value
+
+
+Identifier = Annotated[StrictStr, AfterValidator(_validate_identifier)]
+
+
+class _ConfigModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+
+class ToolOverride(_ConfigModel):
     """Per-tool override within a server config."""
 
-    family: str | None = None
+    family: Identifier | None = None
     posture: Posture | None = None
 
 
-class ServerConfig(BaseModel):
-    """Configuration for a single downstream server.
+class ServerConfig(_ConfigModel):
+    """Downstream settings; exclusions and overrides use raw tool names."""
 
-    Transport selection:
-    - ``command`` set → stdio
-    - ``url`` set (default) → Streamable HTTP (MCP 2025-03-26+)
-    - ``url`` set + ``transport == "sse"`` → SSE (legacy)
-
-    Tool-prefix acceptance semantics:
-    - ``tool_prefix`` is applied during registration/resolution, never at
-      downstream call time.
-    - ``tool_overrides`` remain keyed by raw downstream tool names even when
-      ``tool_prefix`` changes the exposed upstream name.
-    - ``tool_prefix=None`` preserves backward-compatible exposed names.
-    - ``tool_prefix="tela."`` is reserved-input and must be rejected.
-    - Prefix-only changes count as tool-surface changes because upstream
-      discovery, conflict detection, reload diffs, and observability are keyed
-      to the exposed tool set.
-
-    Examples:
-        >>> try:
-        ...     ServerConfig(name="child", command="cmd", exclude_tool=["x"])
-        ... except Exception as exc:
-        ...     print("exclude_tools" in str(exc))
-        True
-        >>> try:
-        ...     ServerConfig(name="child", command="cmd", nested_gateway=True)
-        ... except Exception as exc:
-        ...     print("NESTED_TELA_PREFIX_REQUIRED" in str(exc))
-        True
-        >>> ServerConfig(name="child", command="cmd", tool_prefix="host_", nested_gateway=True).tool_prefix
-        'host_'
-    """
-
-    name: str
-    command: str | None = None
-    args: list[str] = Field(default_factory=list)
-    url: str | None = None
+    name: Identifier
+    command: Identifier | None = None
+    args: list[StrictStr] = Field(default_factory=list, strict=True)
+    url: Identifier | None = None
     transport: Literal["http", "sse"] | None = None
-    env: dict[str, str] = Field(default_factory=dict)
-    headers: dict[str, str] = Field(default_factory=dict)
-    family: str | None = None
-    tool_prefix: str | None = None
-    exclude_tools: list[str] = Field(default_factory=list, strict=True)
-    nested_gateway: bool = Field(default=False, strict=True)
-    # NOTE: Acceptance contract only. Prefix is part of exposed-name resolution
-    # and must not be applied lazily at tools/call routing time.
-    tool_overrides: dict[str, ToolOverride] = Field(default_factory=dict)
-    rewrite_descriptions: bool = False
-    # NOTE: When True, backtick-quoted raw tool names in tool descriptions
-    # are replaced with their prefixed exposed names during resolution.
-    # Only rewrites references to tools within the SAME server's tool set.
-    # NOTE: Override keys remain raw downstream tool names, not prefixed
-    # exposed names, so routing and classification continue to bind to the
-    # downstream-advertised inventory.
+    env: dict[Identifier, StrictStr] = Field(default_factory=dict)
+    headers: dict[StrictStr, StrictStr] = Field(default_factory=dict, repr=False)
+    family: Identifier | None = None
+    tool_prefix: StrictStr | None = None
+    exclude_tools: list[Identifier] = Field(default_factory=list, strict=True)
+    tool_overrides: dict[Identifier, ToolOverride] = Field(default_factory=dict)
+    rewrite_descriptions: StrictBool = False
     default_posture: Posture = Posture.NONE
-    instructions: bool | str | None = None
+    instructions: StrictBool | StrictStr | None = None
 
     @field_validator("tool_prefix")
     @classmethod
-    @post(
-        lambda result: (
-            result is None
-            or not (
-                result.startswith("tela.")
-                or result.startswith("tela_")
-                or "." in result
-            )
-        )
-    )
-    def _reject_reserved_prefix(cls, v: str | None) -> str | None:
-        """Reject tool_prefix values that use the reserved tela namespace or dotted syntax.
-
-        Per USAGE.md §Tool Prefix Configuration and ServerConfig contract:
-        tool_prefix starting with "tela." or "tela_" is reserved for
-        built-in surfaces and must be rejected at construction time.
-        Dotted syntax is also invalid.
-        This model-level validation mirrors the config-level check in
-        validate_config() (config.py) and the resolve-time check in
-        resolve_tools() (family.py) for defense in depth.
-        """
-        if v is not None:
-            if v.startswith("tela.") or v.startswith("tela_"):
-                raise ValueError(
-                    f"ServerConfig.tool_prefix '{v}' uses reserved 'tela.'/'tela_' namespace"
-                )
-            if "." in v:
-                raise ValueError(
-                    f"ServerConfig.tool_prefix '{v}' contains invalid dotted syntax; use snake_case"
-                )
-        return v
-
-    @model_validator(mode="before")
-    @classmethod
-    @pre(lambda cls, data: data is not None)
-    @post(
-        lambda result: (
-            not isinstance(result, dict)
-            or not result.get("nested_gateway", False)
-            or bool(result.get("tool_prefix", None))
-        )
-    )
-    def _reject_aliases_and_shorthand(cls, data: Any) -> Any:
-        """Reject alias fields and nested-gateway shorthand before coercion."""
-        if isinstance(data, dict):
-            for alias in ("exclude_tool", "excluded_tools", "hide_tools"):
-                if alias in data:
-                    raise ValueError(f"Alias '{alias}' is not allowed, use 'exclude_tools'")
-            nested = data.get("nested_gateway", False)
-            # A 'None' or empty 'tool_prefix' string both trigger this requirement.
-            prefix = data.get("tool_prefix", None)
-            if nested and not prefix:
-                raise ValueError(_NESTED_GATEWAY_PREFIX_REQUIRED_MESSAGE)
-        return data
-
-    @model_validator(mode="after")
-    @pre(lambda self: isinstance(self.name, str) and len(self.name) > 0)
-    @post(lambda result: not result.nested_gateway or bool(result.tool_prefix))
-    def _validate_nested_gateway_requires_prefix(self) -> ServerConfig:
-        """Guarantee explicit nested gateways keep a non-empty prefix."""
-        if self.nested_gateway and not self.tool_prefix:
-            raise ValueError(_NESTED_GATEWAY_PREFIX_REQUIRED_MESSAGE)
-        return self
+    def _validate_tool_prefix(cls, value: str | None) -> str | None:
+        if value:
+            _validate_identifier(value)
+            if "." in value:
+                raise ValueError("tool_prefix cannot contain dotted syntax")
+        return value
 
 
 # --- Profile Configuration ---
 
 
-class ProfileToolOverrides(BaseModel):
-    """Per-tool overrides within a profile (by family)."""
+class ProfileToolOverrides(_ConfigModel):
+    """Rule candidates for one provider, keyed by raw tool name."""
 
-    overrides: dict[str, "EnforcementVerdict"] = Field(default_factory=dict)
-
-
-class ProfileConfig(BaseModel):
-    """Contract shape for a single profile configuration.
-
-    ``capabilities`` is the canonical field for tool-family posture ceilings.
-    No legacy profile-key alias remains active.
-
-    `default` marks the profile as the open-mode fallback candidate when the
-    CLI does not supply `--default-profile`.
-
-    Examples:
-        >>> ProfileConfig(name="dev", capabilities={"fs": Posture.READ_ONLY}).capabilities["fs"]
-        <Posture.READ_ONLY: 'read_only'>
-    """
-
-    model_config = {"extra": "forbid"}
-
-    name: str
-    capabilities: dict[str, Posture] = Field(default_factory=dict)
-    tool_overrides: dict[str, ProfileToolOverrides] = Field(default_factory=dict)
-    default: bool = False
+    overrides: dict[Identifier, EnforcementVerdict] = Field(default_factory=dict)
 
 
-# --- Auth and Audit Configuration ---
+class ProfileConfig(_ConfigModel):
+    """Family ceilings and tool rules scoped to configured providers."""
+
+    name: Identifier
+    capabilities: dict[Identifier, Posture] = Field(default_factory=dict)
+    tool_overrides: dict[Identifier, ProfileToolOverrides] = Field(default_factory=dict)
 
 
-class AuthConfig(BaseModel):
-    """Authentication contract shape."""
-
-    mode: AuthMode = AuthMode.TOKEN
-    secrets: list[str] = Field(default_factory=list)
-
-
-class AuditConfig(BaseModel):
+class AuditConfig(_ConfigModel):
     """Audit logging contract shape."""
 
     level: AuditLevel = AuditLevel.L2
-    output: str = "~/.tela/audit.jsonl"
+    output: Identifier = "~/.tela/audit.jsonl"
 
 
-# --- Top-level Configuration ---
+class _ConfigReaperPolicy(ReaperPolicyConfig):
+    """Use the shared reaper fields and defaults with strict file admission."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
-class TelaConfig(BaseModel):
-    """Top-level configuration contract shape used by Core and Shell."""
+class TelaConfig(_ConfigModel):
+    """The admitted Tela 0.3.0 configuration and startup inputs."""
 
-    servers: dict[str, ServerConfig] = Field(default_factory=dict)
-    profiles: dict[str, ProfileConfig] = Field(default_factory=dict)
-    auth: AuthConfig = Field(default_factory=AuthConfig)
+    version: Literal["0.3.0"] = "0.3.0"
+    servers: dict[Identifier, ServerConfig] = Field(default_factory=dict)
+    profiles: dict[Identifier, ProfileConfig] = Field(default_factory=dict)
     audit: AuditConfig = Field(default_factory=AuditConfig)
-    reaper: ReaperPolicyConfig = Field(default_factory=ReaperPolicyConfig)
-    resolved_default_profile: str | None = None
+    reaper: ReaperPolicyConfig = Field(default_factory=_ConfigReaperPolicy)
+
+    @field_validator("reaper", mode="before")
+    @classmethod
+    def _validate_reaper(cls, value: object) -> ReaperPolicyConfig:
+        if isinstance(value, ReaperPolicyConfig):
+            value = value.model_dump()
+        return _ConfigReaperPolicy.model_validate(value)
 
 
 class CapabilityToken(BaseModel):
@@ -332,13 +233,46 @@ class CapabilityToken(BaseModel):
 
     @field_validator("issued_at", "expires_at")
     @classmethod
-    @pre(lambda cls, value: isinstance(value, str) and len(value) > 0)
-    @post(lambda result: isinstance(result, str) and len(result) > 0)
     def _validate_canonical_datetime(cls, value: str) -> str:
         return _validate_capability_token_datetime(value)
 
 
 # --- Runtime Types ---
+
+
+class VerifiedGrant(BaseModel):
+    """Grant facts from a trusted resolver, not client claims or raw credentials."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    grant_id: Identifier
+    grant_digest: Identifier
+    subject: Identifier
+    audience: Identifier
+    role: CredentialRole
+    profile_id: Identifier | None = None
+    issued_at: AwareDatetime | None = None
+    not_before: AwareDatetime | None = None
+    expires_at: AwareDatetime
+    revoked: StrictBool = False
+
+    @model_validator(mode="after")
+    def _validate_grant(self) -> Self:
+        if self.role is CredentialRole.DATA and self.profile_id is None:
+            raise ValueError("data grants require a profile_id")
+        if self.role is CredentialRole.OPERATOR and self.profile_id is not None:
+            raise ValueError("operator grants must not have a profile_id")
+        expires_at = self.expires_at.astimezone(UTC)
+        not_before = self.not_before.astimezone(UTC) if self.not_before is not None else None
+        if not_before is not None and not_before > expires_at:
+            raise ValueError("not_before must be at or before expires_at")
+        if self.issued_at is not None:
+            issued_at = self.issued_at.astimezone(UTC)
+            if issued_at > expires_at:
+                raise ValueError("issued_at must be at or before expires_at")
+            if not_before is not None and issued_at > not_before:
+                raise ValueError("issued_at must be at or before not_before")
+        return self
 
 
 class ResolvedTool(BaseModel):
@@ -369,6 +303,9 @@ class ResolvedTool(BaseModel):
     annotations: dict | None = None
     title: str | None = None
     output_schema: dict | None = None
+    target_revision: str | None = None
+    contract_revision: str | None = None
+    meta: dict[str, object] | None = None
 
 
 class ProviderInfo(TypedDict):
@@ -424,6 +361,25 @@ class ConnectionContext(BaseModel):
     init_mode: AuthMode | None = None
     client_info_snapshot: dict[str, str] | None = None
     bridge_connection_id: str | None = None
+    # Unbound contexts are accepted for legacy callers until the MCP cutover.
+    grant_id: Identifier | None = None
+    grant_digest: Identifier | None = None
+    subject: Identifier | None = None
+    audience: Identifier | None = None
+    grant_expires_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def _validate_grant_binding(self) -> Self:
+        binding = (
+            self.grant_id,
+            self.grant_digest,
+            self.subject,
+            self.audience,
+            self.grant_expires_at,
+        )
+        if any(value is not None for value in binding) and None in binding:
+            raise ValueError("grant binding requires all grant identity fields and expiry")
+        return self
 
 
 class EnforcementResult(BaseModel):

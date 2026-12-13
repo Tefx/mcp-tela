@@ -166,15 +166,10 @@ class TestParseConfigRejectsToolsKey:
         from tela.core.errors import ConfigContractError
 
         raw_config = {
-            "profiles": {
-                "dev": {
-                    "name": "dev",
-                    "tools": {"filesystem": "read_only"},
-                }
-            },
-            "auth": {"mode": "open"},
+            "version": "0.3.0",
+            "profiles": {"dev": {"tools": {"filesystem": "read_only"}}},
         }
-        with pytest.raises((ConfigContractError, ValidationError)):
+        with pytest.raises(ConfigContractError, match=r"profiles\.dev\.tools: Extra inputs"):
             parse_config(raw_config, {})
 
     def test_parse_config_accepts_capabilities_key(self) -> None:
@@ -182,13 +177,8 @@ class TestParseConfigRejectsToolsKey:
         from tela.core.config import parse_config
 
         raw_config = {
-            "profiles": {
-                "dev": {
-                    "name": "dev",
-                    "capabilities": {"filesystem": "read_write"},
-                }
-            },
-            "auth": {"mode": "open"},
+            "version": "0.3.0",
+            "profiles": {"dev": {"capabilities": {"filesystem": "read_write"}}},
         }
         config = parse_config(raw_config, {})
         assert config.profiles["dev"].capabilities["filesystem"] == Posture.READ_WRITE

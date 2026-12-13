@@ -1,51 +1,3 @@
-<!--invar:begin-->
-## Invar
-
-**CRITICAL: Write `@pre`/`@post` contracts and at least one doctest BEFORE implementing a Core function. Guard rejects uncontracted Core code.**
-
-### Architecture
-
-| Zone | Path | Rules |
-|------|------|-------|
-| Core | `**/core/**` | `@pre` + `@post` + doctest, no I/O imports |
-| Shell | `**/shell/**` | returns `Result[T, E]`, handles I/O |
-
-If code touches files, network, env vars, time, randomness, or subprocesses, use Shell.
-
-### Verification
-
-Run `invar guard` after changes. Fix errors before committing.
-
-### Tools
-
-| Tool | Use |
-|------|-----|
-| `invar guard` | verify architecture and contracts |
-| `invar sig <file>` | inspect signatures and contracts |
-| `invar map [path]` | inspect entry points |
-| `invar refs <file>::<symbol>` | inspect references |
-
-### Contract Traps
-
-```python
-# @pre must include all parameters, including defaults
-@pre(lambda x, y=0: x >= 0)
-def calc(x: int, y: int = 0): ...
-
-# @post only receives result
-@post(lambda result: result >= 0)
-```
-
-### Escape Hatches
-
-```python
-# @invar:allow dead_export: CLI entry point called by framework
-```
-
-Exact syntax and repair patterns: `INVAR.md`
-<!--invar:end-->
-
-
 <!-- VECTL:AGENTS:BEGIN -->
 ## Plan Tracking (vectl)
 
@@ -105,30 +57,30 @@ directly as a workaround. Use `vectl guide stuck` for troubleshooting.
 
 ## Shared Contract Discipline
 
-`mcp-tela` is an independently maintained gateway/profile/token enforcement
-runtime. This repository owns its contracts; no external checkout is required.
+Use [`docs/TELA-0.3-CONTRACT.md`](../docs/TELA-0.3-CONTRACT.md) as the
+repo-local Tela 0.3.0 target contract. Consult `docs/INTERFACES.md`,
+`docs/CONFIRMED-SURFACE-CONTRACT.md`, `contracts/`, and existing callers and
+tests for inherited behavior. The target contract supersedes conflicting legacy
+requirements. No external checkout is required.
 
-### Canonical Inputs
+Keep schemas, runtime behavior, tests, and interface documentation consistent.
+Reject malformed shared input; do not add compatibility aliases for retired
+surfaces. Keep authorization and audit semantics consistent across entry points,
+and derive profiles from accepted configuration rather than hidden fallbacks.
 
-Before changing any shared surface, read:
+Keep Core pure: dependencies may point from Shell to Core, not the reverse.
+Keep I/O at the boundary and pass required values, such as the current time,
+into Core. Use explicit validation for external input in both ordinary and
+optimized Python; do not depend on decorators or assertions.
 
-- `docs/INTERFACES.md`
-- `docs/CONFIRMED-SURFACE-CONTRACT.md`
-- `contracts/capability_token.schema.json`
-- `contracts/tela_profile_list.schema.json`
-- `contracts/errors.yaml`
-- relevant runtime and integration tests under `tests/`
+### Verification
 
-### Hard Rules
-
-1. Keep schemas, runtime behavior, tests, and interface documentation consistent.
-2. Do not add compatibility aliases on shared surfaces.
-3. Do not accept-and-clean malformed shared input.
-4. Builtin, downstream, bridge, and HTTP paths must obey the same shared
-   contract.
-5. Profile truth must come from the configured registry state, not hidden
-   fallback behavior.
-6. Shared audit semantics must not be skipped on alternate paths.
+Run `uv run mypy src` (also the pre-commit check). Run the test suite with
+`uv run pytest` and `uv run python -O -m pytest` to verify ordinary and optimized
+behavior. The 0.3.0 import-direction check is
+`uv run pytest tests/core/test_core_purity.py` once that focused test lands.
+Add `uv run ruff check` when the follow-up tooling step adds Ruff to the project
+dependencies and lockfile.
 
 ### Evidence Standard
 
@@ -136,7 +88,7 @@ For every shared-surface blocker:
 
 - provide pre-fix red proof
 - provide at least one runtime/integration-level proof when applicable
-- rerun full repo tests and `invar guard`
+- rerun the applicable verification checks above, including the full test suite
 - rerun docs/tests parity scans
 - perform a fresh self-review before claiming PASS
 

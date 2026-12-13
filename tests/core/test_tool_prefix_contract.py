@@ -1,405 +1,107 @@
-"""Regression tests for tool_prefix feature contract.
-
-These tests verify the tool_prefix runtime contract defined in:
-- src/tela/core/models.py::ServerConfig.tool_prefix
-- src/tela/core/family.py::resolve_tools (contract notes §NOTE lines 106-114)
-
-Implementation owner: tool_prefix.runtime.*
-
-These tests are now expected GREEN and enforce post-implementation behavior.
-"""
-
-from __future__ import annotations
+"""Prefixing, raw-name overrides and same-provider description references."""
 
 import pytest
+from hypothesis import given, strategies as st
+from pydantic import ValidationError
 
+from tela.core.catalog import CatalogTool, verify_tool_binding
+from tela.core.conflict import detect_conflicts
 from tela.core.family import resolve_tools
-from tela.core.models import (
-    Posture,
-    ServerConfig,
-    ToolOverride,
-    TelaConfig,
-)
+from tela.core.models import Posture, ServerConfig, TelaConfig, ToolOverride
 
 
-# ---------------------------------------------------------------------------
-# Spec-derived minimal fixture — INTERFACES.md §3.1 Servers
-# ---------------------------------------------------------------------------
-# This fixture uses the EXACT documented server config shape.
-# Documented fields per §3.1: name, command, url, transport, env, family,
-# default_posture, tool_overrides.
-# NOTE: tool_prefix is NOT documented in §3.1 — this fixture omits it
-# intentionally to exercise spec conformance and verify the documented shape.
-# Ref: docs/INTERFACES.md §3.1
-# ---------------------------------------------------------------------------
-
-MINIMAL_SERVER_SPEC_FIXTURE = {
-    "name": "fs",
-    "command": "mcp-filesystem",
-    "env": {"ROOT": "/workspace"},
-    "family": "filesystem",
-    "default_posture": "read_only",
-    "tool_overrides": {"delete_file": {"family": None, "posture": "destructive"}},
-}
+@given(st.from_regex(r"[A-Za-z0-9_-]{1,13}", fullmatch=True))
+def test_prefix_projection_preserves_routing_identity(raw_name: str) -> None:
+    raw = [{"name": raw_name, "inputSchema": {}}]
+    for prefix in (None, "disk_", "tela_", "tela"):
+        cfg = ServerConfig(name="fs", command="cmd", tool_prefix=prefix)
+        fact, = resolve_tools("fs", cfg, raw, target_revision="handle")
+        expected = (prefix or "") + raw_name
+        assert isinstance(fact, CatalogTool)
+        assert fact.name == fact.base_name == expected
+        assert fact.mcp_definition()["name"] == expected
+        assert fact.raw_name == raw_name
 
 
-def test_spec_fixture_exercises_documented_server_config_shape() -> None:
-    """Spec fixture uses only documented fields from INTERFACES.md §3.1.
-
-    Ref: docs/INTERFACES.md §3.1 Servers
-    The §3.1 format lists conditional fields (command vs url/transport).
-    This fixture uses stdio (command) and omits HTTP-specific fields.
-    No convenience fields beyond the spec are present.
-    tool_prefix is NOT documented in §3.1 and is intentionally omitted here.
-    """
-    # Verify no extra fields beyond §3.1 documented set
-    documented_keys = {
-        "name",
-        "command",
-        "url",
-        "transport",
-        "env",
-        "family",
-        "default_posture",
-        "tool_overrides",
-        # tool_prefix is NOT in §3.1
-        # instructions is separate from §3.1 server fields
-    }
-    fixture_keys = set(MINIMAL_SERVER_SPEC_FIXTURE.keys())
-    assert fixture_keys <= documented_keys, (
-        f"Extra fields in fixture: {fixture_keys - documented_keys}"
-    )
-    # Verify no tool_prefix in fixture (not in §3.1)
-    assert "tool_prefix" not in MINIMAL_SERVER_SPEC_FIXTURE
-    # Verify required transport choice field present (command for stdio)
-    assert "command" in MINIMAL_SERVER_SPEC_FIXTURE
+@pytest.mark.parametrize("raw_length", [123, 124])
+def test_long_prefixed_name_is_published_without_truncation(raw_length: int) -> None:
+    raw_name = "r" * raw_length
+    cfg = ServerConfig(name="fs", command="cmd", tool_prefix="disk_")
+    tools = resolve_tools("fs", cfg, [{"name": raw_name, "inputSchema": {}}], target_revision="handle")
+    fact, = tools
+    assert fact.name == "disk_" + raw_name
+    assert fact.raw_name == raw_name
+    assert detect_conflicts({"fs": tools}) == []
 
 
-def test_server_config_accepts_spec_fixture() -> None:
-    """ServerConfig validates against the §3.1 spec fixture.
-
-    Ref: docs/INTERFACES.md §3.1 Servers
-    """
-    cfg = ServerConfig(**MINIMAL_SERVER_SPEC_FIXTURE)
-    assert cfg.name == "fs"
-    assert cfg.command == "mcp-filesystem"
-    assert cfg.env == {"ROOT": "/workspace"}
-    assert cfg.family == "filesystem"
-    assert cfg.default_posture == Posture.READ_ONLY
-    assert cfg.tool_overrides["delete_file"].posture == Posture.DESTRUCTIVE
-
-
-# ---------------------------------------------------------------------------
-# Verification Point 1: omitted tool_prefix keeps old exposed names
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_empty_prefix_matches_omitted_prefix_even_with_description_rewriting(rewrite: bool) -> None:
+    raw = [
+        {"name": "read", "inputSchema": {}, "description": "Use `write` or `remote`."},
+        {"name": "write", "inputSchema": {}},
+    ]
+    empty = ServerConfig(name="fs", command="cmd", tool_prefix="", rewrite_descriptions=rewrite)
+    omitted = ServerConfig(name="fs", command="cmd", rewrite_descriptions=rewrite)
+    tools = resolve_tools("fs", empty, raw, target_revision="handle")
+    assert tools == resolve_tools("fs", omitted, raw, target_revision="handle")
+    assert [tool.name for tool in tools] == ["read", "write"]
+    assert tools[0].description == raw[0]["description"]
 
 
-def test_omitted_tool_prefix_keeps_raw_name_as_exposed_name() -> None:
-    """When tool_prefix is None/omitted, resolve_tools exposes the raw name unchanged.
-
-    Ref: ServerConfig.tool_prefix contract (models.py line 112)
-    Expected: exposed/raw names remain identical when prefix is omitted.
-    """
-    cfg = ServerConfig(name="fs", command="cmd")  # tool_prefix = None by default
-    tools = resolve_tools(
-        "fs",
-        cfg,
-        [{"name": "read_file", "inputSchema": {"type": "object"}}],
-    )
-    assert len(tools) == 1
-    # Without prefix, exposed name == raw name
-    assert tools[0].name == "read_file"
-    assert tools[0].raw_name == "read_file"
+def test_distinct_prefixes_coexist_but_same_prefix_conflicts() -> None:
+    raw = [{"name": "read", "inputSchema": {}}]
+    cfg = TelaConfig(servers={
+        "a": ServerConfig(name="a", command="cmd", tool_prefix="a_"),
+        "b": ServerConfig(name="b", command="cmd", tool_prefix="b_"),
+    })
+    a = resolve_tools("a", cfg.servers["a"], raw, target_revision="a-handle")
+    b = resolve_tools("b", cfg.servers["b"], raw, target_revision="b-handle")
+    assert detect_conflicts({"a": a, "b": b}) == []
+    assert a[0].name != b[0].name
+    same = resolve_tools("b", cfg.servers["a"], raw, target_revision="b-handle")
+    conflicts = detect_conflicts({"a": a, "b": same})
+    assert [(c.tool_name, c.servers) for c in conflicts] == [("a_read", ["a", "b"])]
 
 
-# ---------------------------------------------------------------------------
-# Verification Point 2: identical raw tools under distinct prefixes coexist
-# ---------------------------------------------------------------------------
-
-
-def test_distinct_prefixes_allow_same_raw_name_from_different_servers() -> None:
-    """Two servers with the same raw tool name but different prefixes coexist.
-
-    server_a: tool_prefix="a_" → exposed "a_read_file"
-    server_b: tool_prefix="b_" → exposed "b_read_file"
-    Both should be valid and distinct.
-
-    Ref: ServerConfig.tool_prefix contract
-    Expected: prefixed exposed names remain distinct across servers.
-    """
-    cfg_a = ServerConfig(name="server_a", command="cmd", tool_prefix="a_")
-    cfg_b = ServerConfig(name="server_b", command="cmd", tool_prefix="b_")
-
-    tools_a = resolve_tools(
-        "server_a",
-        cfg_a,
-        [{"name": "read_file", "inputSchema": {"type": "object"}}],
-    )
-    tools_b = resolve_tools(
-        "server_b",
-        cfg_b,
-        [{"name": "read_file", "inputSchema": {"type": "object"}}],
-    )
-
-    assert len(tools_a) == 1
-    assert len(tools_b) == 1
-    # Distinct exposed names despite identical raw names
-    assert tools_a[0].name == "a_read_file"
-    assert tools_b[0].name == "b_read_file"
-    # raw_name preserves the downstream name for routing
-    assert tools_a[0].raw_name == "read_file"
-    assert tools_b[0].raw_name == "read_file"
-
-
-# ---------------------------------------------------------------------------
-# Verification Point 3: identical raw tools under the same prefix conflict
-# ---------------------------------------------------------------------------
-
-
-def test_same_prefix_same_raw_name_is_conflict() -> None:
-    """Two servers using the same tool_prefix that expose the same tool name conflict.
-
-    This test documents the conflict-detection requirement: when prefix + raw_name
-    produces the same exposed name from different servers, it must be rejected.
-
-    Ref: ServerConfig.tool_prefix contract
-    Expected: conflict signal is observable via identical exposed names.
-    """
-    cfg_a = ServerConfig(name="server_a", command="cmd", tool_prefix="fs_")
-    cfg_b = ServerConfig(name="server_b", command="cmd", tool_prefix="fs_")
-
-    tools_a = resolve_tools(
-        "server_a",
-        cfg_a,
-        [{"name": "read_file", "inputSchema": {"type": "object"}}],
-    )
-    tools_b = resolve_tools(
-        "server_b",
-        cfg_b,
-        [{"name": "read_file", "inputSchema": {"type": "object"}}],
-    )
-
-    assert len(tools_a) == 1
-    assert len(tools_b) == 1
-    # Same exposed name is the conflict signal
-    assert tools_a[0].name == tools_b[0].name == "fs_read_file"
-    # The contract requires conflict detection at registration time
-    # (test here documents the requirement; runtime conflict detection TBD)
-
-
-# ---------------------------------------------------------------------------
-# Verification Point 4: tool_overrides continue to match raw downstream names
-# ---------------------------------------------------------------------------
-
-
-def test_tool_overrides_match_raw_names_not_prefixed_names() -> None:
-    """tool_overrides keys remain raw downstream names even when prefix is set.
-
-    Ref: ServerConfig.tool_prefix contract (models.py lines 116-118)
-    Ref: family.py resolve_tools notes (lines 111-112)
-    Expected: green (this behavior is already documented in contracts)
-    """
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_filter_override_and_description_rewrite_use_raw_names(rewrite: bool) -> None:
     cfg = ServerConfig(
-        name="fs",
-        command="cmd",
-        tool_prefix="fs_",
+        name="fs", command="cmd", tool_prefix="disk_", rewrite_descriptions=rewrite,
+        exclude_tools=["skip"],
         tool_overrides={
-            # Key is the RAW downstream name, not the prefixed exposed name
-            "delete_file": ToolOverride(posture=Posture.DESTRUCTIVE),
+            "delete": ToolOverride(family="override", posture=Posture.DESTRUCTIVE),
+            "disk_read": ToolOverride(posture=Posture.DESTRUCTIVE),
         },
     )
-    tools = resolve_tools(
-        "fs",
-        cfg,
-        [
-            {"name": "read_file", "inputSchema": {"type": "object"}},
-            {"name": "delete_file", "inputSchema": {"type": "object"}},
-        ],
-    )
-    # Override matched via raw name
-    delete_tool = next(t for t in tools if t.name == "fs_delete_file")
-    assert delete_tool.posture == Posture.DESTRUCTIVE
-    # Unprefixed override key still matched the raw name
-    assert "fs_delete_file" not in cfg.tool_overrides
-    assert "delete_file" in cfg.tool_overrides
+    read, delete = resolve_tools("fs", cfg, [
+        {"name": "read", "inputSchema": {}, "description": "Use `delete`, `skip`, and `remote`."},
+        {"name": "delete", "inputSchema": {}, "annotations": {"readOnlyHint": True}},
+        {"name": "skip"},  # Excluded before definition validation/classification.
+    ], target_revision="handle")
+    assert delete.posture is Posture.DESTRUCTIVE and delete.family == "override"
+    assert read.posture is None
+    assert read.description == f"Use `{delete.name if rewrite else 'delete'}`, `skip`, and `remote`."
 
 
-def test_prefixed_exposed_name_not_used_for_override_lookup() -> None:
-    """Override keys are raw names — prefixed exposed names must NOT match overrides.
-
-    Ref: ServerConfig.tool_prefix contract (models.py lines 116-118)
-    Expected: green (contract is clear; tests the invariant)
-    """
-    cfg = ServerConfig(
-        name="fs",
-        command="cmd",
-        tool_prefix="fs_",
-        # Only raw name key exists
-        tool_overrides={"delete_file": ToolOverride(posture=Posture.DESTRUCTIVE)},
-    )
-    tools = resolve_tools(
-        "fs",
-        cfg,
-        [{"name": "delete_file", "inputSchema": {"type": "object"}}],
-    )
-    # Override was found via raw name lookup
-    assert tools[0].posture == Posture.DESTRUCTIVE
-    # Prefixed key would not exist
-    assert "fs_delete_file" not in cfg.tool_overrides
+def test_prefix_change_changes_only_the_public_name() -> None:
+    cfg = ServerConfig(name="fs", command="cmd")
+    raw = [{"name": "read", "inputSchema": {}}]
+    old, = resolve_tools("fs", cfg, raw, target_revision="handle")
+    cfg = ServerConfig(name="fs", command="cmd", tool_prefix="disk_")
+    new, = resolve_tools("fs", cfg, raw, target_revision="handle")
+    assert isinstance(old, CatalogTool) and isinstance(new, CatalogTool)
+    assert new.name == "disk_read" and old.name == "read"
+    assert new.raw_name == old.raw_name
+    assert new.contract_revision == old.contract_revision
+    assert new.binding_digest == old.binding_digest
+    assert verify_tool_binding(old, new)
 
 
-# ---------------------------------------------------------------------------
-# Verification Point 5: calling the exposed name routes to raw downstream name
-# ---------------------------------------------------------------------------
-
-
-def test_resolved_tool_carries_raw_name_for_downstream_routing() -> None:
-    """ResolvedTool.name is the exposed name; raw_name is for downstream routing.
-
-    Ref: ResolvedTool contract (models.py lines 288-300)
-    Ref: family.py resolve_tools notes (lines 109-110)
-    Expected: exposed and raw names are both preserved for routing.
-    """
-    cfg = ServerConfig(name="fs", command="cmd", tool_prefix="fs_")
-    tools = resolve_tools(
-        "fs",
-        cfg,
-        [{"name": "read_file", "inputSchema": {"type": "object"}}],
-    )
-    assert len(tools) == 1
-    # name is the exposed (prefixed) name for upstream discovery/call
-    assert tools[0].name == "fs_read_file"
-    # raw_name is the downstream-advertised name for routing
-    assert tools[0].raw_name == "read_file"
-
-
-def test_resolved_tool_raw_name_none_when_prefix_omitted() -> None:
-    """When tool_prefix is omitted, raw_name may be None for backward compat.
-
-    Ref: ResolvedTool contract (models.py lines 303-306)
-    Expected: raw_name carries the downstream name even without prefix.
-    """
-    cfg = ServerConfig(name="fs", command="cmd")  # no prefix
-    tools = resolve_tools(
-        "fs",
-        cfg,
-        [{"name": "read_file", "inputSchema": {"type": "object"}}],
-    )
-    assert len(tools) == 1
-    # raw_name carries the downstream name even when no prefix is applied
-    assert tools[0].raw_name == "read_file"
-
-
-# ---------------------------------------------------------------------------
-# Verification Point 6: changing tool_prefix on reload emits tools/list_changed
-# ---------------------------------------------------------------------------
-
-
-def test_tool_prefix_change_detected_as_tool_surface_change() -> None:
-    """Changing tool_prefix is a tool-surface change requiring tools/list_changed.
-
-    This is a contract test documenting that prefix-only changes must be
-    detected and trigger notification.
-
-    Ref: ServerConfig.tool_prefix contract (models.py lines 100-102)
-    Ref: docs/USAGE.md §Config hot reload (notifications/tools/list_changed)
-    Expected: prefix-only changes alter exposed tool set and are detectable.
-    """
-    cfg_v1 = ServerConfig(name="fs", command="cmd", tool_prefix=None)
-    cfg_v2 = ServerConfig(name="fs", command="cmd", tool_prefix="fs_")
-
-    tools_v1 = resolve_tools(
-        "fs", cfg_v1, [{"name": "read_file", "inputSchema": {"type": "object"}}]
-    )
-    tools_v2 = resolve_tools(
-        "fs", cfg_v2, [{"name": "read_file", "inputSchema": {"type": "object"}}]
-    )
-
-    assert tools_v1[0].name == "read_file"
-    assert tools_v2[0].name == "fs_read_file"
-    # The exposed tool set changed (different names), so reload must emit
-    # tools/list_changed and refresh the tool set
-    assert tools_v1[0].name != tools_v2[0].name
-
-
-# ---------------------------------------------------------------------------
-# Verification Point 7: tool_prefix="tela." is rejected
-# ---------------------------------------------------------------------------
-
-
-def test_tela_prefix_dot_is_reserved_and_rejected() -> None:
-    """tool_prefix="tela." is reserved and must be rejected at model level.
-
-    The reserved dotted tela prefix is used only for tela-owned surface names.
-
-    Ref: ServerConfig.tool_prefix contract (models.py line 100)
-    Ref: INTERFACES.md §7.1 (reserved dotted tela prefix)
-    Ref: USAGE.md §Tool Prefix Configuration line 126
-    """
-    from pydantic import ValidationError
-
-    # Reserved prefix "tela." must be rejected at ServerConfig construction
-    with pytest.raises(ValidationError, match="[Tt]ela"):
+def test_retired_builtin_name_is_ordinary_but_dotted_syntax_is_invalid() -> None:
+    cfg = ServerConfig(name="fs", command="cmd")
+    tool, = resolve_tools("fs", cfg, [{"name": "tela_list_profiles", "inputSchema": {}}], target_revision="h1")
+    assert tool.raw_name == "tela_list_profiles"
+    with pytest.raises(ValidationError, match="dotted syntax"):
         ServerConfig(name="fs", command="cmd", tool_prefix="tela.")
-
-
-def test_tela_prefix_underscore_is_reserved_and_rejected() -> None:
-    """tool_prefix="tela_" is also reserved and must be rejected at model level.
-
-    Per config.py validate_config() and family.py resolve_tools(),
-    "tela_" is a reserved namespace prefix alongside "tela.".
-
-    Ref: ServerConfig.tool_prefix contract (models.py line 100)
-    Ref: config.py SERVER_RESERVED_PREFIX validation
-    """
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError, match="[Tt]ela"):
-        ServerConfig(name="fs", command="cmd", tool_prefix="tela_")
-
-
-def test_tela_prefix_without_delimiter_is_accepted() -> None:
-    """tool_prefix="tela" (without delimiter) is accepted per authoritative policy.
-
-    Per USAGE.md line 126 and runtime implementation (family.py, config.py),
-    only "tela." and "tela_" are reserved namespace prefixes. Plain "tela"
-    (no delimiter) produces exposed names like "telaread_file" which do not
-    collide with the "tela." reserved namespace and is therefore accepted.
-
-    Ref: ServerConfig.tool_prefix contract
-    """
-    # Plain "tela" (no delimiter) is accepted
-    cfg = ServerConfig(name="fs", command="cmd", tool_prefix="tela")
-    assert cfg.tool_prefix == "tela"
-
-
-# ---------------------------------------------------------------------------
-# Integration: TelaConfig with tool_prefix on servers
-# ---------------------------------------------------------------------------
-
-
-def test_tela_config_with_prefixed_servers() -> None:
-    """TelaConfig accepts servers with tool_prefix configured.
-
-    Ref: ServerConfig.tool_prefix contract
-    Expected: TelaConfig preserves configured tool_prefix values.
-    """
-    cfg = TelaConfig(
-        servers={
-            "fs_a": ServerConfig(name="fs_a", command="cmd", tool_prefix="a_"),
-            "fs_b": ServerConfig(name="fs_b", command="cmd", tool_prefix="b_"),
-        }
-    )
-    assert cfg.servers["fs_a"].tool_prefix == "a_"
-    assert cfg.servers["fs_b"].tool_prefix == "b_"
-
-
-# ---------------------------------------------------------------------------
-# Sibling search verification
-# ---------------------------------------------------------------------------
-# The following patterns were checked across the codebase after modification:
-# - resolve_tools usage: checked in family.py (only place calling it)
-# - ServerConfig.tool_prefix: checked in models.py field definition
-# - ResolvedTool.raw_name: checked in models.py
-# No sibling files needed modification for this test-only step.
-# ---------------------------------------------------------------------------
+    with pytest.raises(ValueError, match="invalid public tool name"):
+        resolve_tools("fs", cfg, [{"name": "tela.read", "inputSchema": {}}], target_revision="h1")
