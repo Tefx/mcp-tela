@@ -16,10 +16,13 @@ context: 'Tela 0.3.0 Proposal C rewrite on branch feat/tela-0.3.0 from baseline_
   via port-then-trim and full regression accounting.'
 project_guidance: Read docs/TELA-0.3-CONTRACT.md and respect baseline_ref c6b386b93a1ca8edc7d0a5c904c03fa72020316f.
   Never modify plan.yaml directly, staged docs/TELA-0.3-CONTRACT.md, ignored local
-  files (AGENTS.md, GEMINI.md), or untracked artifacts/session-expiry-fix/. Apply
-  existing verification until tela03.foundation.retire_invar_deps removes Invar; thereafter
-  use ruff, mypy, pytest (ordinary and python -O), and the pure-core import-direction
-  test. Never return PASS with unproven runtime claims.
+  files (AGENTS.md, GEMINI.md), or untracked artifacts/session-expiry-fix/. Legacy
+  Invar rules apply until tela03.foundation.retire_invar_mandate retires the obsolete
+  workflow mandate/hooks (without removing runtime validation early); thereafter verify
+  explicit python/python -O admission, mypy, pytest, and tests/core/test_core_purity.py,
+  adding ruff once tela03.foundation.retire_invar_tooling retires core/contracts.py,
+  deal, invar-tools, and standalone fastmcp. Never return PASS with unproven runtime
+  claims.
 clipboard:
   author: Python Executor
   summary: audit facts
@@ -92057,15 +92060,15 @@ phases:
   name: 'Tela 0.3.0 Foundation: Core Mechanism (M1/M2), Explicit Admission & Invar
     Retirement'
   status: pending
-  gate: Pre-fix python -O red witnesses recorded for empty server name and explicit
-    NONE; M1 versioned 0.3.0 config/admission/grants and M2 single tool fact + pure
-    decision pass identically under python and python -O with Hypothesis properties
-    and pure-core import-direction test; all core.contracts/deal/@pre/@post imports
-    stripped and core/contracts.py, INVAR.md, deal, invar-tools, standalone fastmcp,
-    and Invar hooks/tracked guidance retired without force-adding gitignored AGENTS.md;
-    every checkpoint remains importable (types with Phase 2 consumers remain until
-    consumers migrate); ruff, mypy on foundation modules, and unfiltered foundation
-    pytest pass.
+  gate: Obsolete Invar workflow mandate/hooks/INVAR.md retired first without bypassing
+    active checks or removing runtime validation early; pre-fix python -O red witnesses
+    recorded for empty server name and explicit NONE; M1 versioned 0.3.0 config/admission/grants
+    and M2 single tool fact + pure decision pass identically under python and python
+    -O with Hypothesis properties and pure-core import-direction test; all core.contracts/deal/@pre/@post
+    imports stripped and core/contracts.py, deal, invar-tools, and standalone fastmcp
+    retired from pyproject.toml/uv.lock without force-adding gitignored AGENTS.md;
+    every checkpoint remains importable; ruff, mypy on foundation modules, and unfiltered
+    foundation pytest pass.
   steps:
   - id: tela03.foundation.m1_config_admission
     name: M1 versioned 0.3.0 config, explicit python -O admission & pure-core test
@@ -92082,8 +92085,8 @@ phases:
       Deliver:
 
       - [M1-RED] Capture pre-fix red witnesses under `python -O` proving empty server
-      name and explicit `NONE` bypass decorator/assertion checks before changing admission
-      code.
+      name and explicit `NONE` bypass existing decorator/assertion checks before changing
+      admission code.
 
       - [M1-CFG] `src/tela/core/{config,models,errors}.py` + `src/tela/shell/config_loader.py`
       (+ optional new `src/tela/core/grants.py`, <=5 prod files total) — Implement
@@ -92101,7 +92104,7 @@ phases:
       `CapabilityToken` model classes untouched ONLY until `tela03.runtime.retire_obsolete_surfaces`
       deletes their sole legacy consumers (`commands/start.py`, `core/token.py`, `shell/gateway.py`,
       `shell/upstream.py`), and keep `src/tela/core/contracts.py` on disk until `retire_invar_tooling`
-      deletes it.
+      deletes it after all remaining decorators are replaced.
 
       - [PURITY] Add focused pure-core import-direction test `tests/core/test_core_purity.py`
       proving `tela.core.*` has zero I/O, network, subprocess, clock, or shell imports
@@ -92112,10 +92115,9 @@ phases:
 
       Implementation Notes (Non-Binding):
 
-      - Reconciling Invar guidance during transition: write explicit runtime validation
-      directly in function bodies (not `@pre`/`@post`) and verify with ordinary `pytest`,
-      `python -O -m pytest`, `test_core_purity.py`, and `mypy`; do not add new `@pre`/`@post`
-      decorators to 0.3.0 code or require `invar guard` on explicit-validation functions.
+      - `tela03.foundation.retire_invar_mandate` has already retired the obsolete
+      Invar workflow mandate and pre-commit hook; verify normally with ordinary `pytest`,
+      `python -O -m pytest`, `tests/core/test_core_purity.py`, and `mypy`.
 
       - Use a custom YAML `SafeLoader` subclass in `config_loader.py` to reject duplicate
       mapping keys before dict overwrite.
@@ -92184,6 +92186,8 @@ phases:
     - tests/core/test_errors.py
     - tests/core/test_hard_cut_vocab.py
     - tests/shell/test_config_loader.py
+    depends_on:
+    - tela03.foundation.retire_invar_mandate
     agent: software-engineer
   - id: tela03.foundation.m1_grant_auth
     name: M1 opaque Bearer grant verification, revocation & isolated credential resolution
@@ -92561,9 +92565,8 @@ phases:
       Deliver:
 
       - [B2-INVAR] Now that explicit `python`/`python -O` validation and `tests/core/test_core_purity.py`
-      are green and ZERO files import `tela.core.contracts`: `git rm src/tela/core/contracts.py
-      INVAR.md`; set canonical `__version__ = "0.3.0"` in `src/tela/__init__.py` (2
-      prod files).
+      are green and ZERO files import `tela.core.contracts`: `git rm src/tela/core/contracts.py`;
+      set canonical `__version__ = "0.3.0"` in `src/tela/__init__.py` (2 prod files).
 
       - [B2-DEPS] Update `pyproject.toml` and regenerate `uv.lock`: bump version to
       `0.3.0`; remove `deal`, `invar-tools`, `[tool.invar.guard]`, and standalone
@@ -92573,12 +92576,10 @@ phases:
       strictly `packages = ["src/tela"]` (excluding `clients/pi/`). No replacement
       Guard or waiver framework.
 
-      - [B2-GUIDE] Update `.pre-commit-config.yaml` (remove `invar-guard`, wire Ruff),
-      `.agents/mcp.json` (remove `invar` MCP server), `.agents/instructions.md`, and
-      `CLAUDE.md` (remove `<!--invar:begin-->..<!--invar:end-->` blocks and stale
-      `../opifex` paths; document Tela 0.3.0 repo-local contract & Ruff/mypy/pytest/purity-test
-      verification for clean checkouts). Do NOT force-add gitignored `AGENTS.md` or
-      modify unrelated ignored local files (`AGENTS.md`, `GEMINI.md`).
+      - [B2-HOOK] Update `.pre-commit-config.yaml` to add the now-runnable `uv run
+      ruff check` hook alongside `mypy` (do NOT touch `INVAR.md`, `.agents/*`, or
+      `CLAUDE.md`, already cleanly retired by `retire_invar_mandate`; do NOT force-add
+      gitignored `AGENTS.md` or edit ignored `AGENTS.md`/`GEMINI.md`).
 
       - [B2-TESTS] Port `tests/repro/test_high.py` (retire `@pre`/`@post` & `core.contracts`
       identity-lambda tests with ledger reasons; add ordinary + `python -O` explicit-precondition
@@ -92602,8 +92603,8 @@ phases:
       Boundary:
 
       - scope.allowed_paths: `src/tela/__init__.py`, `src/tela/core/contracts.py`,
-      `pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`, `INVAR.md`, `.agents/{instructions.md,mcp.json}`,
-      `CLAUDE.md`, `tests/repro/{test_high,test_medium}.py`. (2 mutable prod files.)
+      `pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`, `tests/repro/{test_high,test_medium}.py`.
+      (2 mutable prod files.)
 
       - scope.blocked_paths: `plan.yaml`, `docs/TELA-0.3-CONTRACT.md`, `.git/**`,
       `artifacts/session-expiry-fix/**`, `AGENTS.md`, `GEMINI.md`.
@@ -92611,11 +92612,10 @@ phases:
 
       Admit:
 
-      - `src/tela/core/contracts.py` & `INVAR.md` deleted; zero `deal`/`invar`/`core.contracts`/standalone
-      `fastmcp` in `src/tela/core/`, `pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`,
-      `.agents/*`, `CLAUDE.md`; `AGENTS.md`/`GEMINI.md` ignored & untouched; `ruff
-      check src/tela/core`, `mypy`, and unfiltered foundation `pytest` + `python -O`
-      pass.
+      - `src/tela/core/contracts.py` deleted; zero `deal`/`invar`/`core.contracts`/standalone
+      `fastmcp` in `src/tela/core/`, `pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`;
+      `AGENTS.md`/`GEMINI.md` ignored & untouched; `ruff check src/tela/core`, `mypy`,
+      and unfiltered foundation `pytest` + `python -O` pass.
 
 
       Recovery:
@@ -92663,10 +92663,6 @@ phases:
     - pyproject.toml
     - uv.lock
     - .pre-commit-config.yaml
-    - INVAR.md
-    - .agents/instructions.md
-    - .agents/mcp.json
-    - CLAUDE.md
     - tests/repro/test_high.py
     - tests/repro/test_medium.py
     depends_on:
@@ -92750,6 +92746,67 @@ phases:
     depends_on:
     - tela03.foundation.retire_invar_tooling
     agent: gate-reviewer
+  - id: tela03.foundation.retire_invar_mandate
+    name: Retire obsolete Invar workflow mandate, hook & tracked instructions before
+      Core edits
+    status: pending
+    description: "step_type: implementation\nrepo_change_policy: modifies_repo\n[REQUIRES_SKILL:\
+      \ system-rewrite]\nbaseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f\n\n\
+      Deliver:\n- [B2-MANDATE] Retire ONLY the obsolete Invar workflow mandate, hook,\
+      \ and instructions BEFORE the first incompatible Core edit (0 mutable production\
+      \ code files; keep `src/tela/core/contracts.py`, `deal`, `invar-tools`, `[tool.invar.guard]`,\
+      \ and every existing `@pre`/`@post` runtime decorator 100% intact until explicit\
+      \ validation replaces them and `retire_invar_tooling` deletes enforcement):\n\
+      \  - `git rm INVAR.md`;\n  - Update `.pre-commit-config.yaml` to remove the\
+      \ obsolete `invar-guard` hook and wire a currently-runnable check (`uv run mypy\
+      \ src` — `ruff` is added later once `retire_invar_tooling` installs it in `pyproject.toml`/`uv.lock`);\n\
+      \  - Update `.agents/mcp.json` to remove the `invar` MCP server entry;\n  -\
+      \ Update tracked clean-checkout guidance `.agents/instructions.md` and `CLAUDE.md`\
+      \ to remove `<!--invar:begin-->..<!--invar:end-->` blocks and stale `../opifex`\
+      \ references, documenting the Tela 0.3.0 repo-local contract (`docs/TELA-0.3-CONTRACT.md`)\
+      \ and explicit `pytest` / `python -O -m pytest` / `mypy` / pure-core import-direction\
+      \ verification (noting `ruff` joins once `retire_invar_tooling` updates dependencies).\n\
+      - [NO-BYPASS] Do NOT force-add gitignored `AGENTS.md` or modify unrelated ignored\
+      \ local files (`AGENTS.md`, `GEMINI.md`), do NOT touch `src/tela/` or `pyproject.toml`,\
+      \ and run the still-active `uv run invar guard` check cleanly on unmodified\
+      \ `src/tela/` to prove zero bypass of active checks or premature removal of\
+      \ runtime validation.\n\nImplementation Notes (Non-Binding):\n- Keeping runtime\
+      \ `deal`/`core/contracts.py` untouched here ensures `m1_config_admission` captures\
+      \ genuine pre-fix `python -O` red witnesses and replaces real validation BEFORE\
+      \ `retire_invar_tooling` deletes runtime/dev Invar dependencies.\n\nBoundary:\n\
+      - scope.allowed_paths: `INVAR.md`, `.pre-commit-config.yaml`, `.agents/{instructions.md,mcp.json}`,\
+      \ `CLAUDE.md`. (0 mutable production code files.)\n- scope.blocked_paths: `plan.yaml`,\
+      \ `docs/TELA-0.3-CONTRACT.md`, `.git/**`, `artifacts/session-expiry-fix/**`,\
+      \ `AGENTS.md`, `GEMINI.md`, `src/tela/**`, `pyproject.toml`, `uv.lock`.\n\n\
+      Admit:\n- `INVAR.md` deleted; zero Invar workflow mandates or `../opifex` refs\
+      \ in `.pre-commit-config.yaml`, `.agents/*`, `CLAUDE.md`; `AGENTS.md`/`GEMINI.md`\
+      \ untracked & untouched; `src/tela/` unmodified and still-active `uv run invar\
+      \ guard` passes cleanly.\n\nRecovery:\n- Report `BLOCKED` if any tracked guidance\
+      \ file conflicts with existing repo CI checks."
+    verification: uv run invar guard && ! test -e INVAR.md && ! grep -rn -i "invar"
+      .pre-commit-config.yaml .agents/instructions.md .agents/mcp.json CLAUDE.md
+    evidence_template: '## Workflow Mandate Retirement Audit
+
+      - Confirmed `git rm INVAR.md`
+
+      - Zero-hit grep (`invar|../opifex` in `.pre-commit-config.yaml`, `.agents/instructions.md`,
+      `.agents/mcp.json`, `CLAUDE.md`): <output>
+
+      - Ignored local files check (`AGENTS.md`, `GEMINI.md` untracked & untouched):
+      <summary>
+
+      - Still-active baseline check (`uv run invar guard` on untouched `src/tela/`):
+      <output>
+
+      - Gaps: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - INVAR.md
+    - .pre-commit-config.yaml
+    - .agents/instructions.md
+    - .agents/mcp.json
+    - CLAUDE.md
+    agent: software-engineer
 - id: tela03.runtime
   name: 'Tela 0.3.0 Runtime & Surfaces: M3/M4 Mechanisms + S1/S2 Gateway, Bridge &
     Operator CLI'
@@ -94002,14 +94059,15 @@ phases:
   gate: 'Independent Pi 1.10.0 client under clients/pi/ (shared core mechanics separated
     from interactive extension surface, excluded from Tela wheel, zero host patches),
     updated contracts/docs/CI gates with real negative controls and complete Baseline
-    Regression Inheritance Matrix, plus all 6 same-HEAD peer terminal acceptance checks
-    (full unfiltered ruff/mypy/pytest/python -O + clean-wheel live 2-profile HTTP/stdio/SSE-revocation/rollback/non-replay
+    Regression Inheritance Matrix, plus all 6 same-HEAD independent-actor peer terminal
+    acceptance checks (full unfiltered ruff/mypy + single-pass uv run --with coverage
+    pytest/report + python -O + clean-wheel live 2-profile HTTP/stdio/SSE-revocation/rollback/non-replay
     + isolated cutover & offline whole-suite rollback; isolated real Pi 1.10.0 host
     proof for both exact queries & >16 KB/>32-$ref limits; independent security &
     cross-version diff audit via pathway-auditor; black-box blind-tester; doc-reviewer
-    parity; independent gate-reviewer) all PASS on the same HEAD, aggregated by the
-    orchestrator at the barrier with zero UNPROVEN claims and Open Problems/Residual
-    Risk: none.'
+    parity; independent gate-reviewer — one claimed step per owner, never reading
+    concurrent peers) all PASS on the same HEAD, aggregated by the orchestrator at
+    the barrier with zero UNPROVEN claims and Open Problems/Residual Risk: none.'
   depends_on:
   - tela03.runtime
   steps:
@@ -94347,52 +94405,57 @@ phases:
     status: pending
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n[REQUIRES_SKILL:\
       \ system-rewrite]\nbaseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f\n\n\
-      Deliver:\n- Consolidated heavy runtime, full-workspace regression, clean-wheel\
-      \ packaging, and isolated cutover/rollback verification (`verifier.report.v2`)\
-      \ — independent peer terminal observer aggregated by the orchestrator on the\
-      \ same `HEAD`.\n- [FULL-SUITE] Run full unfiltered `uv run ruff check src tests\
-      \ scripts`, `uv run mypy src`, full unfiltered `uv run pytest` (no `-x` to collect\
-      \ all results; no uninstalled coverage tool required), `uv run python -O -m\
-      \ pytest tests/core tests/repro/test_high.py`, and CI `expected-red` + `green`.\n\
-      - [WHEEL-LIVE] Build clean `mcp-tela` 0.3.0 wheel in an isolated temp venv **without\
-      \ development dependencies** (verifying `clients/pi/` is excluded, `httpx` and\
-      \ official `mcp` are direct runtime deps, and zero `deal`/`invar`/`fastmcp`\
-      \ are installed). Exercise real credentials and two distinct profiles through\
-      \ BOTH direct Streamable HTTP `/mcp` and `tela connect` stdio to a real downstream\
-      \ MCP server:\n  1. Authorized and denied tool calls across both profiles;\n\
-      \  2. Strict operator vs data credential separation on `/mcp`, `/status`, `/operator/*`;\n\
-      \  3. Grant expiry and revocation while an SSE stream is open (stream termination,\
-      \ session close, denial of new dispatch);\n  4. Changed tool listings and authorized\
-      \ provider instruction `resources/list` + `resources/read` (reauth & independent\
-      \ notifications);\n  5. Stale/retargeted handle rejection;\n  6. Atomic reload\
-      \ rollback proven by calling a real tool after a failed replacement candidate;\n\
-      \  7. Downstream recovery without replaying uncertain effects;\n  8. Duplicate\
-      \ progress tokens on a shared downstream isolated per request/epoch;\n  9. Ambiguous\
-      \ response loss verified against actual downstream side-effect counts (zero\
-      \ duplicate execution);\n  10. Process/orphan cleanup and valid large payload\
-      \ delivery.\n- [CUTOVER-ROLLBACK] In strictly isolated temp dirs (never reading\
-      \ live user state/global configs/main), exercise pinned 0.2.0 (`baseline_ref`)\
-      \ -> 0.3.0 cutover and offline whole-suite rollback using pinned wheel versions\
-      \ (proving old permissive version ranges can select 0.3.0 unless pinned, and\
-      \ 0.3.0 never auto-reads 0.2.0 state/config/credentials/histories).\n\nBoundary:\n\
-      - scope.allowed_paths: read-only (`no_repo_change`); scratch strictly in ephemeral\
-      \ `/tmp` cleaned up in `finally`.\n- scope.blocked_paths: all repo writes, live\
-      \ user accounts, global configs, `main`.\n\nAdmit:\n- Every required scenario\
-      \ executed live with verbatim receipts on `HEAD`; zero `UNPROVEN` claims; zero\
-      \ lingering processes/temp dirs.\n\nRecovery:\n- Report FAIL with exact failing\
-      \ scenario, exit code, and log excerpt; never mark unrun behavior PASS."
+      Deliver:\n- Consolidated heavy runtime, full-workspace regression with single-pass\
+      \ coverage collection, clean-wheel packaging, and isolated cutover/rollback\
+      \ verification (`verifier.report.v2`) — independent same-HEAD peer terminal\
+      \ observer claimed by its own dedicated actor (one claimed step per owner).\n\
+      - [FULL-SUITE] Run full unfiltered `uv run ruff check src tests scripts`, `uv\
+      \ run mypy src`, single-pass full unfiltered pytest + coverage collection (`uv\
+      \ run --with coverage coverage run --source=src/tela -m pytest && uv run --with\
+      \ coverage coverage report` — no second heavy pytest rerun and no assumed `pytest-cov`\
+      \ import), `uv run python -O -m pytest tests/core tests/repro/test_high.py`,\
+      \ and CI `expected-red` + `green`.\n- [WHEEL-LIVE] Build clean `mcp-tela` 0.3.0\
+      \ wheel in an isolated temp venv **without development dependencies** (verifying\
+      \ `clients/pi/` is excluded, `httpx` and official `mcp` are direct runtime deps,\
+      \ and zero `deal`/`invar`/`fastmcp` are installed). Exercise real credentials\
+      \ and two distinct profiles through BOTH direct Streamable HTTP `/mcp` and `tela\
+      \ connect` stdio to a real downstream MCP server:\n  1. Authorized and denied\
+      \ tool calls across both profiles;\n  2. Strict operator vs data credential\
+      \ separation on `/mcp`, `/status`, `/operator/*`;\n  3. Grant expiry and revocation\
+      \ while an SSE stream is open (stream termination, session close, denial of\
+      \ new dispatch);\n  4. Changed tool listings and authorized provider instruction\
+      \ `resources/list` + `resources/read` (reauth & independent notifications);\n\
+      \  5. Stale/retargeted handle rejection;\n  6. Atomic reload rollback proven\
+      \ by calling a real tool after a failed replacement candidate;\n  7. Downstream\
+      \ recovery without replaying uncertain effects;\n  8. Duplicate progress tokens\
+      \ on a shared downstream isolated per request/epoch;\n  9. Ambiguous response\
+      \ loss verified against actual downstream side-effect counts (zero duplicate\
+      \ execution);\n  10. Process/orphan cleanup and valid large payload delivery.\n\
+      - [CUTOVER-ROLLBACK] In strictly isolated temp dirs (never reading live user\
+      \ state/global configs/main), exercise pinned 0.2.0 (`baseline_ref`) -> 0.3.0\
+      \ cutover and offline whole-suite rollback using pinned wheel versions (proving\
+      \ old permissive version ranges can select 0.3.0 unless pinned, and 0.3.0 never\
+      \ auto-reads 0.2.0 state/config/credentials/histories).\n\nBoundary:\n- scope.allowed_paths:\
+      \ read-only (`no_repo_change`); scratch strictly in ephemeral `/tmp` cleaned\
+      \ up in `finally`.\n- scope.blocked_paths: all repo writes, live user accounts,\
+      \ global configs, `main`.\n\nAdmit:\n- Every required scenario executed live\
+      \ with verbatim receipts and coverage report on `HEAD`; zero `UNPROVEN` claims;\
+      \ zero lingering processes/temp dirs.\n\nRecovery:\n- Report FAIL with exact\
+      \ failing scenario, exit code, and log excerpt; never mark unrun behavior PASS."
     verification: uv run ruff check src tests scripts && uv run mypy src && uv run
-      pytest && uv run python -O -m pytest tests/core tests/repro/test_high.py &&
-      uv run python scripts/ci/mcp_tela_shared_surface_gate.py expected-red && uv
-      run python scripts/ci/mcp_tela_shared_surface_gate.py green
+      --with coverage coverage run --source=src/tela -m pytest && uv run --with coverage
+      coverage report && uv run python -O -m pytest tests/core tests/repro/test_high.py
+      && uv run python scripts/ci/mcp_tela_shared_surface_gate.py expected-red &&
+      uv run python scripts/ci/mcp_tela_shared_surface_gate.py green
     evidence_template: '## Verifier Report (verifier.report.v2)
 
       - Verdict: PASS | FAIL
 
       - Audited HEAD: <sha>
 
-      - Full suite (`ruff`, `mypy`, unfiltered `pytest`, `python -O`, CI `expected-red`/`green`):
-      <commands + outputs>
+      - Full suite (`ruff`, `mypy`, single-pass `uv run --with coverage coverage run
+      --source=src/tela -m pytest && uv run --with coverage coverage report`, `python
+      -O`, CI `expected-red`/`green`): <commands + outputs + coverage summary>
 
       - Clean wheel inspection (no dev deps, no `clients/pi/`, no `deal`/`invar`/`fastmcp`,
       direct `httpx`+`mcp`): <paste>
@@ -94743,8 +94806,8 @@ phases:
       Deliver:
 
       - Independent same-HEAD terminal code/diff/contract/hygiene gate (`gate.report.v2`)
-      for Tela 0.3.0 Proposal C on branch `feat/tela-0.3.0`, evaluated concurrently
-      as one of 6 peer terminal acceptance observers sharing `depends_on: [tela03.delivery.s3_pi_surface,
+      for Tela 0.3.0 Proposal C on branch `feat/tela-0.3.0`, evaluated as one of 6
+      peer terminal acceptance observers sharing `depends_on: [tela03.delivery.s3_pi_surface,
       tela03.delivery.docs_and_ci_gates]`.
 
       - Do NOT attempt to read or require concurrent sibling step outputs (`verify_wheel_runtime`,
@@ -94757,12 +94820,15 @@ phases:
       untracked `artifacts/session-expiry-fix/`, and absence of stubbed/tautological
       certification).
 
-      - **Orchestrator Barrier Aggregation Rule (No Premature Sign-Off):** The orchestrator
-      claims all 6 peer terminal steps together on the same `HEAD`, holds ALL 6 `CLAIMED`
-      without completing any until ALL 6 (`verify_wheel_runtime`, `verify_pi_host`,
-      `security_diff_audit`, `blind_test`, `docs_parity`, `gate`) return `PASS` on
-      that exact `HEAD` (zero `UNPROVEN` claims), and defers ALL 6 back to `PENDING`
-      together if any single peer returns `FAIL` or `UNPROVEN`.
+      - **One-Claimed-Step-Per-Owner Barrier Rule (No Premature Sign-Off):** Respect
+      Vectl''s one-claimed-step-per-owner invariant — claim each of the 6 peer terminal
+      steps under its own independent actor identity (e.g. distinct per-step agent
+      IDs via `vectl_claim_many`, or sequential per-actor claims on the same `HEAD`,
+      never 6 simultaneous claims held by one owner). Hold phase completion until
+      all 6 independent actors return `PASS` pinned to the exact same `HEAD` with
+      zero `UNPROVEN` claims; if any peer returns `FAIL` or `UNPROVEN`, defer/re-anchor
+      all affected peers after bounded <=4-6 prod file repair so zero premature sign-off
+      occurs.
 
 
       Boundary:
@@ -94776,14 +94842,14 @@ phases:
 
       - Independent `gate.report.v2` PASS on `HEAD` with `Open Problems: none` and
       `Residual Risk: none`; phase completion requires orchestrator barrier aggregation
-      of all 6 same-HEAD PASS receipts.
+      of all 6 independent-actor same-HEAD PASS receipts.
 
 
       Recovery:
 
-      - Emit FAIL with exact `path:line` blocking findings; orchestrator defers all
-      6 peer terminal steps together and schedules bounded <=4-6 prod file repair
-      step(s) appended to all 6 peers'' `depends_on`.'
+      - Emit FAIL with exact `path:line` blocking findings; orchestrator defers affected
+      peers and schedules bounded <=4-6 prod file repair step(s) appended to all 6
+      peers'' `depends_on`.'
     verification: git rev-parse --abbrev-ref HEAD && git rev-parse HEAD && git diff
       --stat c6b386b93a1ca8edc7d0a5c904c03fa72020316f..HEAD
     evidence_template: '## Independent Same-HEAD Terminal Gate Report (gate.report.v2)
@@ -94801,9 +94867,9 @@ phases:
       <summary>
 
       - Orchestrator Barrier Note: Independent gate audit complete on `<HEAD>`; final
-      phase sign-off requires orchestrator aggregation of all 6 concurrent same-HEAD
-      peer PASS receipts (`verify_wheel_runtime`, `verify_pi_host`, `security_diff_audit`,
-      `blind_test`, `docs_parity`, `gate`).
+      phase sign-off requires orchestrator aggregation of all 6 independent-actor
+      same-HEAD peer PASS receipts (`verify_wheel_runtime`, `verify_pi_host`, `security_diff_audit`,
+      `blind_test`, `docs_parity`, `gate`, one claimed step per actor).
 
       - Open Problems: none
 
