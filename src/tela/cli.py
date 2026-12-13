@@ -1,360 +1,335 @@
-"""CLI entrypoint for tela.
-
-Wires subcommands (connect, serve, status, profiles, connections, audit)
-into the argparse-based CLI dispatcher per INTERFACES.md.
-"""
+"""Argparse entrypoint for the Tela gateway and its operator commands."""
 
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
+from tela import __version__
 from tela.commands.audit_cmd import audit_command
 from tela.commands.connect_cmd import connect_command
 from tela.commands.connections_cmd import connections_command
 from tela.commands.doctor_cmd import doctor_command
-from tela.commands.profiles_cmd import profiles_command
+from tela.commands.profiles_cmd import profiles_command, projection_command
 from tela.commands.serve_cmd import serve_command
 from tela.commands.status_cmd import status_command
 from tela.commands.stop_cmd import stop_command
+from tela.shell.result import Result
 
 
-# @invar:allow shell_result: CLI entrypoint returns int exit code per POSIX convention.
-# @shell_orchestration: CLI entrypoint orchestrates argparse and command dispatch.
-# @shell_complexity: CLI dispatch intentionally branches across command entrypoints.
+def _exit_code(result: Result[int, str]) -> int:
+    if result.value is not None:
+        return result.value
+    print(f"error: {result.error}", file=sys.stderr)
+    return 1
+
+
+def _operator_options(
+    parser: argparse.ArgumentParser, *, required: bool = False
+) -> None:
+    parser.add_argument(
+        "--credential-file",
+        type=Path,
+        required=required,
+        help="Private operator Bearer credential file",
+    )
+    parser.add_argument("--server", help="Explicit HTTPS gateway origin")
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Main CLI entrypoint for tela.
-
-    Parses CLI arguments and dispatches to the appropriate command handler.
-
-    Examples:
-        >>> # The main function returns int exit code per POSIX convention.
-        >>> # Note: argparse --help triggers SystemExit(0), argv=[] prints help and returns 1.
-        >>> # Comprehensive CLI testing is in tests/ via pytest.
-        >>> callable(main)
-        True
-        >>> main.__name__
-        'main'
-
-    Args:
-        argv: Optional argument list for testing. Defaults to sys.argv[1:].
-
-    Returns:
-        Process exit code (0 for success, non-zero for failure).
-    """
-
-    parser = argparse.ArgumentParser(
-        prog="tela",
-        description="MCP capability gateway",
+    """Parse CLI arguments and return the command's process exit code."""
+    parser = argparse.ArgumentParser(prog="tela", description="MCP capability gateway")
+    parser.add_argument(
+        "--version", "-v", action="version", version=f"tela {__version__}"
     )
-    subparsers = parser.add_subparsers(dest="command")
+    commands = parser.add_subparsers(dest="command")
 
-    # --- serve ---
-    serve_parser = subparsers.add_parser("serve", help="Start the tela HTTP gateway")
-    serve_parser.add_argument(
-        "--config",
-        default="tela.yaml",
-        help="Path to configuration file (default: tela.yaml)",
+    serve = commands.add_parser("serve", help="Start the Tela HTTP gateway")
+    serve.add_argument("--config", default="tela.yaml", help="Configuration file")
+    serve.add_argument(
+        "--port", type=int, default=0, help="HTTP bind port (0 for ephemeral)"
     )
-    serve_parser.add_argument(
-        "--port",
-        type=int,
-        default=0,
-        help="HTTP bind port (default: 0 for ephemeral)",
-    )
-    serve_parser.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="HTTP bind address (default: 127.0.0.1)",
-    )
-    serve_parser.add_argument(
-        "--default-profile",
-        default=None,
-        help="Open-mode default profile override",
-    )
-    serve_parser.add_argument(
+    serve.add_argument("--host", default="127.0.0.1", help="Loopback HTTP bind address")
+    serve.add_argument(
         "--idle-timeout",
         type=int,
         default=300,
-        help="Idle timeout seconds before shutdown (default: 300, 0 to disable)",
+        help="Idle shutdown timeout in seconds (default: 300, 0 disables)",
     )
-    serve_parser.add_argument(
+    serve.add_argument(
         "--reaper-sweep-interval",
         type=float,
-        default=None,
-        help="Override reaper sweep interval seconds (CLI wins over config)",
+        help="Override the reaper sweep interval in seconds",
     )
-    serve_parser.add_argument(
+    serve.add_argument(
         "--reaper-native-ttl",
         type=float,
-        default=None,
-        help="Override native idle TTL seconds (0 disables native reaping)",
+        help="Override native idle TTL in seconds (0 disables native reaping)",
     )
-    serve_parser.add_argument(
-        "--reaper-bridge-ttl",
-        type=float,
-        default=None,
-        help="Override bridge idle TTL seconds (0 disables bridge reaping)",
-    )
-    serve_parser.add_argument(
-        "--token",
-        default=None,
-        help="Bearer token override (default: TELA_BEARER_TOKEN or generated)",
+    serve.add_argument("--grant-file", type=Path, help="Private trusted grant file")
+    serve.add_argument(
+        "--documentation-grant",
+        action="append",
+        default=[],
+        help="Grant ID permitted to access provider documentation (repeatable)",
     )
 
-    # --- connect ---
-    connect_parser = subparsers.add_parser(
-        "connect", help="Start stdio bridge to tela HTTP gateway"
+    connect = commands.add_parser("connect", help="Start the stdio bridge")
+    connect.add_argument("--config", default="tela.yaml", help="Configuration file")
+    connect.add_argument("--server", help="Explicit HTTPS gateway endpoint")
+    connect.add_argument(
+        "--credential-file", type=Path, help="Private data Bearer credential file"
     )
-    connect_parser.add_argument(
-        "--config",
-        default="tela.yaml",
-        help="Path to configuration file (default: tela.yaml)",
+    connect.add_argument(
+        "--allow-local-launch",
+        action="store_true",
+        help="Authorize starting a local gateway if needed",
     )
-    connect_parser.add_argument(
-        "--default-profile",
-        default=None,
-        help="Open-mode default profile override for auto-started serve",
+    connect.add_argument(
+        "--grant-file", type=Path, help="Private trusted grant file for local launch"
     )
-    connect_parser.add_argument(
-        "--server",
-        default=None,
-        help="Explicit gateway endpoint as host:port",
-    )
-    connect_parser.add_argument(
-        "--token",
-        default=None,
-        help="Bearer token override (default: env, then lockfile)",
-    )
-    connect_parser.add_argument(
+    connect.add_argument(
         "--max-recovery-attempts",
         type=int,
         default=3,
         help="Maximum transient error recovery retries (default: 3)",
     )
-    connect_parser.add_argument(
+    connect.add_argument(
         "--client-kind",
-        default=None,
-        help="ADR-008 client kind label (default: TELA_CLIENT_KIND, then unknown)",
+        help="Client attachment label (default: TELA_CLIENT_KIND, then unknown)",
     )
 
-    # --- stop ---
-    subparsers.add_parser("stop", help="Stop the running tela HTTP gateway")
+    commands.add_parser("stop", help="Stop the running local Tela HTTP gateway")
 
-    # --- status ---
-    status_parser = subparsers.add_parser("status", help="Show gateway status")
-    status_parser.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        default=False,
-        help="Output in JSON format",
+    status = commands.add_parser("status", help="Show gateway status")
+    observation = status.add_mutually_exclusive_group()
+    observation.add_argument(
+        "--probe", action="store_true", help="Actively observe the gateway"
     )
-    status_parser.add_argument(
-        "--probe",
-        dest="probe",
-        action="store_true",
-        default=False,
-        help="Actively probe runtime endpoint (mutually exclusive with --clients)",
+    observation.add_argument(
+        "--clients", action="store_true", help="Read local attachment history"
     )
-    status_parser.add_argument(
-        "--clients",
-        dest="clients",
-        action="store_true",
-        default=False,
-        help="List client attachments from registry (mutually exclusive with --probe)",
-    )
-    status_parser.add_argument(
+    status.add_argument(
         "--probe-timeout",
-        dest="probe_timeout",
         type=float,
-        default=None,
-        help="Timeout for --probe in seconds (default: 5.0, requires --probe)",
+        help="Probe timeout in seconds (requires --probe)",
+    )
+    status.add_argument(
+        "--credential-file",
+        type=Path,
+        help="Private operator Bearer credential file (requires --probe)",
+    )
+    status.add_argument(
+        "--server", help="Explicit HTTPS gateway origin (requires --probe)"
     )
 
-    # --- doctor ---
-    doctor_parser = subparsers.add_parser(
-        "doctor", help="Diagnose gateway state and explicitly recover with --recover"
+    doctor = commands.add_parser(
+        "doctor", help="Diagnose local state and explicitly recover"
     )
-    doctor_parser.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        default=False,
-        help="Output in JSON format",
+    doctor.add_argument(
+        "--recover", action="store_true", help="Probe and attempt local recovery"
     )
-    doctor_parser.add_argument(
-        "--recover",
-        dest="recover",
-        action="store_true",
-        default=False,
-        help="Explicitly probe and attempt recovery mutations",
-    )
-    doctor_parser.add_argument(
+    doctor.add_argument(
         "--probe-timeout",
-        dest="probe_timeout",
         type=float,
-        default=None,
-        help="Timeout for recovery probe in seconds (requires --recover)",
+        help="Probe timeout in seconds (requires --recover)",
     )
-    doctor_parser.add_argument(
+    doctor.add_argument(
         "--recover-timeout",
-        dest="recover_timeout",
         type=float,
-        default=None,
-        help="Timeout for cold-start recovery in seconds",
+        help="Cold-start timeout in seconds (requires --recover)",
+    )
+    doctor.add_argument(
+        "--credential-file", type=Path, help="Private operator Bearer credential file"
+    )
+    doctor.add_argument(
+        "--data-credential-file", type=Path, help="Private data Bearer credential file"
+    )
+    doctor.add_argument(
+        "--grant-file", type=Path, help="Private trusted grant file for local launch"
+    )
+    doctor.add_argument("--config", help="Configuration file for local recovery")
+    doctor.add_argument(
+        "--server", help="Remote recovery is not supported; use status --probe instead"
     )
 
-    # --- profiles ---
-    profiles_parser = subparsers.add_parser("profiles", help="List configured profiles")
-    profiles_parser.add_argument(
-        "--config",
-        default="tela.yaml",
-        help="Path to configuration file (default: tela.yaml)",
+    profiles = commands.add_parser(
+        "profiles",
+        help="Read local profiles or measure live tool projections",
+        epilog=(
+            "Projection sizes are UTF-8 bytes (not tokens): compact, sorted-key JSON "
+            "with literal Unicode, summed per visible profile/tool pair. Breakdown "
+            "counts serialized field values; absent values contribute zero. Totals "
+            "cover all matches before paging. Rows sort by group key (tool: profile, "
+            "provider, family, exposed name, raw name). Reuse the cursor with the same "
+            "filters and grouping; restart after catalog changes."
+        ),
     )
-    profiles_parser.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        default=False,
-        help="Output in JSON format",
+    mode = profiles.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--config", help="Read a local configuration file (default: tela.yaml)"
+    )
+    mode.add_argument(
+        "--projection", action="store_true", help="Query live tool projection sizes"
+    )
+    _operator_options(profiles)
+    profiles.add_argument(
+        "--group-by",
+        choices=("profile", "provider", "family", "tool"),
+        help="Projection grouping (default: profile)",
+    )
+    profiles.add_argument("--profile-id", help="Exact profile filter")
+    profiles.add_argument("--provider-id", help="Exact provider filter")
+    profiles.add_argument("--family", help="Exact family filter")
+    profiles.add_argument("--tool-name", help="Exact exposed tool name filter")
+    profiles.add_argument("--cursor", help="Next projection cursor")
+    profiles.add_argument(
+        "--limit", type=int, help="Projection page size (1–100; default: 50)"
     )
 
-    # --- connections ---
-    connections_parser = subparsers.add_parser(
-        "connections", help="List active upstream connections"
-    )
-    connections_parser.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        default=False,
-        help="Output in JSON format",
-    )
+    connections = commands.add_parser("connections", help="List live gateway sessions")
+    _operator_options(connections, required=True)
 
-    # --- audit ---
-    audit_parser = subparsers.add_parser("audit", help="Query audit log")
-    audit_parser.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        default=False,
-        help="Output in JSON format",
-    )
-    audit_parser.add_argument(
+    audit = commands.add_parser("audit", help="Query one page of the audit log")
+    _operator_options(audit, required=True)
+    audit.add_argument(
         "--since",
-        default=None,
-        help="ISO-8601 timestamp or relative duration filter",
+        help="Filter the returned page by an ISO-8601 timestamp with timezone",
     )
-    audit_parser.add_argument(
-        "--limit",
-        type=int,
-        default=100,
-        help="Maximum entries to return (default: 100)",
+    audit.add_argument(
+        "--cursor", help="Next audit cursor (continue even if a filtered page is empty)"
+    )
+    audit.add_argument(
+        "--limit", type=int, default=100, help="Maximum entries per page (default: 100)"
     )
 
-    explicit_argv = argv is not None
+    for command in (status, doctor, profiles, connections, audit):
+        command.add_argument(
+            "--json",
+            dest="json_output",
+            action="store_true",
+            help="Output in JSON format",
+        )
+
     try:
         args = parser.parse_args(argv)
+        if args.command == "profiles":
+            if args.projection and args.credential_file is None:
+                profiles.error("--projection requires --credential-file")
+            if not args.projection and any(
+                value is not None
+                for value in (
+                    args.credential_file,
+                    args.server,
+                    args.group_by,
+                    args.profile_id,
+                    args.provider_id,
+                    args.family,
+                    args.tool_name,
+                    args.cursor,
+                    args.limit,
+                )
+            ):
+                profiles.error("operator options require --projection")
     except SystemExit as exc:
-        if explicit_argv:
+        if argv is not None:
             raise
-        if isinstance(exc.code, int):
-            return exc.code
-        return 1
-
-    if args.command is None:
-        parser.print_help()
-        return 1
+        return exc.code if isinstance(exc.code, int) else 1
 
     if args.command == "status":
-        status_result = status_command(
-            json_output=args.json_output,
-            probe=args.probe,
-            clients=args.clients,
-            probe_timeout=args.probe_timeout,
+        return _exit_code(
+            status_command(
+                json_output=args.json_output,
+                probe=args.probe,
+                clients=args.clients,
+                probe_timeout=args.probe_timeout,
+                credential_file=args.credential_file,
+                server=args.server,
+            )
         )
-        if status_result.is_err:
-            print(f"error: {status_result.error}", file=sys.stderr)
-            return 1
-        assert status_result.value is not None
-        return status_result.value
     if args.command == "doctor":
-        doctor_result = doctor_command(
-            json_output=args.json_output,
-            recover=args.recover,
-            probe_timeout=args.probe_timeout,
-            recover_timeout=args.recover_timeout,
+        return _exit_code(
+            doctor_command(
+                json_output=args.json_output,
+                recover=args.recover,
+                probe_timeout=args.probe_timeout,
+                recover_timeout=args.recover_timeout,
+                credential_file=args.credential_file,
+                data_credential_file=args.data_credential_file,
+                grant_file=args.grant_file,
+                config_path=args.config,
+                server=args.server,
+            )
         )
-        if doctor_result.is_err:
-            print(f"error: {doctor_result.error}", file=sys.stderr)
-            return 1
-        assert doctor_result.value is not None
-        return doctor_result.value
     if args.command == "serve":
-        serve_result = serve_command(
-            config_path=args.config,
-            port=args.port,
-            host=args.host,
-            default_profile=args.default_profile,
-            idle_timeout=args.idle_timeout,
-            reaper_sweep_interval=args.reaper_sweep_interval,
-            reaper_native_ttl=args.reaper_native_ttl,
-            reaper_bridge_ttl=args.reaper_bridge_ttl,
-            token=args.token,
+        return _exit_code(
+            serve_command(
+                config_path=args.config,
+                port=args.port,
+                host=args.host,
+                idle_timeout=args.idle_timeout,
+                reaper_sweep_interval=args.reaper_sweep_interval,
+                reaper_native_ttl=args.reaper_native_ttl,
+                grant_file=args.grant_file,
+                documentation_grants=frozenset(args.documentation_grant),
+            )
         )
-        if serve_result.is_err:
-            print(f"error: {serve_result.error}", file=sys.stderr)
-            return 1
-        assert serve_result.value is not None
-        return serve_result.value
     if args.command == "connect":
-        connect_result = connect_command(
-            config_path=args.config,
-            default_profile=args.default_profile,
-            server=args.server,
-            token=args.token,
-            max_recovery_attempts=args.max_recovery_attempts,
-            client_kind=args.client_kind,
+        return _exit_code(
+            connect_command(
+                config_path=args.config,
+                server=args.server,
+                max_recovery_attempts=args.max_recovery_attempts,
+                client_kind=args.client_kind,
+                credential_file=args.credential_file,
+                allow_local_launch=args.allow_local_launch,
+                grant_file=args.grant_file,
+            )
         )
-        if connect_result.is_err:
-            print(f"error: {connect_result.error}", file=sys.stderr)
-            return 1
-        assert connect_result.value is not None
-        return connect_result.value
     if args.command == "stop":
-        stop_result = stop_command()
-        if stop_result.is_err:
-            print(f"error: {stop_result.error}", file=sys.stderr)
-            return 1
-        assert stop_result.value is not None
-        return stop_result.value
+        return _exit_code(stop_command())
     if args.command == "profiles":
-        profiles_result = profiles_command(
-            config_path=args.config,
-            json_output=args.json_output,
+        if args.projection:
+            return _exit_code(
+                projection_command(
+                    credential_file=args.credential_file,
+                    server=args.server,
+                    group_by=args.group_by or "profile",
+                    profile_id=args.profile_id,
+                    provider_id=args.provider_id,
+                    family=args.family,
+                    tool_name=args.tool_name,
+                    cursor=args.cursor,
+                    limit=50 if args.limit is None else args.limit,
+                    json_output=args.json_output,
+                )
+            )
+        return _exit_code(
+            profiles_command(
+                config_path="tela.yaml" if args.config is None else args.config,
+                json_output=args.json_output,
+            )
         )
-        if profiles_result.is_err:
-            print(f"error: {profiles_result.error}", file=sys.stderr)
-            return 1
-        assert profiles_result.value is not None
-        return profiles_result.value
     if args.command == "connections":
-        connections_result = connections_command(json_output=args.json_output)
-        if connections_result.is_err:
-            print(f"error: {connections_result.error}", file=sys.stderr)
-            return 1
-        assert connections_result.value is not None
-        return connections_result.value
-    if args.command == "audit":
-        audit_result = audit_command(
-            since=args.since, limit=args.limit, json_output=args.json_output
+        return _exit_code(
+            connections_command(
+                credential_file=args.credential_file,
+                server=args.server,
+                json_output=args.json_output,
+            )
         )
-        if audit_result.is_err:
-            print(f"error: {audit_result.error}", file=sys.stderr)
-            return 1
-        assert audit_result.value is not None
-        return audit_result.value
+    if args.command == "audit":
+        return _exit_code(
+            audit_command(
+                credential_file=args.credential_file,
+                server=args.server,
+                since=args.since,
+                cursor=args.cursor,
+                limit=args.limit,
+                json_output=args.json_output,
+            )
+        )
 
     parser.print_help()
     return 1

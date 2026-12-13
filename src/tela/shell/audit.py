@@ -1,46 +1,138 @@
-"""Audit log writer and reader.
-
-Implements audit entry construction with level filtering, in-memory
-storage with JSONL serialization support, and query/read functionality.
-"""
+"""Audit projections and bounded in-memory/JSONL storage."""
 
 from __future__ import annotations
 
-import hashlib
-import json
-from datetime import datetime, timezone
 import asyncio
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+import hashlib
+from itertools import islice
+import json
+import logging
+import os
 from pathlib import Path
+import re
+from threading import Lock
+from typing import Literal, TextIO
+from uuid import UUID, uuid4
 
+import anyio
+from pydantic_core import PydanticSerializationError
+
+from tela.core import errors
 from tela.core.models import (
     AuditConfig,
     AuditEntry,
     AuditLevel,
     ConnectionContext,
     EnforcementResult,
+    EnforcementVerdict,
     MetaField,
 )
 from tela.shell.result import Result
 
+logger = logging.getLogger(__name__)
 
-def _compute_param_hash(arguments: dict) -> Result[str, str]:
-    """Compute SHA-256 hash of tool arguments for L2+ audit entries."""
-    try:
-        serialized = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
-    except (TypeError, ValueError) as exc:
-        return Result(error=f"AUDIT_ENTRY_ERROR: cannot serialize arguments: {exc}")
-    digest = hashlib.sha256(serialized.encode()).hexdigest()[:16]
-    return Result(value=f"sha256:{digest}")
+# Never promote downstream-supplied prose (even an apparent code prefix).
+_ERROR_CODES = frozenset(
+    {
+        errors.AUTHZ_DENY,
+        errors.AUTH_INVALID_TOKEN,
+        errors.TOKEN_INVALID,
+        errors.TOKEN_EXPIRED,
+        errors.PROFILE_NOT_FOUND,
+        errors.TOOL_CONFLICT,
+        errors.TOOL_UNCLASSIFIED,
+        errors.DOWNSTREAM_ERROR,
+        errors.DOWNSTREAM_CONNECT_FAILED,
+        errors.DOWNSTREAM_UNAVAILABLE,
+        "TOOL_NOT_FOUND",
+        "invalid_tool_name",
+        "INTERNAL_ERROR",
+    }
+)
+_DENIAL_STAGES = frozenset(
+    {
+        "family_admission",
+        "tool_identity",
+        "tool_override",
+        "posture_ceiling",
+        "shared_surface_validation",
+        "registry_lookup",
+        "profile_lookup",
+        "downstream_call",
+        "builtin_tool_error",
+        "tool_conflict",
+    }
+)
+_TRACE = re.compile(r"[A-Za-z0-9._-]{1,128}", re.ASCII)
 
 
-def _now_iso() -> Result[str, str]:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return Result(value=datetime.now(timezone.utc).isoformat())
+class AuditOutcome(str, Enum):
+    """Settlement of the particular call/attempt, independent of authorization."""
+
+    UNOBSERVED = "unobserved"
+    NOT_SENT = "not_sent"
+    SENT_UNKNOWN = "sent_unknown"
+    RETURNED_SUCCESS = "returned_success"
+    RETURNED_BUSINESS_ERROR = "returned_business_error"
+    RETURNED_PROTOCOL_ERROR = "returned_protocol_error"
 
 
-# @shell_complexity: entry builder conditionally populates fields by audit level contract.
+@dataclass(frozen=True)
+class AuditCall:
+    """Mint once at gateway ingress; pass the same object to both hop owners."""
+
+    call_id: UUID = field(default_factory=uuid4, init=False)
+
+
+@dataclass(frozen=True)
+class AuditAttempt:
+    """Attempt number is scoped to the gateway call ID and this hop."""
+
+    hop: Literal["client_gateway", "gateway_provider"]
+    number: int
+
+
+class CallAuditEntry(AuditEntry):
+    """Audit history projection. Base status summaries carry legacy facts only."""
+
+    call_id: UUID
+    attempt: AuditAttempt | None = None
+    outcome: AuditOutcome
+    grant_id: str | None = None
+    raw_name: str | None = None
+    untrusted_trace_hash: str | None = None
+    untrusted_client_trace_hash: str | None = None
+
+
+def _sha256(value: bytes) -> str:
+    return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def _trace_hash(value: object) -> str | None:
+    # Preserve correlation without persisting attacker-controlled strings.
+    if isinstance(value, str) and _TRACE.fullmatch(value):
+        return _sha256(value.encode("ascii"))
+    return None
+
+
+def _error_class(code: str | None) -> str | None:
+    if code is None:
+        return None
+    return code if code in _ERROR_CODES else "UNCLASSIFIED_FAILURE"
+
+
+def _diagnostic_shape(payload: Mapping[str, object] | None) -> dict[str, int] | None:
+    """Retain object shape diagnostics, never arbitrary payload keys or values."""
+    if payload is None:
+        return None
+    return {"field_count": len(payload)}
+
+
 def build_audit_entry(
     level: AuditLevel,
     connection: ConnectionContext,
@@ -48,387 +140,275 @@ def build_audit_entry(
     server_name: str,
     result: EnforcementResult,
     latency_ms: float | None = None,
-    arguments: dict | None = None,
-    request_content: dict | None = None,
-    response_content: dict | None = None,
+    arguments: Mapping[str, object] | None = None,
+    request_content: Mapping[str, object] | None = None,
+    response_content: Mapping[str, object] | None = None,
     meta: MetaField | None = None,
-) -> Result[AuditEntry, str]:
-    """Build an AuditEntry respecting audit level filtering.
+    *,
+    call: AuditCall | None = None,
+    attempt: AuditAttempt | None = None,
+    outcome: AuditOutcome = AuditOutcome.UNOBSERVED,
+    raw_name: str | None = None,
+    protocol_meta: Mapping[str, object] | None = None,
+    client_trace_id: str | None = None,
+) -> Result[CallAuditEntry, str]:
+    """Project only trusted call facts and allowlisted untrusted correlation.
 
-    L1: tool name, verdict, latency
-    L2: L1 + parameter hash
-    L3: L2 + full request/response content
-    _meta fields are always recorded regardless of level.
-
-    Examples:
-        >>> from tela.core.models import AuditLevel, ConnectionContext, EnforcementResult, EnforcementVerdict
-        >>> conn = ConnectionContext(connection_id="c1", profile_id="dev", connected_at="2026-01-01T00:00:00Z")
-        >>> allow = EnforcementResult(verdict=EnforcementVerdict.ALLOW)
-        >>> entry_result = build_audit_entry(AuditLevel.L1, conn, "read_file", "fs", allow, latency_ms=5.0)
-        >>> entry_result.is_ok
-        True
-        >>> entry_result.value.tool_name
-        'read_file'
-        >>> entry_result.value.param_hash is None
-        True
-
-    Args:
-        level: Audit level for field filtering.
-        connection: Connection context.
-        tool_name: Tool name.
-        server_name: Server name.
-        result: Enforcement result.
-        latency_ms: Latency in ms.
-        arguments: Tool arguments (for param_hash at L2+).
-        request_content: Request content (for L3).
-        response_content: Response content (for L3).
-        meta: Held _meta.
-
-    Returns:
-        Result[AuditEntry, str] with fields populated per audit level.
+    ``tool_name`` and ``server_name`` are exposed tool and configured provider
+    identities. Use the original M2 binding to supply these and ``raw_name``.
+    Unavailable attempt facts remain unobserved, not implied by ALLOW.
     """
-    param_hash: str | None = None
-    if level in (AuditLevel.L2, AuditLevel.L3) and arguments is not None:
-        hash_result = _compute_param_hash(arguments)
-        if hash_result.is_err:
-            return Result(error=hash_result.error)
-        assert hash_result.value is not None
-        param_hash = hash_result.value
+    del meta  # Legacy callers supplied arguments._meta; it is never correlation.
+    if attempt is not None and (call is None or attempt.number < 1):
+        return Result(
+            error="AUDIT_ENTRY_ERROR: attempt requires its original call and positive number"
+        )
+    param_hash = None
+    if level != AuditLevel.L1 and arguments is not None:
+        try:
+            serialized = json.dumps(
+                dict(arguments), sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+            param_hash = _sha256(serialized.encode("ascii"))
+        except (TypeError, ValueError, RecursionError):
+            return Result(
+                error="AUDIT_ENTRY_ERROR: arguments are not JSON serializable"
+            )
 
-    now_result = _now_iso()
-    if now_result.is_err:
-        return Result(error=now_result.error)
-    assert now_result.value is not None
-
-    entry_request: dict | None = None
-    entry_response: dict | None = None
-    if level == AuditLevel.L3:
-        entry_request = request_content
-        entry_response = response_content
-
+    if response_content is not None and response_content.get("isError") is True:
+        outcome = AuditOutcome.RETURNED_BUSINESS_ERROR
+    error_code = (
+        None
+        if outcome is AuditOutcome.RETURNED_BUSINESS_ERROR
+        else _error_class(result.error_code)
+    )
+    diagnostic = (
+        level == AuditLevel.L3
+        and result.verdict == EnforcementVerdict.ALLOW
+        and outcome is AuditOutcome.RETURNED_SUCCESS
+        and error_code is None
+    )
     return Result(
-        value=AuditEntry(
-            timestamp=now_result.value,
+        value=CallAuditEntry(
+            timestamp=datetime.now(timezone.utc).isoformat(),
             level=level,
             connection_id=connection.connection_id,
             profile_id=connection.profile_id,
+            grant_id=connection.grant_id,
             tool_name=tool_name,
             server_name=server_name,
+            raw_name=raw_name,
             verdict=result.verdict,
-            denied_by=result.denied_by,
-            error_code=result.error_code,
+            denied_by=result.denied_by if result.denied_by in _DENIAL_STAGES else None,
+            error_code=error_code,
             latency_ms=latency_ms,
             param_hash=param_hash,
-            request_content=entry_request,
-            response_content=entry_response,
-            meta=meta,
+            request_content=_diagnostic_shape(request_content) if diagnostic else None,
+            response_content=_diagnostic_shape(response_content)
+            if diagnostic
+            else None,
+            call_id=(call if call is not None else AuditCall()).call_id,
+            attempt=attempt,
+            outcome=outcome,
+            untrusted_trace_hash=_trace_hash(protocol_meta.get("trace_id"))
+            if protocol_meta is not None
+            else None,
+            untrusted_client_trace_hash=_trace_hash(client_trace_id),
         )
     )
 
 
-# --- In-memory audit store ---
-
-_audit_entries: deque[AuditEntry] = deque(maxlen=10000)
-_AUDIT_MAX_ENTRIES: int = 10000
-_AUDIT_QUERY_DEFAULT_LIMIT: int = 100
-_AUDIT_QUERY_MAX_LIMIT: int = 100
-_audit_lock = asyncio.Lock()
+_AUDIT_QUERY_MAX_LIMIT = 100
+_audit_entries: deque[AuditEntry] = deque(maxlen=AuditConfig().max_entries)
+# The pool's commit is synchronous. Pin the sink and update the FIFO in one
+# critical section, never holding the publication lock across a file operation.
+_audit_lock = Lock()
+_append_lock = anyio.Lock(fast_acquire=True)
 _audit_log_path: Path | None = None
 
 
 @dataclass(frozen=True)
 class AuditPage:
-    """Bounded page returned by the dedicated audit query projection.
-
-    Args:
-        entries: Audit entries in deterministic append order.
-        next_cursor: Cursor for the next page, or ``None`` at end-of-history.
-        has_more: Whether more entries exist after this page.
-    """
+    """Entries in append order, with a cursor for a stable history."""
 
     entries: list[AuditEntry]
     next_cursor: str | None
     has_more: bool
 
 
-# @invar:allow shell_result: pure limit normalization has no failure mode and feeds Result-returning shell surfaces.
-# @shell_orchestration: bounded query surfaces share this shell-local pagination policy.
 def _normalize_audit_page_limit(limit: int | None) -> int:
-    """Normalize caller-provided page size to the bounded audit query range.
-
-    Args:
-        limit: Requested page size, or ``None`` to use the default.
-
-    Returns:
-        Positive page size clamped to the hard maximum.
-    """
-
     if limit is None or limit <= 0:
-        return _AUDIT_QUERY_DEFAULT_LIMIT
+        return _AUDIT_QUERY_MAX_LIMIT
     return min(limit, _AUDIT_QUERY_MAX_LIMIT)
 
 
-# @shell_complexity: cursor validation branches are the explicit malformed-cursor contract.
-def _decode_audit_cursor(cursor: str | None) -> Result[int, str]:
-    """Decode an audit pagination cursor into a zero-based offset.
-
-    Args:
-        cursor: Opaque cursor previously returned as ``AuditPage.next_cursor``.
-
-    Returns:
-        Result containing the decoded offset or an audit query error.
-    """
-
+def _decode_audit_cursor(cursor: str | None) -> int:
     if cursor is None:
-        return Result(value=0)
-    if not cursor.startswith("offset:"):
-        return Result(error="AUDIT_QUERY_ERROR: invalid cursor")
-    raw_offset = cursor.removeprefix("offset:")
+        return 0
+    if len(cursor) > len("offset:") + 20 or not cursor.startswith("offset:"):
+        raise ValueError("invalid cursor")
+    raw = cursor.removeprefix("offset:")
+    if not raw.isascii() or not raw.isdecimal():
+        raise ValueError("invalid cursor")
+    return int(raw)
+
+
+def _open_log(path: Path) -> TextIO:
+    return open(
+        path,
+        "a",
+        encoding="utf-8",
+        opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK, 0o600),
+    )
+
+
+def _prepare_output(output: str) -> Path:
+    path = Path(output).expanduser()
+    if not path.is_absolute():
+        path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _open_log(path):
+        return path
+
+
+async def prepare_audit_sink(config: AuditConfig) -> Result[Callable[[], None], str]:
+    """Probe the append destination off-loop; publish only on pool commit."""
+    path = None
     try:
-        offset = int(raw_offset)
-    except ValueError:
-        return Result(error="AUDIT_QUERY_ERROR: invalid cursor")
-    if offset < 0:
-        return Result(error="AUDIT_QUERY_ERROR: invalid cursor")
-    return Result(value=offset)
+        retained: deque[AuditEntry] = deque(maxlen=config.max_entries)
+        if config.output is not None:
+            path = await asyncio.to_thread(_prepare_output, config.output)
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return Result(error="AUDIT_INIT_ERROR: cannot prepare audit output")
+
+    def publish() -> None:
+        global _audit_entries, _audit_log_path
+        with _audit_lock:
+            # Include entries received while the downstream pool was staging.
+            if _audit_entries.maxlen != retained.maxlen:
+                retained.extend(_audit_entries)
+                _audit_entries = retained
+            _audit_log_path = path
+
+    return Result(value=publish)
 
 
-async def audit_init(config: "AuditConfig") -> Result[None, str]:
-    """Initialize audit subsystem from AuditConfig.
-
-    Sets the module-level audit log path and level. Creates parent
-    directory if needed. Backward-compatible: if never called, behavior
-    is unchanged (in-memory only, default L2 level).
-
-    Examples:
-        >>> import asyncio
-        >>> from tela.core.models import AuditConfig, AuditLevel
-        >>> r = asyncio.run(audit_init(AuditConfig(level=AuditLevel.L1, output="/tmp/tela-test-audit.jsonl")))
-        >>> r.is_ok
-        True
-
-    Args:
-        config: AuditConfig with level and output path.
-
-    Returns:
-        Result[None, str] on success, or error string on failure.
-    """
-    global _audit_log_path
-
-    async with _audit_lock:
-        try:
-            expanded = Path(config.output).expanduser()
-            if not expanded.is_absolute():
-                expanded = expanded.resolve()
-        except (OSError, RuntimeError) as e:
-            return Result(error=f"AUDIT_INIT_ERROR: cannot resolve output path: {e}")
-
-        try:
-            expanded.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            return Result(error=f"AUDIT_INIT_ERROR: cannot create directory: {e}")
-
-        _audit_log_path = expanded
-    return Result(value=None)
+async def audit_init(config: AuditConfig) -> Result[None, str]:
+    prepared = await prepare_audit_sink(config)
+    if prepared.value is not None:
+        prepared.value()
+    return Result(error=prepared.error)
 
 
-# @shell_orchestration: mutates module-level audit deque under async lock for runtime config.
-async def _audit_set_max_entries(max_entries: int) -> None:
-    """Set maximum in-memory audit entries (FIFO eviction).
-
-    Examples:
-        >>> import asyncio
-        >>> asyncio.run(_audit_set_max_entries(100))
-    """
-    global _audit_entries, _AUDIT_MAX_ENTRIES
-    async with _audit_lock:
-        _AUDIT_MAX_ENTRIES = max_entries
-        old_entries = list(_audit_entries)
-        _audit_entries = deque(old_entries[-max_entries:], maxlen=max_entries)
-
-
-def _get_audit_entries() -> Result[list[AuditEntry], str]:
-    """Return all stored audit entries (for testing)."""
+def get_audit_entries() -> Result[list[AuditEntry], str]:
+    """Return the retained entries for existing in-process test callers."""
     return Result(value=list(_audit_entries))
 
 
-def get_recent_audit_entries(
-    limit: int | None = _AUDIT_QUERY_DEFAULT_LIMIT,
-) -> Result[list[AuditEntry], str]:
-    """Return the bounded recent audit summary for status surfaces.
-
-    Args:
-        limit: Requested summary size. ``None``, zero, and negative values use
-            the bounded default; values above the hard maximum are clamped.
-
-    Returns:
-        Result containing recent entries in append order, bounded by the audit
-        query hard maximum.
-    """
-
-    page_limit = _normalize_audit_page_limit(limit)
-    return Result(value=list(_audit_entries)[-page_limit:])
+def get_recent_audit_entries(limit: int | None = None) -> Result[list[AuditEntry], str]:
+    """Return a bounded status summary in append order."""
+    recent = list(islice(reversed(_audit_entries), _normalize_audit_page_limit(limit)))
+    return Result(value=recent[::-1])
 
 
-def _clear_audit_entries() -> None:
-    """Clear all stored audit entries."""
+def clear_audit_entries() -> None:
     _audit_entries.clear()
 
 
+def _append_entry(path: Path, entry: AuditEntry) -> str | None:
+    try:
+        line = entry.model_dump_json() + "\n"
+        with _open_log(path) as stream:
+            stream.write(line)
+    except (OSError, ValueError, PydanticSerializationError):
+        error = "AUDIT_WRITE_ERROR: cannot persist entry"
+        logger.warning(error)
+        return error
+    return None
+
+
 async def audit_write(entry: AuditEntry) -> Result[None, str]:
-    """Append an audit entry to the in-memory store and optional JSONL file.
-
-    Examples:
-        >>> import asyncio
-        >>> from tela.core.models import AuditEntry, AuditLevel, EnforcementVerdict
-        >>> clear_audit_entries()
-        >>> entry = AuditEntry(
-        ...     timestamp="2026-01-01T00:00:00Z", level=AuditLevel.L1,
-        ...     connection_id="c1", profile_id="dev",
-        ...     tool_name="read_file", server_name="fs",
-        ...     verdict=EnforcementVerdict.ALLOW,
-        ... )
-        >>> r = asyncio.run(audit_write(entry))
-        >>> r.is_ok
-        True
-        >>> entries_result = get_audit_entries()
-        >>> entries_result.is_ok
-        True
-        >>> len(entries_result.value)
-        1
-
-    Args:
-        entry: Audit entry to write.
-
-    Returns:
-        Result[None, str] on success.
-    """
-    async with _audit_lock:
-        _audit_entries.append(entry)
-
-        if _audit_log_path is not None:
-            try:
-                with open(_audit_log_path, "a") as f:
-                    f.write(entry.model_dump_json() + "\n")
-            except OSError as e:
-                return Result(error=f"AUDIT_WRITE_ERROR: {e}")
-
+    """Store the event before attempting disk persistence. Never retry the call."""
+    if not isinstance(entry, CallAuditEntry):
+        # Legacy in-process facts have no trusted proof of payload provenance.
+        entry = entry.model_copy(
+            update={
+                "meta": None,
+                "request_content": None,
+                "response_content": None,
+                "param_hash": None,
+                "error_code": _error_class(entry.error_code),
+                "denied_by": entry.denied_by
+                if entry.denied_by in _DENIAL_STAGES
+                else None,
+            }
+        )
+    async with _append_lock:
+        with _audit_lock:
+            _audit_entries.append(entry)
+            path = _audit_log_path
+        if path is not None:
+            append = asyncio.create_task(asyncio.to_thread(_append_entry, path, entry))
+            # Settle the append before releasing the write lock, even if the
+            # request owner is cancelled again while the file worker finishes.
+            cancelled = False
+            while not append.done():
+                try:
+                    await asyncio.shield(append)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
+            return Result(error=append.result())
     return Result(value=None)
 
 
 async def audit_close() -> Result[None, str]:
-    """Flush and close the audit log.
-
-    Resets the audit log path to None (disabling disk persistence).
-
-    Examples:
-        >>> import asyncio
-        >>> r = asyncio.run(audit_close())
-        >>> r.is_ok
-        True
-
-    Returns:
-        Result[None, str] always succeeds.
-    """
+    """Stop optional persistence after pending writes settle."""
     global _audit_log_path
-    async with _audit_lock:
-        _audit_log_path = None
+    async with _append_lock:
+        with _audit_lock:
+            _audit_log_path = None
     return Result(value=None)
 
 
 async def audit_query(
-    since: str | None = None,
-    limit: int = 100,
+    since: str | None = None, limit: int = 100
 ) -> Result[list[AuditEntry], str]:
-    """Query audit log entries.
-
-    Filters by timestamp (if since provided) and limits results.
-
-    Examples:
-        >>> import asyncio
-        >>> r = asyncio.run(audit_query(limit=10))
-        >>> r.is_ok
-        True
-        >>> r.value is not None
-        True
-
-    Args:
-        since: ISO-8601 timestamp filter (entries after this time).
-        limit: Maximum entries to return.
-
-    Returns:
-        Result[list[AuditEntry], str] with matching entries.
-    """
-    async with _audit_lock:
-        entries = list(_audit_entries)
-    if since is not None:
-        try:
-            since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
-            entries = [
-                e
-                for e in entries
-                if datetime.fromisoformat(e.timestamp.replace("Z", "+00:00"))
-                >= since_dt
-            ]
-        except (ValueError, TypeError):
-            return Result(error=f"AUDIT_QUERY_ERROR: invalid timestamp format: {since}")
-    return Result(value=entries[-limit:])
+    """Return up to one page of the most recent facts matching an optional time."""
+    if since is None:
+        return get_recent_audit_entries(limit)
+    try:
+        threshold = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        if threshold.tzinfo is None:
+            raise ValueError("expected timezone")
+        matching = (
+            entry
+            for entry in reversed(_audit_entries)
+            if datetime.fromisoformat(entry.timestamp.replace("Z", "+00:00"))
+            >= threshold
+        )
+        entries = list(islice(matching, _normalize_audit_page_limit(limit)))
+    except (ValueError, TypeError):
+        return Result(error="AUDIT_QUERY_ERROR: invalid timestamp")
+    return Result(value=entries[::-1])
 
 
 async def audit_query_paginated(
-    cursor: str | None = None,
-    limit: int | None = None,
+    cursor: str | None = None, limit: int | None = None
 ) -> Result[AuditPage, str]:
-    """Query audit entries through a bounded cursor-based projection.
-
-    The cursor is deterministic for a stable in-memory audit store: it encodes
-    the next append-order offset as ``offset:<N>``. The function snapshots the
-    audit deque under the module lock and does not mutate audit state.
-
-    Examples:
-        >>> import asyncio
-        >>> clear_audit_entries()
-        >>> r = asyncio.run(audit_query_paginated(limit=10))
-        >>> r.is_ok
-        True
-        >>> r.value.has_more
-        False
-
-    Args:
-        cursor: Cursor from a previous ``AuditPage.next_cursor``. ``None``
-            starts from the oldest retained audit entry.
-        limit: Requested page size. ``None``, zero, and negative values use the
-            bounded default; values above the hard maximum are clamped.
-
-    Returns:
-        Result containing an ``AuditPage`` or an ``AUDIT_QUERY_ERROR`` string for
-        malformed cursors.
-    """
-
-    offset_result = _decode_audit_cursor(cursor)
-    if offset_result.is_err:
-        return Result(error=offset_result.error)
-    assert offset_result.value is not None
-
-    page_limit = _normalize_audit_page_limit(limit)
-    async with _audit_lock:
-        entries = list(_audit_entries)
-
-    start = min(offset_result.value, len(entries))
-    end = min(start + page_limit, len(entries))
-    page_entries = entries[start:end]
-    has_more = end < len(entries)
-    next_cursor = f"offset:{end}" if has_more else None
+    """Page through a stable retained history, oldest entry first."""
+    try:
+        offset = _decode_audit_cursor(cursor)
+    except ValueError:
+        return Result(error="AUDIT_QUERY_ERROR: invalid cursor")
+    start = min(offset, len(_audit_entries))
+    end = min(start + _normalize_audit_page_limit(limit), len(_audit_entries))
+    has_more = end < len(_audit_entries)
     return Result(
         value=AuditPage(
-            entries=page_entries,
-            next_cursor=next_cursor,
+            entries=list(islice(_audit_entries, start, end)),
+            next_cursor=f"offset:{end}" if has_more else None,
             has_more=has_more,
         )
     )
-
-
-# Backward-compatible test hooks.
-audit_set_max_entries = _audit_set_max_entries
-get_audit_entries = _get_audit_entries
-clear_audit_entries = _clear_audit_entries

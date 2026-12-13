@@ -7,30 +7,31 @@ instead of fragile source-text matching.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import json
 
 import pytest
+from hypothesis import given, strategies as st
 from pydantic import ValidationError
 
+from tela.core.config import parse_config
+from tela.core.enforcement import decide_tool
+from tela.core.family import resolve_tools
 from tela.core.models import (
     AuditConfig,
     AuditLevel,
-    AuthMode,
     ConnectionContext,
     CredentialRole,
     EnforcementResult,
     EnforcementVerdict,
     GatewayTransport,
+    HealthResponse,
+    LockfileData,
     Posture,
     ProfileConfig,
     ServerConfig,
     TelaConfig,
     ResolvedTool,
     GatewayStatus,
-    RuntimeBindingContract,
-    InitializeProfileBinding,
-    DefaultProfileResolutionStatus,
-    ConnectRequest,
-    DisconnectRequest,
     VerifiedGrant,
 )
 
@@ -43,31 +44,6 @@ class TestProfileConfig:
         with pytest.raises(ValidationError, match="Extra inputs"):
             ProfileConfig.model_validate({"name": "dev", "default": False})
 
-
-class TestConnectRequest:
-    def test_connect_request_requires_server_name(self) -> None:
-        with pytest.raises(ValidationError):
-            ConnectRequest.model_validate({})
-
-    def test_connect_request_rejects_wrong_type(self) -> None:
-        with pytest.raises(ValidationError):
-            ConnectRequest.model_validate({"server_name": 1})
-
-    def test_connect_request_rejects_extra_keys(self) -> None:
-        with pytest.raises(ValidationError):
-            ConnectRequest.model_validate(
-                {"server_name": "bridge_1", "unexpected_key": True}
-            )
-
-
-class TestDisconnectRequest:
-    def test_disconnect_request_requires_connection_id(self) -> None:
-        with pytest.raises(ValidationError):
-            DisconnectRequest.model_validate({})
-
-    def test_disconnect_request_rejects_wrong_type(self) -> None:
-        with pytest.raises(ValidationError):
-            DisconnectRequest.model_validate({"connection_id": 1})
 
     def test_capabilities_default_empty(self) -> None:
         p = ProfileConfig(name="dev")
@@ -104,6 +80,63 @@ class TestTelaConfig:
         assert restored == cfg
 
 
+def test_startup_config_preserves_explicit_profiles_and_transport_inputs() -> None:
+    config = parse_config(
+        {
+            "version": "0.3.0",
+            "profiles": {"work": {"capabilities": {"files": "read_only"}}},
+            "servers": {
+                "local": {"command": "$RUNNER", "args": ["${ENTRY}_stdio"]},
+                "remote": {"url": "https://example.com/mcp"},
+                "events": {"url": "https://example.com/sse", "transport": "sse"},
+            },
+        },
+        {"RUNNER": "python", "ENTRY": "provider"},
+    )
+    assert list(config.profiles) == ["work"]
+    assert config.profiles["work"].name == "work"
+    assert config.profiles["work"].capabilities == {"files": Posture.READ_ONLY}
+    local, remote, events = (config.servers[key] for key in ("local", "remote", "events"))
+    assert (local.command, local.args, local.url) == ("python", ["provider_stdio"], None)
+    assert remote.url == "https://example.com/mcp" and remote.transport is None
+    assert events.url == "https://example.com/sse" and events.transport == "sse"
+    assert remote.command is events.command is None
+
+
+def test_tool_visibility_uses_the_selected_profile_and_raw_exclusions() -> None:
+    config = parse_config(
+        {
+            "version": "0.3.0",
+            "servers": {"files": {
+                "command": "provider", "tool_prefix": "host_",
+                "exclude_tools": ["private"], "default_posture": "read_only",
+            }},
+            "profiles": {
+                "work": {"capabilities": {"files": "read_only"}},
+                "blocked": {"capabilities": {"files": "none"}},
+                "unconfigured_family": {},
+            },
+        },
+        {},
+    )
+    server = config.servers["files"]
+    tools = resolve_tools("files", server, [
+        {"name": name, "inputSchema": {}}
+        for name in ("read", "tela_list_profiles", "private")
+    ])
+    assert [(tool.raw_name, tool.name) for tool in tools] == [
+        ("read", "host_read"), ("tela_list_profiles", "host_tela_list_profiles"),
+    ]
+    for tool in tools:
+        for profile_id, verdict in (
+            ("work", EnforcementVerdict.ALLOW),
+            ("blocked", EnforcementVerdict.DENY),
+            ("unconfigured_family", EnforcementVerdict.DENY),
+        ):
+            decision = decide_tool(tool, config.profiles[profile_id], server.default_posture)
+            assert decision.verdict is verdict
+
+
 # --- Enum behavioral tests ---
 
 
@@ -113,10 +146,6 @@ class TestEnums:
         assert Posture.READ_ONLY.value == "read_only"
         assert Posture.READ_WRITE.value == "read_write"
         assert Posture.DESTRUCTIVE.value == "destructive"
-
-    def test_auth_mode_values(self) -> None:
-        assert AuthMode.TOKEN.value == "token"
-        assert AuthMode.OPEN.value == "open"
 
     def test_credential_role_values(self) -> None:
         assert {role.value for role in CredentialRole} == {"data", "operator"}
@@ -172,6 +201,7 @@ class TestAuditConfig:
         a = AuditConfig()
         assert a.level == AuditLevel.L2
         assert a.output == "~/.tela/audit.jsonl"
+        assert a.max_entries == 10_000
 
     def test_custom_values(self) -> None:
         a = AuditConfig(level=AuditLevel.L3, output="/var/log/tela.jsonl")
@@ -193,6 +223,21 @@ def data_grant_input() -> dict[str, str]:
         "profile_id": "dev",
         "expires_at": "2026-01-01T01:00:00Z",
     }
+
+
+@given(missing=st.sampled_from([
+    "grant_id", "grant_digest", "subject", "audience", "role", "profile_id", "expires_at",
+]))
+def test_data_grant_cannot_default_missing_authority(missing: str) -> None:
+    payload = {
+        "grant_id": "grant-1", "grant_digest": "digest-1", "subject": "alice",
+        "audience": "gateway", "role": "data", "profile_id": "work",
+        "expires_at": "2026-01-01T01:00:00Z",
+    }
+    assert VerifiedGrant.model_validate(payload).profile_id == "work"
+    payload.pop(missing)
+    with pytest.raises(ValidationError, match=missing):
+        VerifiedGrant.model_validate(payload)
 
 
 class TestVerifiedGrant:
@@ -371,495 +416,70 @@ class TestRuntimeModels:
         )
         assert gs.connected_servers == []
 
-    def test_connection_context_defaults_recovery_fields(self) -> None:
-        """Recovery fields must default to None for backward compatibility."""
-        c = ConnectionContext(
-            connection_id="c1", profile_id="dev", connected_at="2026-01-01T00:00:00Z"
-        )
-        assert c.init_mode is None
-        assert c.client_info_snapshot is None
-        assert c.bridge_connection_id is None
-
-    def test_connection_context_init_mode_token(self) -> None:
-        """Token-mode connections must record AuthMode.TOKEN in init_mode."""
-        c = ConnectionContext(
-            connection_id="c1",
-            profile_id="dev",
-            connected_at="2026-01-01T00:00:00Z",
-            init_mode=AuthMode.TOKEN,
-        )
-        assert c.init_mode == AuthMode.TOKEN
-
-    def test_connection_context_init_mode_open(self) -> None:
-        """Open-mode connections must record AuthMode.OPEN in init_mode."""
-        c = ConnectionContext(
-            connection_id="c1",
-            profile_id="dev",
-            connected_at="2026-01-01T00:00:00Z",
-            init_mode=AuthMode.OPEN,
-        )
-        assert c.init_mode == AuthMode.OPEN
-
-    def test_connection_context_client_info_snapshot_preserves_token_fields(
-        self,
-    ) -> None:
-        """client_info_snapshot must preserve all token-mode fields for recovery.
-
-        Without the snapshot, token-mode reconnect cannot re-derive the
-        original capability-token context from an empty initialize.
-        """
-        snapshot = {
-            "token_id": "tok_1",
-            "profile_id": "production",
-            "issued_at": "2026-01-01T00:00:00Z",
-            "expires_at": "2026-12-31T23:59:59Z",
-            "signature": "abc123def456",
-        }
-        c = ConnectionContext(
-            connection_id="c1",
-            profile_id="production",
-            connected_at="2026-01-01T00:00:00Z",
-            init_mode=AuthMode.TOKEN,
-            client_info_snapshot=snapshot,
-        )
-        assert c.client_info_snapshot is not None
-        assert c.client_info_snapshot["token_id"] == "tok_1"
-        assert c.client_info_snapshot["profile_id"] == "production"
-        assert c.client_info_snapshot["signature"] == "abc123def456"
-
-    def test_connection_context_bridge_connection_id(self) -> None:
-        """bridge_connection_id must record the /connect registration ID."""
-        c = ConnectionContext(
-            connection_id="conn_abc123",
-            profile_id="dev",
-            connected_at="2026-01-01T00:00:00Z",
-            bridge_connection_id="bridge_abc",
-        )
-        assert c.bridge_connection_id == "bridge_abc"
-
-    def test_connection_context_roundtrip_with_recovery_fields(self) -> None:
-        """ConnectionContext with recovery fields must roundtrip through serialization."""
-        c = ConnectionContext(
-            connection_id="c1",
-            profile_id="production",
-            connected_at="2026-01-01T00:00:00Z",
-            init_mode=AuthMode.TOKEN,
-            client_info_snapshot={
-                "token_id": "tok_1",
-                "profile_id": "production",
-                "issued_at": "2026-01-01T00:00:00Z",
-                "expires_at": "2026-12-31T23:59:59Z",
-                "signature": "sig",
-            },
-            bridge_connection_id="bridge_xyz",
-        )
-        data = c.model_dump()
-        restored = ConnectionContext.model_validate(data)
-        assert restored.init_mode == AuthMode.TOKEN
-        assert restored.client_info_snapshot is not None
-        assert restored.client_info_snapshot["token_id"] == "tok_1"
-        assert restored.bridge_connection_id == "bridge_xyz"
+    @pytest.mark.parametrize(("field", "value"), [
+        ("init_mode", "token"), ("init_mode", "open"),
+        ("client_info_snapshot", {"token_id": "retired"}),
+        ("bridge_connection_id", "bridge_abc"),
+    ])
+    def test_connection_context_rejects_retired_recovery_fields(self, field, value):
+        context = ConnectionContext(connection_id="c1", profile_id="dev", connected_at="now")
+        assert field not in context.model_dump()
+        with pytest.raises(ValidationError, match=field):
+            ConnectionContext.model_validate(context.model_dump() | {field: value})
 
 
-# --- Recovery-critical runtime state contract tests ---
-
-
-class TestConnectionContextRecoveryContract:
-    """Property-style tests proving init_mode and client_info_snapshot
-    are required for correct reconnect/re-initialize semantics.
-
-    These tests expose why a ConnectionContext lacking these fields
-    cannot serve as authoritative recovery state.
-    """
-
-    def test_token_mode_recovery_requires_init_mode(self) -> None:
-        """A token-mode connection without init_mode cannot be distinguished
-        from an open-mode connection during reconnect.
-
-        Recovery decision logic needs init_mode to select the correct
-        revalidation path (token vs open-profile).
-        """
-        c = ConnectionContext(
-            connection_id="c1",
-            profile_id="dev",
-            connected_at="2026-01-01T00:00:00Z",
-            init_mode=AuthMode.TOKEN,
-        )
-        # init_mode must be present to select revalidation path
-        assert c.init_mode is not None
-        assert c.init_mode == AuthMode.TOKEN
-
-    def test_token_mode_recovery_requires_client_info_snapshot(self) -> None:
-        """A token-mode connection without client_info_snapshot cannot
-        re-derive token validity parameters from empty initialize.
-
-        The snapshot carries token_id, issued_at, expires_at, signature —
-        all required fields for CapabilityToken reconstruction.
-        """
-        c = ConnectionContext(
-            connection_id="c1",
-            profile_id="production",
-            connected_at="2026-01-01T00:00:00Z",
-            init_mode=AuthMode.TOKEN,
-            client_info_snapshot={
-                "token_id": "tok_1",
-                "profile_id": "production",
-                "issued_at": "2026-01-01T00:00:00Z",
-                "expires_at": "2026-12-31T23:59:59Z",
-                "signature": "hmac-sha256-hex",
-            },
-        )
-        assert c.client_info_snapshot is not None
-        required_token_fields = (
-            "token_id",
-            "profile_id",
-            "issued_at",
-            "expires_at",
-            "signature",
-        )
-        for field in required_token_fields:
-            assert field in c.client_info_snapshot, (
-                f"Recovery requires {field} in client_info_snapshot for token revalidation"
-            )
-
-    def test_empty_initialize_cannot_derive_token_mode_state(self) -> None:
-        """Prove that token-mode recovery state cannot be derived from
-        an empty initialize — the authoritative source is the
-        client_info_snapshot preserved at init time.
-
-        This is the expected-red proof: without client_info_snapshot,
-        a ConnectionContext with init_mode=TOKEN cannot re-validate
-        the capability token because token_id, issued_at, expires_at,
-        and signature are not recoverable from profile_id alone.
-        """
-        # Minimal ConnectionContext as if recorded during token init
-        minimal_ctx = ConnectionContext(
-            connection_id="c1",
-            profile_id="production",
-            connected_at="2026-01-01T00:00:00Z",
-            init_mode=AuthMode.TOKEN,
-            client_info_snapshot={
-                "token_id": "tok_1",
-                "profile_id": "production",
-                "issued_at": "2026-01-01T00:00:00Z",
-                "expires_at": "2026-12-31T23:59:59Z",
-                "signature": "hmac-sha256-hex",
-                "persona_ref": "user-42",
-                "instance_id": "inst-7",
-                "max_depth": "3",
-            },
-        )
-
-        # Without client_info_snapshot, recovery cannot proceed:
-        # profile_id alone is insufficient to reconstruct CapabilityToken
-        bare_ctx = ConnectionContext(
-            connection_id="c1",
-            profile_id="production",
-            connected_at="2026-01-01T00:00:00Z",
-        )
-        # Bare ctx lacks all recovery-critical fields
-        assert bare_ctx.init_mode is None, (
-            "Without init_mode, recovery cannot distinguish TOKEN from OPEN mode"
-        )
-        assert bare_ctx.client_info_snapshot is None, (
-            "Without client_info_snapshot, recovery cannot reconstruct CapabilityToken"
-        )
-        # With the snapshot, all required token fields are available
-        assert minimal_ctx.client_info_snapshot is not None
-        for field in (
-            "token_id",
-            "profile_id",
-            "issued_at",
-            "expires_at",
-            "signature",
-        ):
-            assert minimal_ctx.client_info_snapshot.get(field) is not None, (
-                f"Token field {field} must be present in snapshot for revalidation"
-            )
-
-    def test_recovery_gap_bare_context_cannot_select_revalidation_path(self) -> None:
-        """Prove that without init_mode, a bare ConnectionContext cannot
-        determine whether to use token revalidation or open-mode profile
-        lookup during reconnect.
-
-        Expected-red proof: before init_mode was added, recovery logic
-        had no way to branch on the authentication path. This test
-        demonstrates the gap by showing both modes produce identical
-        bare contexts.
-        """
-        # Two connections from different auth modes produce identical bare contexts
-        token_bare = ConnectionContext(
-            connection_id="c_token",
-            profile_id="dev",
-            connected_at="2026-01-01T00:00:00Z",
-        )
-        open_bare = ConnectionContext(
-            connection_id="c_open",
-            profile_id="dev",
-            connected_at="2026-01-01T00:00:00Z",
-        )
-        # Without init_mode, these contexts are indistinguishable for recovery
-        assert token_bare.init_mode is None
-        assert open_bare.init_mode is None
-        # Recovery cannot branch differently for TOKEN vs OPEN without init_mode
-        assert token_bare.init_mode == open_bare.init_mode, (
-            "Gap: bare contexts from different auth modes are indistinguishable"
-        )
-
-    def test_recovery_gap_bare_context_missing_token_fields(self) -> None:
-        """Prove that without client_info_snapshot, a bare token-mode
-        ConnectionContext cannot re-derive validation parameters.
-
-        Expected-red proof: the CapabilityToken constructor requires
-        token_id, persona_ref, instance_id, issued_at, expires_at,
-        token_version, signature — none of which are present on a bare
-        ConnectionContext.
-        """
-        bare_ctx = ConnectionContext(
-            connection_id="c1",
-            profile_id="production",
-            connected_at="2026-01-01T00:00:00Z",
-        )
-
-        # CapabilityToken requires these fields; bare ctx provides none
-        required_for_revalidation = (
-            "token_id",
-            "persona_ref",
-            "instance_id",
-            "issued_at",
-            "expires_at",
-            "token_version",
-            "signature",
-        )
-        for field in required_for_revalidation:
-            assert bare_ctx.client_info_snapshot is None, (
-                f"Gap: bare context has no snapshot, cannot provide {field} for revalidation"
-            )
-
-        # A recovery-enabled context carries all required fields
-        recovery_ctx = ConnectionContext(
-            connection_id="c1",
-            profile_id="production",
-            connected_at="2026-01-01T00:00:00Z",
-            init_mode=AuthMode.TOKEN,
-            client_info_snapshot={
-                "token_id": "tok_1",
-                "profile_id": "production",
-                "persona_ref": "persona.production",
-                "instance_id": "inst-production",
-                "issued_at": "2026-01-01T00:00:00Z",
-                "expires_at": "2026-12-31T23:59:59Z",
-                "token_version": "0.1.0",
-                "signature": "sig",
-            },
-        )
-        assert recovery_ctx.client_info_snapshot is not None
-        for field in required_for_revalidation:
-            assert recovery_ctx.client_info_snapshot.get(field) is not None, (
-                f"Recovery requires {field} in client_info_snapshot"
-            )
-
-
-# --- Spec-derived fixture: minimal lockfile payload (INTERFACES.md §7.3) ---
-# Lockfile fixture uses exact documented shape with all 7 required fields.
-# No convenience fields beyond the spec. This fixture validates the contract.
+# --- Secret-free discovery fixture (TELA-0.3-CONTRACT.md, M1) ---
 _LOCKFILE_FIXTURE_MINIMAL = {
     "pid": 12345,
     "host": "127.0.0.1",
     "port": 49152,
-    "token": "bearer-token-here",
     "started_at": "2026-03-22T10:00:00Z",
     "config_path": "/path/to/tela.yaml",
-    "version": "0.1.0",
+    "version": "0.3.0",
 }
 
 
 def test_lockfile_fixture_matches_interfaces_spec() -> None:
-    """Minimal lockfile fixture uses exact documented shape from INTERFACES.md §7.3.
-
-    Ref: docs/INTERFACES.md §7.3 Lockfile Contract
-    The 7 required fields are: pid, host, port, token, started_at, config_path, version.
-    No convenience fields beyond the spec are present.
-    """
-    assert set(_LOCKFILE_FIXTURE_MINIMAL.keys()) == {
+    """The fixture contains only the six discovery fields allowed by Tela 0.3."""
+    assert set(_LOCKFILE_FIXTURE_MINIMAL) == {
         "pid",
         "host",
         "port",
-        "token",
         "started_at",
         "config_path",
         "version",
     }
-    assert _LOCKFILE_FIXTURE_MINIMAL["pid"] == 12345
-    assert _LOCKFILE_FIXTURE_MINIMAL["host"] == "127.0.0.1"
-    assert _LOCKFILE_FIXTURE_MINIMAL["port"] == 49152
-    assert isinstance(_LOCKFILE_FIXTURE_MINIMAL["token"], str)
-    assert _LOCKFILE_FIXTURE_MINIMAL["started_at"] == "2026-03-22T10:00:00Z"
-    assert _LOCKFILE_FIXTURE_MINIMAL["config_path"] == "/path/to/tela.yaml"
-    assert _LOCKFILE_FIXTURE_MINIMAL["version"] == "0.1.0"
 
 
 def test_lockfile_data_accepts_spec_fixture() -> None:
-    """LockfileData model validates against the spec fixture.
-
-    Ref: docs/INTERFACES.md §7.3 - LockfileData accepts the minimal documented shape.
-    """
-    from tela.core.models import LockfileData
-
-    lockfile = LockfileData(**_LOCKFILE_FIXTURE_MINIMAL)
-    assert lockfile.pid == 12345
-    assert lockfile.host == "127.0.0.1"
-    assert lockfile.port == 49152
-    assert lockfile.token == "bearer-token-here"
-    assert lockfile.started_at == "2026-03-22T10:00:00Z"
-    assert lockfile.config_path == "/path/to/tela.yaml"
-    assert lockfile.version == "0.1.0"
+    lockfile = LockfileData.model_validate_json(json.dumps(_LOCKFILE_FIXTURE_MINIMAL))
+    assert json.loads(lockfile.model_dump_json()) == _LOCKFILE_FIXTURE_MINIMAL
 
 
-# --- Spec-derived fixture: GET /status response (INTERFACES.md §7.2.1) ---
-# Status response fixture includes phase, config_path, startup_generation,
-# per-server state summary, and tool digest/count as documented.
-_STATUS_FIXTURE_MINIMAL = {
-    "uptime_seconds": 12.5,
-    "server_count": 2,
-    "connected_servers": ["fs", "shell"],
-    "active_connections": 1,
-    "profile_count": 2,
-    "total_tool_calls": 42,
-    "connections": [
-        {
-            "connection_id": "bridge_abc123",
-            "profile_id": "developer",
-            "connected_at": "2026-03-25T12:00:00Z",
-            "tool_call_count": 5,
-        }
-    ],
-    "audit_entries": [
-        {
-            "timestamp": "2026-03-25T12:00:00Z",
-            "level": "L2",
-            "event": "tool_call",
-            "connection_id": "bridge_abc123",
-            "tool_name": "filesystem/read_file",
-            "details": {},
-        }
-    ],
-}
+@pytest.mark.parametrize("extra_field", ["token", "unexpected_field"])
+def test_lockfile_data_rejects_extra_field(extra_field: str) -> None:
+    extra_value = "retired-or-injected-value"
+    payload = {**_LOCKFILE_FIXTURE_MINIMAL, extra_field: extra_value}
+
+    with pytest.raises(ValidationError) as caught:
+        LockfileData.model_validate_json(json.dumps(payload))
+
+    errors = caught.value.errors(include_input=False)
+    assert [(error["loc"], error["type"]) for error in errors] == [
+        ((extra_field,), "extra_forbidden")
+    ]
+    assert extra_value not in str(caught.value)
 
 
-def test_status_response_fixture_matches_interfaces_spec() -> None:
-    """Minimal status fixture uses exact documented shape from INTERFACES.md §7.2.1.
+class TestHealthResponse:
+    def test_serializes_s2_liveness_payload(self) -> None:
+        health = HealthResponse(pid=123, version="0.3.0")
+        assert health.model_dump() == {"ok": True, "pid": 123, "version": "0.3.0"}
 
-    Ref: docs/INTERFACES.md §7.2.1 GET /status Response Schema
-    Authoritative fields: uptime_seconds, server_count, connected_servers,
-    active_connections, profile_count, total_tool_calls, connections, audit_entries.
-    """
-    assert "uptime_seconds" in _STATUS_FIXTURE_MINIMAL
-    assert "server_count" in _STATUS_FIXTURE_MINIMAL
-    assert "connected_servers" in _STATUS_FIXTURE_MINIMAL
-    assert "active_connections" in _STATUS_FIXTURE_MINIMAL
-    assert "profile_count" in _STATUS_FIXTURE_MINIMAL
-    assert "total_tool_calls" in _STATUS_FIXTURE_MINIMAL
-    assert "connections" in _STATUS_FIXTURE_MINIMAL
-    assert "audit_entries" in _STATUS_FIXTURE_MINIMAL
-    # Count-vs-collection semantics
-    assert isinstance(_STATUS_FIXTURE_MINIMAL["active_connections"], int)
-    assert isinstance(_STATUS_FIXTURE_MINIMAL["connections"], list)
+    def test_requires_version(self) -> None:
+        with pytest.raises(ValidationError) as caught:
+            HealthResponse.model_validate({"pid": 123})
 
-
-def test_status_response_accepts_spec_fixture() -> None:
-    """StatusResponse model validates against the spec fixture.
-
-    Ref: docs/INTERFACES.md §7.2.1 - StatusResponse accepts the documented shape.
-    """
-    from tela.core.models import (
-        AuditEntry,
-        AuditLevel,
-        EnforcementVerdict,
-        StatusResponse,
-    )
-
-    # Build valid audit entry with all required fields
-    audit_entry = AuditEntry(
-        timestamp="2026-03-25T12:00:00Z",
-        level=AuditLevel.L2,
-        connection_id="bridge_abc123",
-        profile_id="developer",
-        tool_name="filesystem/read_file",
-        server_name="fs",
-        verdict=EnforcementVerdict.ALLOW,
-    )
-
-    status = StatusResponse(
-        uptime_seconds=12.5,
-        server_count=2,
-        connected_servers=["fs", "shell"],
-        active_connections=1,
-        profile_count=2,
-        total_tool_calls=42,
-        connections=[
-            ConnectionContext(
-                connection_id="bridge_abc123",
-                profile_id="developer",
-                connected_at="2026-03-25T12:00:00Z",
-                tool_call_count=5,
-            )
-        ],
-        audit_entries=[audit_entry],
-    )
-    assert status.uptime_seconds == 12.5
-    assert status.server_count == 2
-    assert status.connected_servers == ["fs", "shell"]
-    assert status.active_connections == 1
-    assert status.profile_count == 2
-    assert status.total_tool_calls == 42
-    assert len(status.connections) == 1
-    assert status.connections[0].connection_id == "bridge_abc123"
-
-
-# --- Contract dataclass tests ---
-
-
-class TestContractDataclasses:
-    def test_runtime_binding_stdio(self) -> None:
-        rb = RuntimeBindingContract(
-            config_path="tela.yaml",
-            transport=GatewayTransport.STDIO,
-            port=None,
-            cli_default_profile=None,
-        )
-        assert rb.transport == GatewayTransport.STDIO
-        assert rb.port is None
-
-    def test_runtime_binding_sse(self) -> None:
-        rb = RuntimeBindingContract(
-            config_path="tela.yaml",
-            transport=GatewayTransport.SSE,
-            port=8080,
-            cli_default_profile="dev",
-        )
-        assert rb.port == 8080
-
-    def test_runtime_binding_http(self) -> None:
-        rb = RuntimeBindingContract(
-            config_path="tela.yaml",
-            transport=GatewayTransport.HTTP,
-            port=8080,
-            cli_default_profile="dev",
-        )
-        assert rb.transport == GatewayTransport.HTTP
-        assert rb.port == 8080
-
-    def test_initialize_profile_binding_resolved(self) -> None:
-        ipb = InitializeProfileBinding(
-            status=DefaultProfileResolutionStatus.RESOLVED,
-            resolved_default_profile="dev",
-        )
-        assert ipb.resolved_default_profile == "dev"
-
-    def test_initialize_profile_binding_missing(self) -> None:
-        ipb = InitializeProfileBinding(
-            status=DefaultProfileResolutionStatus.MISSING,
-            resolved_default_profile=None,
-        )
-        assert ipb.resolved_default_profile is None
+        assert [(error["loc"], error["type"]) for error in caught.value.errors()] == [
+            (("version",), "missing")
+        ]

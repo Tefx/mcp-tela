@@ -1,454 +1,379 @@
-"""ADR-008 client attachment workflow proofs.
+"""Real listener, subprocess and stdio workflow proofs for lifecycle handlers.
 
-These tests pin the end-to-end attachment semantics requested by ADR-008:
-client-neutral attachments share the gateway runtime, lockfiles are discovery
-only, recovery failures are request-scoped, and operator recovery is explicit.
+The operator-entry step owns argparse. Probe command handlers directly here;
+when intercepting the launch argv, adapt only the still-pending parser seam.
 """
 
-from __future__ import annotations
-
-import io
 import json
-import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
-from threading import Thread
+import select
+import signal
+import subprocess
+import sys
+import time
+from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
-from tela.commands import connect_bridge
+import httpx
+import pytest
+
+from test_mcp_auth_wire import INIT
+from tela import __version__
+from tela.commands import connect_cmd, stop_cmd
 from tela.commands.doctor_cmd import doctor_command
 from tela.commands.status_cmd import status_command
-from tela.core.classification import (
-    AttachmentDisplayState,
-    ClientAttachment,
-    Recoverability,
-    RuntimeEventKind,
-    RuntimeState,
-)
-from tela.core.models import LockfileData
-from tela.shell import lockfile as lockfile_module
+from tela.core.classification import RuntimeEventKind, RuntimeState
+from tela.core.models import LockfileData, VerifiedGrant
+from tela.shell import lockfile, startup_coordinator
 from tela.shell.adr008_registry_events import (
     read_attachment_registry,
     read_runtime_events,
-    runtime_events_path,
-    upsert_client_attachment,
 )
-from tela.shell.result import Result
 
-
-def _json_lines(output: bytes) -> list[dict[str, object]]:
-    """Decode newline-delimited JSON output from the bridge.
-
-    Args:
-        output: Raw bytes written by ``forward_stdio_http``.
-
-    Returns:
-        Decoded JSON objects in write order.
-    """
-
-    return [json.loads(line) for line in output.decode("utf-8").splitlines()]
-
-
-def _write_lockfile(path: Path, *, host: str, port: int, pid: int | None = None) -> None:
-    """Write a lockfile fixture for operator command discovery.
-
-    Args:
-        path: Lockfile path patched into ``tela.shell.lockfile``.
-        host: Runtime host value.
-        port: Runtime port value.
-        pid: Runtime PID; defaults to the current process.
-    """
-
-    data = LockfileData(
-        pid=os.getpid() if pid is None else pid,
-        host=host,
-        port=port,
-        token="adr008-token",
-        started_at="2026-04-25T12:00:00Z",
-        config_path="/tmp/tela.yaml",
-        version="0.1.0",
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(data.model_dump_json(), encoding="utf-8")
-
-
-class _StatusHandler(BaseHTTPRequestHandler):
-    """Small real HTTP status endpoint used by workflow tests."""
-
-    payload: dict[str, object] = {"state": "ready"}
-    calls: int = 0
-
-    def do_GET(self) -> None:
-        """Serve ``GET /status`` with the configured JSON payload."""
-
-        _StatusHandler.calls += 1
-        if self.path != "/status":
-            self.send_response(404)
-            self.end_headers()
-            return
-        encoded = json.dumps(self.payload).encode("utf-8")
+WAIT = 5.0
+SERVE = """
+import sys
+from pathlib import Path
+from tela.commands.serve_cmd import serve_command
+result = serve_command(sys.argv[1], grant_file=Path(sys.argv[2]), idle_timeout=int(sys.argv[3]), host='localhost')
+if result.is_err:
+    sys.exit(result.error)
+"""
+CONNECT = """
+import sys
+from pathlib import Path
+from tela.commands.connect_cmd import connect_command
+result = connect_command(sys.argv[1], credential_file=Path(sys.argv[2]), client_kind=sys.argv[3],
+                         allow_local_launch=bool(sys.argv[4]), grant_file=Path(sys.argv[4]) if sys.argv[4] else None)
+if result.is_err:
+    sys.exit(result.error)
+"""
+OLD_GATEWAY = """
+import json, os, sys
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from tela import __version__
+from tela.core.models import LockfileData
+from tela.shell.lockfile import write_lockfile
+class OldGateway(BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert self.path == '/health' and self.headers.get('Authorization') is None
+        body = json.dumps({'ok': True, 'pid': os.getpid(), 'version': '0.2.0'}).encode()
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(encoded)
-
-    def log_message(self, _format: str, *_args: object) -> None:
-        """Suppress fixture HTTP logging during tests."""
-
-        return
-
-
-def _start_status_server(payload: dict[str, object]) -> HTTPServer:
-    """Start a real local status server.
-
-    Args:
-        payload: JSON payload returned from ``GET /status``.
-
-    Returns:
-        Started HTTP server; caller owns shutdown.
-    """
-
-    _StatusHandler.payload = payload
-    _StatusHandler.calls = 0
-    server = HTTPServer(("127.0.0.1", 0), _StatusHandler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server
+        self.wfile.write(body)
+    def log_message(self, *_):
+        pass
+with HTTPServer(('127.0.0.1', 0), OldGateway) as server:
+    result = write_lockfile(LockfileData(pid=os.getpid(), host='127.0.0.1', port=server.server_port,
+        version=__version__, started_at='2026-04-25T12:00:00Z', config_path=str(Path(sys.argv[1]).resolve())))
+    if result.is_err:
+        sys.exit(result.error)
+    server.serve_forever()
+"""
 
 
-def _attachment(client_id: str, *, kind: str = "cli") -> ClientAttachment:
-    """Build one active client attachment fixture.
-
-    Args:
-        client_id: Stable attachment identifier.
-        kind: Client kind label to persist.
-
-    Returns:
-        Active recoverable attachment record.
-    """
-
-    return ClientAttachment(
-        client_id=client_id,
-        client_kind=kind,
-        display_state=AttachmentDisplayState.HEALTHY,
-        runtime_state=RuntimeState.ACTIVE,
-        recoverability=Recoverability.RECOVERABLE,
-        connected_at="2026-04-25T12:00:00Z",
-        last_heartbeat="2026-04-25T12:01:00Z",
+@pytest.fixture
+def state(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", tmp_path / ".tela/gateway.lock")
+    monkeypatch.setattr(startup_coordinator, "STARTUP_LOCK_DIR", tmp_path / ".tela")
+    config = tmp_path / "tela.yaml"
+    config.write_text(
+        f"version: 0.3.0\nprofiles:\n  dev: {{}}\naudit:\n  output: {tmp_path / 'audit.jsonl'}\n"
     )
-
-
-def test_serve_idle_shutdown_does_not_terminate_connect_provider_loop(monkeypatch) -> None:
-    """A request-scoped recovery failure must not terminate the connect loop."""
-
-    requests = (
-        b'{"jsonrpc":"2.0","id":"idle","method":"tools/list"}\n'
-        b'{"jsonrpc":"2.0","id":"after-idle","method":"tools/list"}\n'
+    credential = tmp_path / "data"
+    credential.write_text("opaque-attachment-data\n")
+    credential.chmod(0o600)
+    grant = VerifiedGrant(
+        grant_id="data",
+        grant_digest=sha256(b"opaque-attachment-data").hexdigest(),
+        subject="alice",
+        audience="gateway",
+        role="data",
+        profile_id="dev",
+        expires_at=datetime.now(UTC) + timedelta(minutes=2),
     )
-    writes = io.BytesIO()
-    post_calls = {"count": 0}
+    grants = tmp_path / "grants.json"
+    grants.write_text(
+        json.dumps({"audience": "gateway", "grants": [grant.model_dump(mode="json")]})
+    )
+    grants.chmod(0o600)
+    return config.resolve(), credential, grants
 
-    def _post_mcp_message(**_kwargs: object) -> Result[tuple[str, bytes, str | None], str]:
-        post_calls["count"] += 1
-        if post_calls["count"] == 1:
-            return Result(error="MCP_FORWARD_FAILED: Connection refused")
-        return Result(
-            value=(
-                "application/json",
-                b'{"jsonrpc":"2.0","id":"after-idle","result":{"provider_loop":"alive"}}',
-                None,
-            )
+
+@contextmanager
+def process(script, *argv):
+    optimize = ["-O"] if sys.flags.optimize else []
+    with subprocess.Popen(
+        [sys.executable, *optimize, "-c", script, *map(str, argv)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    ) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=WAIT)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=WAIT)
+
+
+def publication(child):
+    deadline = time.monotonic() + WAIT
+    while time.monotonic() < deadline:
+        current = lockfile.read_lockfile().value
+        if current is not None and current.pid == child.pid:
+            return current
+        if child.poll() is not None:
+            pytest.fail(child.stderr.read().decode())
+        time.sleep(0.02)
+    pytest.fail("gateway never published discovery")
+
+
+def send(child, message):
+    child.stdin.write(json.dumps(message).encode() + b"\n")
+
+
+def receive(child):
+    assert select.select([child.stdout], [], [], WAIT)[0], "no bridge response"
+    line = child.stdout.readline()
+    assert line, "bridge stdout closed"
+    return json.loads(line)
+
+
+def initialize(child):
+    send(child, INIT)
+    assert receive(child)["result"]["serverInfo"]["version"] == __version__
+    send(child, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    send(child, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert receive(child) == {"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}
+
+
+def test_two_bridges_share_real_runtime_and_record_eof(state) -> None:
+    config, credential, grants = state
+    with process(SERVE, config, grants, 0) as server:
+        discovery = publication(server)
+        assert discovery.version == __version__
+        assert discovery.port > 0
+        assert set(json.loads(lockfile.LOCKFILE_PATH.read_bytes())) == {
+            "pid",
+            "host",
+            "port",
+            "started_at",
+            "config_path",
+            "version",
+        }
+        assert lockfile.LOCKFILE_PATH.stat().st_mode & 0o777 == 0o600
+        with (
+            process(CONNECT, config, credential, "cli", "") as first,
+            process(CONNECT, config, credential, "editor", "") as second,
+        ):
+            for bridge in (first, second):
+                initialize(bridge)
+            assert lockfile.read_lockfile().value == discovery
+            active = read_attachment_registry().value
+            assert active is not None
+            assert {
+                item.client_kind
+                for item in active.attachments
+                if item.runtime_state is RuntimeState.ACTIVE
+            } == {"cli", "editor"}
+            first.stdin.close()
+            assert first.wait(timeout=WAIT) == 0, first.stderr.read()
+            send(second, {"jsonrpc": "2.0", "id": 3, "method": "ping"})
+            assert receive(second) == {"jsonrpc": "2.0", "id": 3, "result": {}}
+            second.send_signal(signal.SIGINT)
+            assert second.wait(timeout=WAIT) == 1
+            assert b"ATTACH_INTERRUPTED" in second.stderr.read()
+
+        registry = read_attachment_registry().value
+        events = read_runtime_events().value
+        assert registry is not None and events is not None
+        assert len(registry.attachments) == 2
+        assert all(
+            item.runtime_state is RuntimeState.EXITED for item in registry.attachments
         )
-
-    monkeypatch.setattr(connect_bridge, "post_mcp_message", _post_mcp_message)
-
-    result = connect_bridge.forward_stdio_http(
-        mcp_url="http://127.0.0.1:1/mcp",
-        bearer_token="token",
-        bridge_connection_id="bridge_idle",
-        should_stop=lambda: False,
-        stdin_buffer=io.BytesIO(requests),
-        stdout_buffer=writes,
-        max_recovery_attempts=1,
-        recover_transport=lambda: Result(error="GATEWAY_RECOVERY_FAILED: idle reaped runtime"),
-    )
-
-    assert result.is_ok
-    messages = _json_lines(writes.getvalue())
-    assert messages[0]["id"] == "idle"
-    assert messages[0]["error"]["data"] == {"code": "RECOVERY_FAILED_FOR_REQUEST"}
-    assert messages[1] == {
-        "jsonrpc": "2.0",
-        "id": "after-idle",
-        "result": {"provider_loop": "alive"},
-    }
-
-
-def test_next_request_after_idle_failure_remains_request_scoped(monkeypatch) -> None:
-    """Next request after idle either recovers or fails alone while loop continues."""
-
-    requests = (
-        b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
-        b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
-        b'{"jsonrpc":"2.0","id":3,"method":"tools/list"}\n'
-    )
-    writes = io.BytesIO()
-    post_calls = {"count": 0}
-
-    def _post_mcp_message(**_kwargs: object) -> Result[tuple[str, bytes, str | None], str]:
-        post_calls["count"] += 1
-        if post_calls["count"] in {1, 2}:
-            return Result(error="MCP_FORWARD_FAILED: Connection reset by peer")
-        return Result(
-            value=(
-                "application/json",
-                b'{"jsonrpc":"2.0","id":3,"result":{"recovered":true}}',
-                None,
+        assert (
+            sum(
+                event.kind is RuntimeEventKind.HOST_TRANSPORT_CLOSED
+                for event in events.events
             )
+            == 2
         )
-
-    recover_calls = {"count": 0}
-
-    def _recover_transport() -> Result[tuple[str, str], str]:
-        recover_calls["count"] += 1
-        if recover_calls["count"] == 1:
-            return Result(error="GATEWAY_RECOVERY_FAILED: runtime absent")
-        return Result(value=("http://127.0.0.1:2/mcp", "new-token"))
-
-    monkeypatch.setattr(connect_bridge, "post_mcp_message", _post_mcp_message)
-
-    result = connect_bridge.forward_stdio_http(
-        mcp_url="http://127.0.0.1:1/mcp",
-        bearer_token="token",
-        bridge_connection_id="bridge_next",
-        should_stop=lambda: False,
-        stdin_buffer=io.BytesIO(requests),
-        stdout_buffer=writes,
-        max_recovery_attempts=1,
-        recover_transport=_recover_transport,
-    )
-
-    assert result.is_ok
-    messages = _json_lines(writes.getvalue())
-    assert messages[0]["error"]["data"] == {"code": "RECOVERY_FAILED_FOR_REQUEST"}
-    assert messages[1] == {"jsonrpc": "2.0", "id": 3, "result": {"recovered": True}}
+        assert stop_cmd.stop_command().is_ok
+        assert server.wait(timeout=WAIT) == 0
+        assert not lockfile.LOCKFILE_PATH.exists()
+        assert credential.read_text().strip().encode() not in server.stderr.read()
 
 
-def test_lockfile_before_readiness_does_not_count_as_ready(
-    monkeypatch, tmp_path: Path, capsys
+def test_auth_failure_does_not_replace_or_clean_live_gateway(state) -> None:
+    config, credential, grants = state
+    with process(SERVE, config, grants, 0) as server:
+        old = publication(server)
+        previous = lockfile.LOCKFILE_PATH.read_bytes()
+        credential.write_text("valid-spelling-but-unprovisioned\n")
+        with process(CONNECT, config, credential, "cli", grants) as bridge:
+            send(bridge, INIT)
+            assert receive(bridge)["error"]["data"]["code"] == "MCP_ADMISSION_REJECTED"
+            assert bridge.wait(timeout=WAIT) == 1
+            assert b"valid-spelling-but-unprovisioned" not in bridge.stderr.read()
+        assert server.poll() is None
+        assert lockfile.LOCKFILE_PATH.read_bytes() == previous
+        assert lockfile.read_lockfile().value == old
+        assert not (startup_coordinator.STARTUP_LOCK_DIR / "startup.lock").exists()
+
+
+@pytest.mark.parametrize(
+    "handover", [False, True], ids=["cold-start", "version-handover"]
+)
+def test_authorized_launch_admits_data_and_handover_settles_old_pid(
+    state, monkeypatch, handover
 ) -> None:
-    """Lockfile discovery alone must not report a ready runtime."""
-
-    lockfile_path = tmp_path / "gateway.lock"
-    monkeypatch.setattr(lockfile_module, "LOCKFILE_PATH", lockfile_path)
-    _write_lockfile(lockfile_path, host="127.0.0.1", port=59999)
-
-    result = status_command(json_output=True)
-
-    assert result.is_ok
-    parsed = json.loads(capsys.readouterr().out)
-    assert parsed["probe_performed"] is False
-    assert parsed["shared_runtime"]["lockfile"] == "present"
-    assert parsed["shared_runtime"]["state"] == "unknown"
-
-
-def test_recovery_budgets_do_not_accumulate_across_unrelated_events(monkeypatch) -> None:
-    """Request-level failures reset the per-request recovery budget."""
-
-    requests = (
-        b'{"jsonrpc":"2.0","id":"first","method":"tools/list"}\n'
-        b'{"jsonrpc":"2.0","id":"second","method":"tools/list"}\n'
-    )
-    writes = io.BytesIO()
-    post_calls = {"count": 0}
-    outstanding_attempts = {"count": 0}
-
-    def _post_mcp_message(**_kwargs: object) -> Result[tuple[str, bytes, str | None], str]:
-        post_calls["count"] += 1
-        if post_calls["count"] in {1, 2}:
-            return Result(error="MCP_FORWARD_FAILED: Connection refused")
-        return Result(
-            value=(
-                "application/json",
-                b'{"jsonrpc":"2.0","id":"second","result":{"budget":"reset"}}',
-                None,
+    config, credential, grants = state
+    replacement = []
+    popen = subprocess.Popen
+    with process(OLD_GATEWAY, config) if handover else nullcontext() as old:
+        if old is not None:
+            stale_version = publication(old)
+            assert (
+                stale_version.version == __version__
+            )  # The file is not the version authority.
+            result = connect_cmd.connect_command(
+                str(config), credential_file=credential
             )
-        )
+            assert result.error and result.error.startswith("GATEWAY_VERSION_MISMATCH:")
+            assert old.poll() is None
 
-    def _recover_transport() -> Result[tuple[str, str], str]:
-        if outstanding_attempts["count"] >= 1:
-            return Result(error="BRIDGE_RECOVERY_EXHAUSTED: budget leaked")
-        outstanding_attempts["count"] += 1
-        if post_calls["count"] == 1:
-            return Result(error="GATEWAY_RECOVERY_FAILED: first event failed")
-        return Result(value=("http://127.0.0.1:2/mcp", "new-token"))
+        def launch(command, *args, **kwargs):
+            if command[:3] != [sys.executable, "-m", "tela"]:
+                return popen(command, *args, **kwargs)
+            if old is not None:
+                assert old.wait(timeout=WAIT) == -signal.SIGTERM
+            assert command[1:] == [
+                "-m",
+                "tela",
+                "serve",
+                "--config",
+                str(config),
+                "--grant-file",
+                str(grants),
+            ]
+            # Exercise the real serve handler while the separate argparse step
+            # still owns the legacy top-level dispatch.
+            optimize = ["-O"] if sys.flags.optimize else []
+            child = popen(
+                [sys.executable, *optimize, "-c", SERVE, str(config), str(grants), "0"],
+                **kwargs,
+            )
+            replacement.append(child)
+            return child
 
-    monkeypatch.setattr(connect_bridge, "post_mcp_message", _post_mcp_message)
+        def bridge(**kwargs):
+            current = lockfile.read_lockfile().value
+            assert current is not None and current.pid == replacement[0].pid
+            endpoint = kwargs["endpoint"]
+            assert endpoint.trusted_local_gateway
+            with httpx.Client(trust_env=False) as client:
+                response = client.post(
+                    endpoint.mcp_url,
+                    headers={
+                        "Authorization": f"Bearer {endpoint.bearer_token}",
+                        "Accept": "application/json, text/event-stream",
+                    },
+                    json=INIT,
+                )
+            assert response.status_code == 200, response.text
+            from tela.shell.result import Result
 
-    result = connect_bridge.forward_stdio_http(
-        mcp_url="http://127.0.0.1:1/mcp",
-        bearer_token="token",
-        bridge_connection_id="bridge_budget",
-        should_stop=lambda: False,
-        stdin_buffer=io.BytesIO(requests),
-        stdout_buffer=writes,
-        max_recovery_attempts=1,
-        recover_transport=_recover_transport,
-        reset_recovery_attempts=lambda: outstanding_attempts.update(count=0),
-    )
+            return Result()
 
-    assert result.is_ok
-    messages = _json_lines(writes.getvalue())
-    assert messages[0]["error"]["data"] == {"code": "RECOVERY_FAILED_FOR_REQUEST"}
-    assert messages[1] == {
-        "jsonrpc": "2.0",
-        "id": "second",
-        "result": {"budget": "reset"},
-    }
-
-
-def test_multiple_client_attachments_share_one_runtime_and_status_clients(
-    monkeypatch, tmp_path: Path, capsys
-) -> None:
-    """Two client attachments share one runtime endpoint in ``status --clients``."""
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    lockfile_path = tmp_path / "gateway.lock"
-    monkeypatch.setattr(lockfile_module, "LOCKFILE_PATH", lockfile_path)
-    _write_lockfile(lockfile_path, host="127.0.0.1", port=49152)
-    assert upsert_client_attachment(_attachment("client-a", kind="cli")).is_ok
-    assert upsert_client_attachment(_attachment("client-b", kind="editor")).is_ok
-
-    result = status_command(json_output=True, clients=True)
-
-    assert result.is_ok
-    parsed = json.loads(capsys.readouterr().out)
-    assert parsed["shared_runtime"]["endpoint"] == "http://127.0.0.1:49152"
-    assert {item["client_id"] for item in parsed["client_attachments"]} == {
-        "client-a",
-        "client-b",
-    }
-
-
-def test_transport_eof_exits_connect_and_records_host_transport_closed(
-    monkeypatch, tmp_path: Path
-) -> None:
-    """EOF on the host transport exits connect and records HOST_TRANSPORT_CLOSED."""
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    state = connect_bridge.BridgeRuntimeState(
-        base_url="http://127.0.0.1:1",
-        host="127.0.0.1",
-        port=1,
-        bearer_token="token",
-    )
-    monkeypatch.setattr(
-        connect_bridge,
-        "_wait_for_gateway_readiness",
-        lambda **_kwargs: Result(value=None),
-    )
-    monkeypatch.setattr(
-        connect_bridge,
-        "forward_stdio_http",
-        lambda **_kwargs: Result(value=None),
-    )
-
-    result = connect_bridge._run_bridge_attach_loop(
-        state=state,
-        connection_id="bridge_eof",
-        stop_requested=connect_bridge.Event(),
-        max_recovery_attempts=1,
-        recovery_config_path=None,
-        recovery_default_profile=None,
-        discover_or_autostart=None,
-        client_id="client-eof",
-        client_kind="cli",
-        connected_at="2026-04-25T12:00:00Z",
-    )
-
-    assert result.is_ok
-    events = read_runtime_events()
-    assert events.is_ok and events.value is not None
-    assert RuntimeEventKind.HOST_TRANSPORT_CLOSED in [event.kind for event in events.value.events]
+        monkeypatch.setattr(connect_cmd.subprocess, "Popen", launch)
+        monkeypatch.setattr(connect_cmd, "run_bridge", bridge)
+        try:
+            result = connect_cmd.connect_command(
+                str(config),
+                credential_file=credential,
+                grant_file=grants,
+                allow_local_launch=True,
+            )
+            assert result.value == 0, result.error
+        finally:
+            for child in replacement:
+                child.terminate()
+                try:
+                    child.wait(timeout=WAIT)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=WAIT)
 
 
-def test_status_probe_does_not_cold_start_absent_runtime(
-    monkeypatch, tmp_path: Path, capsys
-) -> None:
-    """``status --probe`` reports absent and does not invoke recovery/autostart."""
-
-    monkeypatch.setattr(lockfile_module, "LOCKFILE_PATH", tmp_path / "gateway.lock")
-
-    result = status_command(json_output=True, probe=True)
-
-    assert result.is_ok
-    parsed = json.loads(capsys.readouterr().out)
-    assert parsed["probe_performed"] is True
-    assert parsed["shared_runtime"]["state"] == "absent"
-
-
-def test_doctor_passive_does_not_mutate_without_recover(
-    monkeypatch, tmp_path: Path, capsys
-) -> None:
-    """Passive doctor reads diagnostics without creating recovery artifacts."""
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(lockfile_module, "LOCKFILE_PATH", tmp_path / "gateway.lock")
-
-    result = doctor_command(json_output=True)
-
-    assert result.is_ok
-    parsed = json.loads(capsys.readouterr().out)
-    assert parsed["recover_performed"] is False
-    assert parsed["recovery"]["events_appended"] == []
-    events_path = runtime_events_path().value
-    assert events_path is not None
-    assert not events_path.exists()
+def test_stop_refuses_mismatched_pid_without_killing_or_unlinking(state) -> None:
+    config, _, grants = state
+    with process(SERVE, config, grants, 0) as server:
+        data = publication(server)
+        with process("import time; time.sleep(60)") as unrelated:
+            record = data.model_copy(update={"pid": unrelated.pid})
+            lockfile.LOCKFILE_PATH.write_text(record.model_dump_json())
+            result = stop_cmd.stop_command()
+            assert result.error and result.error.startswith("HEALTH_OWNER_MISMATCH:")
+            assert unrelated.poll() is None and server.poll() is None
+            assert (
+                LockfileData.model_validate_json(lockfile.LOCKFILE_PATH.read_bytes())
+                == record
+            )
 
 
-def test_doctor_recover_may_cold_start_and_records_recovery_events(
-    monkeypatch, tmp_path: Path, capsys
-) -> None:
-    """``doctor --recover`` may cold-start and records probe/success events."""
+def test_grant_revocation_is_independent_of_catalog_reload(state) -> None:
+    config, credential, grants = state
+    with process(SERVE, config, grants, 0) as server:
+        data = publication(server)
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{data.port}", trust_env=False
+        ) as client:
+            headers = {
+                "Authorization": f"Bearer {credential.read_text().strip()}",
+                "Accept": "application/json, text/event-stream",
+            }
+            response = client.post("/mcp", headers=headers, json=INIT)
+            assert response.status_code == 200
+            headers["Mcp-Session-Id"] = response.headers["Mcp-Session-Id"]
+            new_file = grants.with_name("next-grants.json")
+            new_file.write_text('{"audience":"gateway","grants":[]}')
+            new_file.chmod(0o600)
+            new_file.replace(grants)
+            deadline = time.monotonic() + WAIT
+            while (
+                rejected := client.post(
+                    "/mcp",
+                    headers={k: v for k, v in headers.items() if k != "Mcp-Session-Id"},
+                    json=INIT,
+                )
+            ).status_code != 401:
+                assert time.monotonic() < deadline, rejected.text
+                time.sleep(0.02)
+            assert client.delete("/mcp", headers=headers).status_code == 401
+            assert client.get("/health").json() == {
+                "ok": True,
+                "pid": server.pid,
+                "version": __version__,
+            }
+        assert lockfile.read_lockfile().value == data
 
-    monkeypatch.setenv("HOME", str(tmp_path))
-    lockfile_path = tmp_path / "gateway.lock"
-    monkeypatch.setattr(lockfile_module, "LOCKFILE_PATH", lockfile_path)
-    server = _start_status_server({"state": "ready"})
-    live = LockfileData(
-        pid=4321,
-        host=server.server_address[0],
-        port=server.server_address[1],
-        token="adr008-token",
-        started_at="2026-04-25T12:00:00Z",
-        config_path="/tmp/tela.yaml",
-        version="0.1.0",
-    )
-    monkeypatch.setattr(
-        "tela.commands.doctor_cmd._autostart_serve",
-        lambda *, config_path, default_profile: Result(value=4321),
-    )
-    monkeypatch.setattr(
-        "tela.commands.doctor_cmd._wait_for_live_lockfile",
-        lambda timeout_seconds, expected_pid=None: Result(value=live),
-    )
 
-    try:
-        result = doctor_command(json_output=True, recover=True)
-    finally:
-        server.shutdown()
-        server.server_close()
-
-    assert result.is_ok
-    parsed = json.loads(capsys.readouterr().out)
-    assert parsed["recovery"]["cold_start_attempted"] is True
-    assert parsed["recovery"]["recovery_succeeded"] is True
-    assert parsed["recovery"]["events_appended"] == [
-        "recovery_probe",
-        "recovery_probe",
-        "recovery_succeeded",
-    ]
-    events = read_runtime_events()
-    assert events.is_ok and events.value is not None
-    assert [event.kind.value for event in events.value.events] == parsed["recovery"]["events_appended"]
-    assert read_attachment_registry().is_ok
+def test_passive_diagnostics_and_absent_probe_do_not_cold_start(state, capsys) -> None:
+    assert doctor_command(json_output=True).is_ok
+    passive = json.loads(capsys.readouterr().out)
+    assert passive["recover_performed"] is False
+    assert passive["recovery"]["events_appended"] == []
+    assert status_command(json_output=True, probe=True).is_ok
+    status = json.loads(capsys.readouterr().out)
+    assert status["probe_performed"] is True
+    assert status["shared_runtime"]["state"] == "absent"
+    assert not lockfile.LOCKFILE_PATH.parent.exists()

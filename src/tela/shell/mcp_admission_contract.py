@@ -1,16 +1,12 @@
 """Type-level contract for transient ``/mcp`` admission rejection.
 
-This module intentionally contains only shared type definitions and contract
-stubs for downstream implementation work. It freezes the external shape that
-bridge retry logic must consume when the gateway is reachable but not yet ready
-for MCP admission during convergence.
+This module defines and validates the frozen external shape. Validation alone
+is not replay authority: the transport must bind the response to an attempt at
+an authenticated gateway, and the session owner must revalidate replay guards.
 
 Current-slice constraints:
 - The contract applies only to ``POST /mcp`` admission rejection.
-- Retry is authorized only when the gateway emits this machine-readable
-  contract; HTTP ``503`` alone is insufficient.
-- ``POST /connect`` remains registration plumbing only and is not a readiness
-  authority, cache, or proof of MCP admission readiness.
+- This contract is a pre-dispatch signal; HTTP ``503`` alone is insufficient.
 - ``gateway_state`` uses the existing readiness vocabulary and remains
   ``"warming"`` for this slice.
 - No new public lifecycle state is introduced here.
@@ -18,7 +14,13 @@ Current-slice constraints:
 
 from __future__ import annotations
 
+import json
 from typing import Literal, TypedDict, TypeAlias
+
+from tela.core.errors import ADMISSION_REJECTED_WARMING
+
+# This envelope has five fixed fields and one short human-readable diagnostic.
+MAX_WARMING_BODY_BYTES = 4096
 
 TransientAdmissionErrorCode: TypeAlias = Literal["ADMISSION_REJECTED_WARMING"]
 TransientAdmissionGatewayState: TypeAlias = Literal["warming"]
@@ -53,3 +55,39 @@ class McpAdmissionTransient503(TypedDict):
     transient: Literal[True]
     retry: McpAdmissionRetryContract
     gateway_state: TransientAdmissionGatewayState
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate admission envelope field")
+    return obj
+
+
+def is_warming_admission_body(body: bytes) -> bool:
+    """Validate the closed JSON envelope without using prose as authority."""
+    if len(body) > MAX_WARMING_BODY_BYTES:
+        return False
+    try:
+        payload = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        return False
+    if (
+        not isinstance(payload, dict)
+        or payload.keys() != McpAdmissionTransient503.__required_keys__
+    ):
+        return False
+    error = payload["error"]
+    retry = payload["retry"]
+    return (
+        isinstance(error, str)
+        and error.startswith(f"{ADMISSION_REJECTED_WARMING}:")
+        and payload["code"] == ADMISSION_REJECTED_WARMING
+        and payload["transient"] is True
+        and payload["gateway_state"] == "warming"
+        and isinstance(retry, dict)
+        and retry.keys() == McpAdmissionRetryContract.__required_keys__
+        and retry["authorized"] is True
+        and retry["basis"] == "gateway_signal"
+        and retry["expectation"] == "bounded"
+    )

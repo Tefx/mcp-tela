@@ -1,72 +1,63 @@
-"""Shared cleanup authority for connection teardown paths.
-
-This module centralizes per-connection runtime/session cleanup so disconnect and
-shutdown callers apply the same cleanup semantics keyed by ``connection_id``.
-"""
+"""MCP connection teardown and dispatch settlement on the gateway event loop."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 
-from tela.shell.result import Result
 from tela.shell.gateway_runtime import (
-    release_session,
-    remove_bridge_registration,
+    get_runtime_connections_snapshot,
+    get_captured_session,
     remove_runtime_connection,
+    touch_connection_activity,
 )
+from tela.shell.idle_shutdown import refresh_process_idle, track_in_flight
 
 
-@dataclass(frozen=True)
-class ConnectionCleanupOutcome:
-    """Result payload from one cleanup invocation for a connection_id.
+def cleanup_connection_by_id(connection_id: str) -> bool:
+    """Remove the runtime connection and release its registration atomically.
 
-    Attributes:
-        connection_id: Connection identifier that cleanup was requested for.
-        removed_runtime_connection: True when at least one runtime connection
-            entry was removed for this ``connection_id``; False when already
-            absent (idempotent repeat invocation).
-        removed_bridge_registration: True when a pending bridge registration was
-            removed for this ``connection_id``.
+    The transport owner closes the session. Removing its registration stops
+    admission, but does not erase work still settling for that session.
     """
+    removed = remove_runtime_connection(connection_id)  # also releases the session
+    refresh_process_idle()
+    return removed
 
-    connection_id: str
-    removed_runtime_connection: bool
-    removed_bridge_registration: bool
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
-def cleanup_connection_by_id(
+@contextmanager
+def dispatch_work(
     connection_id: str,
-) -> Result[ConnectionCleanupOutcome, str]:
-    """Apply shared cleanup semantics for one connection identifier.
+    *,
+    now: Callable[[], datetime] = _utc_now,
+) -> Iterator[None]:
+    """Track admitted work through settlement (including errors/cancellation).
 
-    Cleanup is idempotent by ``connection_id``:
-    - repeated calls for the same ID are safe
-    - session release is best-effort/idempotent
-    - runtime removal reports whether the ID existed on this invocation
-
-    Args:
-        connection_id: Target connection identifier.
-
-    Returns:
-        Result carrying a ``ConnectionCleanupOutcome``.
+    The MCP caller must first revalidate the grant against its live authority
+    and must not suspend between revalidation, this gate and dispatch.
     """
-
-    removed_result = remove_runtime_connection(connection_id)
-    if removed_result.is_err:
-        return Result(error=removed_result.error)
-
-    bridge_result = remove_bridge_registration(connection_id)
-    if bridge_result.is_err:
-        return Result(error=bridge_result.error)
-
-    release_result = release_session(connection_id)
-    if release_result.is_err:
-        return Result(error=release_result.error)
-
-    return Result(
-        value=ConnectionCleanupOutcome(
-            connection_id=connection_id,
-            removed_runtime_connection=bool(removed_result.value),
-            removed_bridge_registration=bool(bridge_result.value),
-        )
+    connection = next(
+        (
+            c
+            for c in get_runtime_connections_snapshot()
+            if c.connection_id == connection_id
+        ),
+        None,
     )
+    deadline = connection.grant_expires_at if connection is not None else None
+    if (
+        deadline is None
+        or now() >= deadline
+        or get_captured_session(connection_id).is_err
+    ):
+        raise PermissionError("connection no longer admits work")
+    with track_in_flight(connection_id):
+        try:
+            yield
+        finally:
+            touch_connection_activity(connection_id, now().isoformat())

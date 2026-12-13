@@ -1,946 +1,301 @@
-"""Runtime downstream connection tests for real and mocked MCP sessions."""
+"""End-to-end stdio lifecycle plus transport selection and header contracts."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
-from mcp import types as mcp_types
-from mcp.types import ListToolsResult, Tool
+import anyio
+import httpx
+import pytest
+from mcp.server.lowlevel import Server
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import Tool
 
-from tela.core.models import ServerConfig, TelaConfig
-from tela.shell import downstream
-from tela.shell.result import Result
-from tela.shell.gateway_runtime import get_runtime_config, set_runtime_config
+from tela.core.catalog import CatalogTool, verify_tool_binding
+from tela.core.models import ServerConfig
+from tela.shell import downstream as pool, downstream_clients, downstream_startup
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
 
-def test_connect_all_enumerates_real_stdio_server() -> None:
-    """connect_all uses MCP tools/list and populates registry for stdio server."""
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
 
-    server_script = (
-        Path(__file__).resolve().parents[1] / "fixtures" / "fastmcp_stdio_server.py"
+
+def local(**env: str) -> ServerConfig:
+    return ServerConfig(
+        name="local",
+        command=sys.executable,
+        args=[str(FIXTURES / "fastmcp_stdio_server.py")],
+        env=env,
     )
-    servers = {
-        "local_stdio": ServerConfig(
-            name="local_stdio",
-            command=sys.executable,
-            args=[str(server_script)],
-        )
-    }
-
-    result = asyncio.run(downstream.connect_all(servers))
-    assert result.is_ok
-
-    tools = downstream.get_all_tools()
-    assert tools.is_ok
-    assert tools.value is not None
-    assert "local_stdio" in tools.value
-    assert len(tools.value["local_stdio"]) >= 1
-    assert downstream.get_tool_server("ping").value == "local_stdio"
-
-    first_disconnect = asyncio.run(downstream.disconnect_all())
-    second_disconnect = asyncio.run(downstream.disconnect_all())
-    assert first_disconnect.is_ok
-    assert second_disconnect.is_ok
-    assert downstream._clients == {}
-    assert downstream.get_all_tools().value == {}
 
 
-def test_connect_all_times_out_hanging_initialize_and_publishes_other_stdio(
-    monkeypatch: Any,
-) -> None:
-    """A real stdio provider stuck in initialize must not block other providers."""
+def test_real_stdio_discovery_call_refresh_reuse_and_restart(tmp_path, monkeypatch):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    config = local(
+        TELA_TEST_EXPECT_CWD=str(cwd), TELA_TEST_INSTRUCTIONS="Untrusted text"
+    )
 
-    fixture_dir = Path(__file__).resolve().parents[1] / "fixtures"
-    monkeypatch.setattr(downstream, "PROVIDER_INITIALIZE_TIMEOUT_SECONDS", 2.0)
-    servers = {
-        "ok": ServerConfig(
-            name="ok",
-            command=sys.executable,
-            args=[str(fixture_dir / "fastmcp_stdio_server.py")],
-        ),
-        "hung": ServerConfig(
-            name="hung",
-            command=sys.executable,
-            args=[str(fixture_dir / "mcp_initialize_hang_server.py")],
-        ),
-    }
+    async def run():
+        try:
+            assert (await pool.connect_all({"local": config})).is_ok
+            tool = pool.get_registry().get_tool("echo")
+            assert isinstance(tool, CatalogTool) and tool.target_revision
+            assert tool.mcp_definition()["outputSchema"] == tool.output_schema
+            assert pool.get_server_instructions() == {"local": "Untrusted text"}
+            args = {"value": "hello" * 4000}
+            result = await pool.call_tool("local", "echo", args, discovered=tool)
+            assert result.value["content"][0]["text"] == args["value"]
+            assert result.value["structuredContent"] == {"result": args["value"]}
+            meta = {"trace": "trace-1", "nested": {"hello": None}}
+            observed = await pool.call_tool("local", "inspect_meta", {}, meta=meta)
+            assert json.loads(observed.value["content"][0]["text"]) == meta
+            assert (await pool.re_enumerate("local")).is_ok
+            assert verify_tool_binding(tool, pool.get_registry().get_tool("echo"))
+            assert (await pool.connect_all({"local": config})).is_ok
+            assert verify_tool_binding(tool, pool.get_registry().get_tool("echo"))
+            await pool.disconnect_all()
+            await pool.disconnect_all()
+            assert pool.get_all_tools() == {} and not pool.get_connected_server_names()
+            assert (await pool.connect_all({"local": local()})).is_ok
+            assert not verify_tool_binding(tool, pool.get_registry().get_tool("echo"))
+            assert (await pool.call_tool("local", "echo", args, discovered=tool)).is_err
+            assert pool.get_server_instructions() == {}
+        finally:
+            await pool.disconnect_all()
 
-    try:
-        result = asyncio.run(downstream.connect_all(servers))
-
-        assert result.is_ok
-        assert downstream.get_tool_server("ping").value == "ok"
-        snapshot = downstream.get_downstream_startup_snapshot().value
-        assert snapshot is not None
-        assert snapshot.degraded_reason == "provider_initialize_timeout:hung"
-    finally:
-        cleanup = asyncio.run(downstream.disconnect_all())
-        assert cleanup.is_ok
-
-
-def test_connect_all_times_out_hanging_tools_list_and_publishes_other_stdio(
-    monkeypatch: Any,
-) -> None:
-    """A real stdio provider stuck in tools/list must not block other providers."""
-
-    fixture_dir = Path(__file__).resolve().parents[1] / "fixtures"
-    monkeypatch.setattr(downstream, "PROVIDER_TOOLS_LIST_TIMEOUT_SECONDS", 0.2)
-    servers = {
-        "ok": ServerConfig(
-            name="ok",
-            command=sys.executable,
-            args=[str(fixture_dir / "fastmcp_stdio_server.py")],
-        ),
-        "hung": ServerConfig(
-            name="hung",
-            command=sys.executable,
-            args=[str(fixture_dir / "mcp_tools_list_hang_server.py")],
-        ),
-    }
-
-    try:
-        result = asyncio.run(downstream.connect_all(servers))
-
-        assert result.is_ok
-        assert downstream.get_tool_server("ping").value == "ok"
-        snapshot = downstream.get_downstream_startup_snapshot().value
-        assert snapshot is not None
-        assert snapshot.degraded_reason == "provider_tools_list_timeout:hung"
-    finally:
-        cleanup = asyncio.run(downstream.disconnect_all())
-        assert cleanup.is_ok
+    asyncio.run(run())
 
 
-def test_connect_all_enumerates_mocked_session(monkeypatch: Any) -> None:
-    """connect_all can populate registry from a mocked MCP session path."""
-
-    class FakeSession:
-        async def list_tools(
-            self, cursor: str | None = None, *, params: Any = None
-        ) -> ListToolsResult:
-            del cursor
-            del params
-            return ListToolsResult(
-                tools=[
-                    Tool(name="mock_tool", inputSchema={"type": "object"}),
-                ],
-                nextCursor=None,
-            )
-
-        async def initialize(self) -> None:
-            return None
-
-    class FakeStack:
-        def __init__(self) -> None:
-            self.closed = False
-
-        async def aclose(self) -> None:
-            self.closed = True
-
-    fake_stack = FakeStack()
-
-    async def _fake_open_client_for_server(
-        server_name: str,
-        server_config: ServerConfig,
-        message_handler: Any | None = None,
-    ) -> Result[downstream._ClientHandle, str]:
-        del server_name
-        del server_config
-        del message_handler
-        return Result(
-            value=downstream._ClientHandle(session=FakeSession(), stack=fake_stack)
-        )  # type: ignore[arg-type]  # test fakes
-
+@pytest.mark.parametrize("phase,timeout", [("initialize", 2.0), ("tools_list", 0.2)])
+def test_timeout_isolates_hung_provider_and_keeps_healthy_stdio(
+    phase, timeout, monkeypatch
+):
     monkeypatch.setattr(
-        downstream,
-        "_open_client_for_server",
-        _fake_open_client_for_server,
+        downstream_startup, f"PROVIDER_{phase.upper()}_TIMEOUT_SECONDS", timeout
+    )
+    hung = ServerConfig(
+        name="hung",
+        command=sys.executable,
+        args=[str(FIXTURES / f"mcp_{phase}_hang_server.py")],
     )
 
-    servers = {
-        "mocked": ServerConfig(
-            name="mocked",
-            command="unused-command-for-mock",
-        )
-    }
+    async def run():
+        try:
+            assert (await pool.connect_all({"local": local(), "hung": hung})).is_ok
+            snapshot = pool.get_downstream_startup_snapshot()
+            assert snapshot.degraded_reason == f"provider_{phase}_timeout:hung"
+            assert snapshot.attempted_servers == ("hung", "local")
+            assert snapshot.successful_servers == ("local",)
+            assert pool.get_tool_server("ping") == "local"
+            assert (await pool.call_tool("local", "ping", {})).value["content"][0][
+                "text"
+            ] == "pong"
+        finally:
+            await pool.disconnect_all()
 
-    result = asyncio.run(downstream.connect_all(servers))
-    assert result.is_ok
-    assert downstream.get_tool_server("mock_tool").value == "mocked"
-
-    cleanup = asyncio.run(downstream.disconnect_all())
-    assert cleanup.is_ok
-    assert fake_stack.closed is True
-    assert downstream._clients == {}
-    assert downstream.get_all_tools().value == {}
+    asyncio.run(run())
 
 
-def test_connect_all_opens_downstreams_in_parallel(monkeypatch: Any) -> None:
-    """connect_all should overlap downstream startup instead of serializing it."""
+def test_equal_progress_tokens_cancel_only_one_request_then_reuse_session(tmp_path):
+    effects = tmp_path / "effects"
+    config = local(TELA_TEST_EFFECT_FILE=str(effects))
 
-    class FakeSession:
-        async def list_tools(
-            self, cursor: str | None = None, *, params: Any = None
-        ) -> ListToolsResult:
-            del cursor
-            del params
-            return ListToolsResult(
-                tools=[Tool(name="shared_tool", inputSchema={})],
-                nextCursor=None,
-            )
+    async def run():
+        try:
+            assert (await pool.connect_all({"local": config})).is_ok
+            original = pool.get_registry().get_tool("effect")
+            progress = {"a": [], "b": []}
+            seen = {key: asyncio.Event() for key in progress}
+            meta = {"progressToken": 0}
 
-    class FakeStack:
-        async def aclose(self) -> None:
-            return None
+            async def invoke(epoch):
+                async def report(value, total, message):
+                    progress[epoch].append((value, total, message))
+                    seen[epoch].set()
+                    if epoch == "a":
+                        # A blocked sink must not stall the shared SDK receive loop.
+                        await asyncio.Event().wait()
 
-    inflight = 0
-    max_inflight = 0
-    lock = asyncio.Lock()
-
-    async def _fake_open_client_for_server(
-        server_name: str,
-        server_config: ServerConfig,
-        message_handler: Any | None = None,
-    ) -> Result[downstream._ClientHandle, str]:
-        del server_config
-        del message_handler
-        nonlocal inflight, max_inflight
-
-        class _ServerSession(FakeSession):
-            async def list_tools(
-                self, cursor: str | None = None, *, params: Any = None
-            ) -> ListToolsResult:
-                del cursor
-                del params
-                return ListToolsResult(
-                    tools=[Tool(name=f"tool_{server_name}", inputSchema={})],
-                    nextCursor=None,
+                return await pool.call_tool(
+                    "local",
+                    "effect",
+                    {"value": f"hold-{epoch}"},
+                    meta,
+                    discovered=original,
+                    progress_callback=report,
                 )
 
-        async with lock:
-            inflight += 1
-            max_inflight = max(max_inflight, inflight)
-        await asyncio.sleep(0.05)
-        async with lock:
-            inflight -= 1
-        return Result(
-            value=downstream._ClientHandle(session=_ServerSession(), stack=FakeStack())
-        )  # type: ignore[arg-type]  # test fakes
-
-    monkeypatch.setattr(
-        downstream,
-        "_open_client_for_server",
-        _fake_open_client_for_server,
-    )
-
-    servers = {
-        "a": ServerConfig(name="a", command="cmd-a"),
-        "b": ServerConfig(name="b", command="cmd-b"),
-        "c": ServerConfig(name="c", command="cmd-c"),
-    }
-
-    result = asyncio.run(downstream.connect_all(servers))
-    assert result.is_ok
-    assert max_inflight >= 2
-
-    cleanup = asyncio.run(downstream.disconnect_all())
-    assert cleanup.is_ok
-
-
-def test_connect_all_closes_successful_handles_when_parallel_peer_fails(
-    monkeypatch: Any,
-) -> None:
-    """Parallel startup failure must clean up handles opened by other servers."""
-
-    class FakeSession:
-        def __init__(self, *, fail: bool = False) -> None:
-            self.fail = fail
-
-        async def list_tools(
-            self, cursor: str | None = None, *, params: Any = None
-        ) -> ListToolsResult:
-            del cursor
-            del params
-            if self.fail:
-                raise RuntimeError("boom")
-            return ListToolsResult(
-                tools=[Tool(name="ok_tool", inputSchema={})],
-                nextCursor=None,
-            )
-
-    class FakeStack:
-        def __init__(self) -> None:
-            self.closed = False
-
-        async def aclose(self) -> None:
-            self.closed = True
-
-    stacks: dict[str, FakeStack] = {}
-
-    async def _fake_open_client_for_server(
-        server_name: str,
-        server_config: ServerConfig,
-        message_handler: Any | None = None,
-    ) -> Result[downstream._ClientHandle, str]:
-        del server_config
-        del message_handler
-        stack = FakeStack()
-        stacks[server_name] = stack
-        return Result(
-            value=downstream._ClientHandle(
-                session=FakeSession(fail=(server_name == "bad")),
-                stack=stack,
-            )
-        )  # type: ignore[arg-type]  # test fakes
-
-    monkeypatch.setattr(
-        downstream,
-        "_open_client_for_server",
-        _fake_open_client_for_server,
-    )
-
-    servers = {
-        "good": ServerConfig(name="good", command="cmd-good"),
-        "bad": ServerConfig(name="bad", command="cmd-bad"),
-    }
-
-    result = asyncio.run(downstream.connect_all(servers))
-    assert result.is_ok
-    assert stacks["good"].closed is False
-    assert stacks["bad"].closed is True
-    assert set(downstream._clients) == {"good"}
-    assert downstream.get_tool_server("ok_tool").value == "good"
-    snapshot = downstream.get_downstream_startup_snapshot().value
-    assert snapshot is not None
-    assert snapshot.degraded_reason == "provider_tools_list_failed:bad"
-
-    cleanup = asyncio.run(downstream.disconnect_all())
-    assert cleanup.is_ok
-    assert stacks["good"].closed is True
-
-
-def test_connect_all_uses_sse_transport_when_url_set(monkeypatch: Any) -> None:
-    """connect_all selects SSE transport for url-based server configs."""
-
-    class FakeSession:
-        async def list_tools(
-            self, cursor: str | None = None, *, params: Any = None
-        ) -> ListToolsResult:
-            del cursor
-            del params
-            return ListToolsResult(
-                tools=[Tool(name="sse_tool", inputSchema={"type": "object"})],
-                nextCursor=None,
-            )
-
-        async def initialize(self) -> None:
-            return None
-
-    class FakeStack:
-        async def aclose(self) -> None:
-            return None
-
-    async def _fake_open_client_for_sse(
-        server_name: str,
-        server_config: ServerConfig,
-        message_handler: Any | None = None,
-    ) -> Result[downstream._ClientHandle, str]:
-        # Verify SSE transport path selected by URL
-        assert server_name == "remote"
-        assert server_config.url == "http://localhost:8765/sse"
-        del message_handler
-        return Result(
-            value=downstream._ClientHandle(session=FakeSession(), stack=FakeStack())
-        )  # type: ignore[arg-type]  # test fakes
-
-    monkeypatch.setattr(
-        downstream, "_open_client_for_server", _fake_open_client_for_sse
-    )
-
-    result = asyncio.run(
-        downstream.connect_all(
-            {
-                "remote": ServerConfig(
-                    name="remote",
-                    url="http://localhost:8765/sse",
+            async with asyncio.timeout(5):
+                a, b = (asyncio.create_task(invoke(key)) for key in progress)
+                await asyncio.gather(*(event.wait() for event in seen.values()))
+                a.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await a
+                release = await pool.call_tool(
+                    "local", "release", {"after_cancel": True}
                 )
+                assert release.is_ok and (await b).value["structuredContent"] == {
+                    "result": "hold-b"
+                }
+            assert meta == {"progressToken": 0}
+            assert progress == {
+                "a": [(1, 2, "hold-a")],
+                "b": [(1, 2, "hold-b"), (2, 2, "hold-b")],
             }
-        )
-    )
-    assert result.is_ok
-    assert downstream.get_tool_server("sse_tool").value == "remote"
-
-    cleanup = asyncio.run(downstream.disconnect_all())
-    assert cleanup.is_ok
-
-
-def test_open_streamable_http_client_propagates_headers(monkeypatch: Any) -> None:
-    """RH-5: Streamable HTTP forwards configured headers via SDK client path."""
-    passed_headers: dict[str, str] | None = None
-    constructed_headers: dict[str, str] | None = None
-
-    class FakeHttpClient:
-        def __init__(self, *, headers: dict[str, str]) -> None:
-            nonlocal constructed_headers
-            constructed_headers = headers
-            self.headers = headers
-
-        async def __aenter__(self) -> "FakeHttpClient":
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            del args
-
-    def fake_streamable_http_client(
-        url: str,
-        *,
-        http_client: Any | None = None,
-        terminate_on_close: bool = True,
-    ) -> Any:
-        nonlocal passed_headers
-        del url
-        del terminate_on_close
-        if http_client is not None:
-            passed_headers = http_client.headers
-        import contextlib
-
-        @contextlib.asynccontextmanager
-        async def fake_cm():
-            yield None, None, None
-
-        return fake_cm()
-
-    import tela.shell.downstream_clients as clients_module
-
-    monkeypatch.setattr(clients_module.httpx, "AsyncClient", FakeHttpClient)
-    monkeypatch.setattr(
-        clients_module, "streamable_http_client", fake_streamable_http_client
-    )
-
-    server_config = ServerConfig(
-        name="remote",
-        url="http://x",
-        headers={"Custom": "Test", "Authorization": "Bearer token"},
-    )
-
-    class FakeSession:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            del args
-            del kwargs
-
-        async def __aenter__(self) -> "FakeSession":
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            del args
-
-        async def initialize(self) -> Any:
-            import collections
-
-            InitResult = collections.namedtuple("InitResult", ["instructions"])
-            return InitResult(instructions=None)
-
-    monkeypatch.setattr(clients_module, "ClientSession", FakeSession)
-
-    result = asyncio.run(
-        clients_module._open_streamable_http_client("remote", server_config)
-    )
-    assert result.is_ok
-    assert constructed_headers == server_config.headers
-    assert passed_headers == server_config.headers
-
-
-def test_open_sse_client_propagates_headers(monkeypatch: Any) -> None:
-    """RH-5: SSE forwards configured headers to the SDK transport."""
-    passed_headers: dict[str, str] | None = None
-
-    def fake_sse_client(url: str, headers: dict[str, str] | None = None) -> Any:
-        nonlocal passed_headers
-        del url
-        passed_headers = headers
-        import contextlib
-
-        @contextlib.asynccontextmanager
-        async def fake_cm():
-            yield None, None
-
-        return fake_cm()
-
-    import tela.shell.downstream_clients as clients_module
-
-    monkeypatch.setattr(clients_module, "sse_client", fake_sse_client)
-
-    server_config = ServerConfig(
-        name="remote",
-        url="http://x",
-        transport="sse",
-        headers={"X-Test": "Sse"},
-    )
-
-    class FakeSession:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            del args
-            del kwargs
-
-        async def __aenter__(self) -> "FakeSession":
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            del args
-
-        async def initialize(self) -> Any:
-            import collections
-
-            InitResult = collections.namedtuple("InitResult", ["instructions"])
-            return InitResult(instructions=None)
-
-    monkeypatch.setattr(clients_module, "ClientSession", FakeSession)
-
-    result = asyncio.run(clients_module._open_sse_client("remote", server_config))
-    assert result.is_ok
-    assert passed_headers == server_config.headers
-
-
-def test_open_streamable_http_client_omits_empty_headers(monkeypatch: Any) -> None:
-    """RH-5: Empty Streamable HTTP headers preserve the existing SDK call shape."""
-    passed_http_client: Any | None = "not-called"
-
-    def fake_streamable_http_client(
-        url: str,
-        *,
-        http_client: Any | None = None,
-        terminate_on_close: bool = True,
-    ) -> Any:
-        nonlocal passed_http_client
-        del url
-        del terminate_on_close
-        passed_http_client = http_client
-        import contextlib
-
-        @contextlib.asynccontextmanager
-        async def fake_cm():
-            yield None, None, None
-
-        return fake_cm()
-
-    import tela.shell.downstream_clients as clients_module
-
-    monkeypatch.setattr(
-        clients_module, "streamable_http_client", fake_streamable_http_client
-    )
-
-    class FakeSession:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            del args
-            del kwargs
-
-        async def __aenter__(self) -> "FakeSession":
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            del args
-
-        async def initialize(self) -> Any:
-            import collections
-
-            InitResult = collections.namedtuple("InitResult", ["instructions"])
-            return InitResult(instructions=None)
-
-    monkeypatch.setattr(clients_module, "ClientSession", FakeSession)
-
-    result = asyncio.run(
-        clients_module._open_streamable_http_client(
-            "remote", ServerConfig(name="remote", url="http://x")
-        )
-    )
-    assert result.is_ok
-    assert passed_http_client is None
-
-
-def test_open_sse_client_omits_empty_headers(monkeypatch: Any) -> None:
-    """RH-5: Empty SSE headers preserve the existing SDK call shape."""
-    passed_headers: dict[str, str] | None | str = "not-called"
-
-    def fake_sse_client(url: str, headers: dict[str, str] | None = None) -> Any:
-        nonlocal passed_headers
-        del url
-        passed_headers = headers
-        import contextlib
-
-        @contextlib.asynccontextmanager
-        async def fake_cm():
-            yield None, None
-
-        return fake_cm()
-
-    import tela.shell.downstream_clients as clients_module
-
-    monkeypatch.setattr(clients_module, "sse_client", fake_sse_client)
-
-    class FakeSession:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            del args
-            del kwargs
-
-        async def __aenter__(self) -> "FakeSession":
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            del args
-
-        async def initialize(self) -> Any:
-            import collections
-
-            InitResult = collections.namedtuple("InitResult", ["instructions"])
-            return InitResult(instructions=None)
-
-    monkeypatch.setattr(clients_module, "ClientSession", FakeSession)
-
-    result = asyncio.run(
-        clients_module._open_sse_client(
-            "remote", ServerConfig(name="remote", url="http://x", transport="sse")
-        )
-    )
-    assert result.is_ok
-    assert passed_headers is None
-
-
-def test_open_streamable_http_client_redacts_header_values_from_errors(
-    monkeypatch: Any,
-) -> None:
-    """RH-5: Streamable HTTP errors must not serialize configured header values."""
-
-    def fake_streamable_http_client(
-        url: str,
-        *,
-        http_client: Any | None = None,
-        terminate_on_close: bool = True,
-    ) -> Any:
-        del url
-        del http_client
-        del terminate_on_close
-        import contextlib
-
-        @contextlib.asynccontextmanager
-        async def fake_cm():
-            raise RuntimeError("connect failed with Bearer secret-token")
-            yield None, None, None
-
-        return fake_cm()
-
-    import tela.shell.downstream_clients as clients_module
-
-    monkeypatch.setattr(
-        clients_module, "streamable_http_client", fake_streamable_http_client
-    )
-
-    result = asyncio.run(
-        clients_module._open_streamable_http_client(
-            "remote",
-            ServerConfig(
-                name="remote",
-                url="http://x",
-                headers={"Authorization": "Bearer secret-token"},
-            ),
-        )
-    )
-    assert result.is_err
-    assert result.error is not None
-    assert "Bearer secret-token" not in result.error
-    assert "[redacted]" in result.error
-
-
-def test_open_sse_client_redacts_header_values_from_errors(monkeypatch: Any) -> None:
-    """RH-5: SSE errors must not serialize configured header values."""
-
-    def fake_sse_client(url: str, headers: dict[str, str] | None = None) -> Any:
-        del url
-        del headers
-        import contextlib
-
-        @contextlib.asynccontextmanager
-        async def fake_cm():
-            raise RuntimeError("connect failed with sse-secret")
-            yield None, None
-
-        return fake_cm()
-
-    import tela.shell.downstream_clients as clients_module
-
-    monkeypatch.setattr(clients_module, "sse_client", fake_sse_client)
-
-    result = asyncio.run(
-        clients_module._open_sse_client(
-            "remote",
-            ServerConfig(
-                name="remote",
-                url="http://x",
-                transport="sse",
-                headers={"X-Secret": "sse-secret"},
-            ),
-        )
-    )
-    assert result.is_err
-    assert result.error is not None
-    assert "sse-secret" not in result.error
-    assert "[redacted]" in result.error
-
-
-def test_call_tool_returns_real_downstream_result() -> None:
-    """call_tool forwards to connected downstream session and returns payload."""
-
-    server_script = (
-        Path(__file__).resolve().parents[1] / "fixtures" / "fastmcp_stdio_server.py"
-    )
-    servers = {
-        "local_stdio": ServerConfig(
-            name="local_stdio",
-            command=sys.executable,
-            args=[str(server_script)],
-        )
-    }
-
-    async def _run() -> None:
-        connect_result = await downstream.connect_all(servers)
-        assert connect_result.is_ok
-
-        call_result = await downstream.call_tool(
-            "local_stdio",
-            "echo",
-            {"value": "hello"},
-        )
-        assert call_result.is_ok
-        assert call_result.value is not None
-        content = call_result.value.get("content")
-        assert isinstance(content, list)
-        assert len(content) > 0
-        first_content = content[0]
-        assert isinstance(first_content, dict)
-        assert first_content.get("type") == "text"
-        assert first_content.get("text") == "hello"
-
-        cleanup = await downstream.disconnect_all()
-        assert cleanup.is_ok
-
-    asyncio.run(_run())
-
-
-def test_re_enumerate_updates_tool_list_from_session(monkeypatch: Any) -> None:
-    """re_enumerate re-lists tools from connected downstream session."""
-
-    class FakeSession:
-        def __init__(self) -> None:
-            self.enumeration = 0
-
-        async def list_tools(
-            self, cursor: str | None = None, *, params: Any = None
-        ) -> ListToolsResult:
-            del cursor
-            del params
-            if self.enumeration == 0:
-                tools = [Tool(name="initial_tool", inputSchema={"type": "object"})]
-            else:
-                tools = [
-                    Tool(name="initial_tool", inputSchema={"type": "object"}),
-                    Tool(name="new_tool", inputSchema={"type": "object"}),
-                ]
-            self.enumeration += 1
-            return ListToolsResult(tools=tools, nextCursor=None)
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, Any] | None = None,
-            read_timeout_seconds: Any = None,
-            progress_callback: Any = None,
-            *,
-            meta: dict[str, Any] | None = None,
-        ) -> Any:
-            del name
-            del arguments
-            del read_timeout_seconds
-            del progress_callback
-            del meta
-            raise AssertionError("call_tool not expected in re_enumerate test")
-
-    class FakeStack:
-        async def aclose(self) -> None:
-            return None
-
-    fake_session = FakeSession()
-
-    async def _fake_open_client_for_server(
-        server_name: str,
-        server_config: ServerConfig,
-        message_handler: Any | None = None,
-    ) -> Result[downstream._ClientHandle, str]:
-        del server_name
-        del server_config
-        del message_handler
-        return Result(
-            value=downstream._ClientHandle(session=fake_session, stack=FakeStack())
-        )  # type: ignore[arg-type]  # test fakes
-
-    monkeypatch.setattr(
-        downstream,
-        "_open_client_for_server",
-        _fake_open_client_for_server,
-    )
-
-    servers = {"mocked": ServerConfig(name="mocked", command="unused-command")}
-    connect_result = asyncio.run(downstream.connect_all(servers))
-    assert connect_result.is_ok
-    assert downstream.get_tool_server("initial_tool").value == "mocked"
-    assert downstream.get_tool_server("new_tool").value is None
-
-    previous_config = get_runtime_config().value
-    set_runtime_config(TelaConfig(servers=servers))
-    try:
-        re_enum_result = asyncio.run(downstream.re_enumerate("mocked"))
-        assert re_enum_result.is_ok
-        assert re_enum_result.value is not None
-        tool_names = sorted(tool.name for tool in re_enum_result.value)
-        assert tool_names == ["initial_tool", "new_tool"]
-
-        assert downstream.get_tool_server("initial_tool").value == "mocked"
-        assert downstream.get_tool_server("new_tool").value == "mocked"
-    finally:
-        set_runtime_config(previous_config)
-
-    cleanup = asyncio.run(downstream.disconnect_all())
-    assert cleanup.is_ok
-
-
-def test_message_handler_routes_tools_changed_notification(monkeypatch: Any) -> None:
-    """Downstream notifications/tools/list_changed triggers reload on_tools_changed."""
-    from tela.shell.result import Result
-
-    observed: dict[str, Any] = {}
-
-    class FakeSession:
-        async def list_tools(
-            self, cursor: str | None = None, *, params: Any = None
-        ) -> ListToolsResult:
-            del cursor
-            del params
-            return ListToolsResult(
-                tools=[
-                    Tool(name="t1", inputSchema={"type": "object"}),
-                    Tool(name="t2", inputSchema={"type": "object"}),
-                ],
-                nextCursor=None,
+            assert sorted(effects.read_text().splitlines()) == [
+                "cancelled:hold-a",
+                "hold-a",
+                "hold-b",
+            ]
+            assert verify_tool_binding(original, pool.get_registry().get_tool("effect"))
+            assert (await pool.call_tool("local", "ping", {})).is_ok
+        finally:
+            await pool.disconnect_all()
+
+    asyncio.run(run())
+
+
+def test_real_receive_loop_remains_live_while_enumerating(tmp_path):
+    async def run():
+        changed = asyncio.Event()
+
+        async def notify():
+            changed.set()
+
+        pool.set_change_callback(notify)
+        try:
+            config = local(TELA_TEST_EFFECT_FILE=str(tmp_path / "effects"))
+            assert (await pool.connect_all({"local": config})).is_ok
+            original = pool.get_registry().get_tool("effect")
+            async with asyncio.timeout(3):
+                result = await pool.call_tool("local", "effect", {"value": "changed"})
+                assert result.value["structuredContent"] == {"result": "changed"}
+                await changed.wait()
+            assert verify_tool_binding(original, pool.get_registry().get_tool("effect"))
+        finally:
+            pool.set_change_callback(None)
+            await pool.disconnect_all()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", [None, "http", "sse"])
+@pytest.mark.parametrize(
+    "headers", [{}, {"Authorization": "Bearer test-secret", "X-Extra": "value"}]
+)
+def test_remote_sdk_transport_headers_selection_and_task_owned_exit(
+    transport, headers, monkeypatch
+):
+    observations = []
+    auth = httpx.BasicAuth("alice", "test")
+    timeout = httpx.Timeout(2.0, read=10.0)
+    server = Server("remote")
+
+    @server.list_tools()
+    async def tools():
+        return [Tool(name="fetch", inputSchema={})]
+
+    @asynccontextmanager
+    async def endpoint(url, **options):
+        owner = asyncio.current_task()
+        if transport == "sse":
+            assert options["headers"] == (headers or None)
+            assert options["timeout"] == 30.0
+            client = options["httpx_client_factory"](
+                headers=options["headers"], timeout=timeout, auth=auth
             )
-
-    class FakeStack:
-        async def aclose(self) -> None:
-            return None
-
-    async def _fake_on_tools_changed(
-        server_name: str,
-        server_config: ServerConfig,
-        new_tool_list: list[dict],
-    ) -> Result[None, str]:
-        observed["server_name"] = server_name
-        observed["server_config"] = server_config
-        observed["new_tool_list"] = new_tool_list
-        return Result(value=None)
-
-    monkeypatch.setattr("tela.shell.reload.on_tools_changed", _fake_on_tools_changed)
-
-    server_config = ServerConfig(name="mocked", command="unused")
-    downstream._clients["mocked"] = downstream._ClientHandle(
-        session=FakeSession(),  # type: ignore[arg-type]  # test fakes
-        stack=FakeStack(),  # type: ignore[arg-type]  # test fakes
-    )
-    handler = downstream._build_downstream_message_handler("mocked", server_config)
-
-    try:
-        asyncio.run(
-            handler(
-                mcp_types.ServerNotification(
-                    root=mcp_types.ToolListChangedNotification(
-                        method="notifications/tools/list_changed"
-                    )
+        else:
+            client = options["http_client"]
+        observations.append((url, client))
+        async with create_client_server_memory_streams() as (
+            local_streams,
+            remote_streams,
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(
+                    server.run, *remote_streams, server.create_initialization_options()
                 )
-            )
-        )
-    finally:
-        downstream._clients.clear()
+                try:
+                    yield (
+                        local_streams
+                        if transport == "sse"
+                        else (*local_streams, lambda: None)
+                    )
+                finally:
+                    observations.append(asyncio.current_task() is owner)
+                    if transport == "sse":
+                        await client.aclose()
+                    tg.cancel_scope.cancel()
 
-    assert observed["server_name"] == "mocked"
-    assert observed["server_config"] == server_config
-    tool_names = sorted(tool["name"] for tool in observed["new_tool_list"])
-    assert tool_names == ["t1", "t2"]
-
-
-def test_message_handler_routes_reconnect_exception(monkeypatch: Any) -> None:
-    """Downstream exception path attempts reconnect and triggers reload reconnect."""
-    from tela.shell.result import Result
-
-    observed: dict[str, Any] = {}
-
-    class FakeSession:
-        async def list_tools(
-            self, cursor: str | None = None, *, params: Any = None
-        ) -> ListToolsResult:
-            del cursor
-            del params
-            return ListToolsResult(
-                tools=[Tool(name="after_reconnect", inputSchema={})],
-                nextCursor=None,
-            )
-
-    class FakeStack:
-        async def aclose(self) -> None:
-            return None
-
-    async def _fake_open_client_for_server(
-        server_name: str,
-        server_config: ServerConfig,
-        message_handler: Any | None = None,
-    ) -> Result[downstream._ClientHandle, str]:
-        del server_name
-        del server_config
-        del message_handler
-        return Result(
-            value=downstream._ClientHandle(session=FakeSession(), stack=FakeStack())
-        )  # type: ignore[arg-type]  # test fakes
-
-    async def _fake_on_server_reconnect(
-        server_name: str,
-        server_config: ServerConfig,
-        tool_list: list[dict],
-    ) -> Result[None, str]:
-        observed["server_name"] = server_name
-        observed["server_config"] = server_config
-        observed["tool_list"] = tool_list
-        return Result(value=None)
-
-    monkeypatch.setattr(
-        downstream,
-        "_open_client_for_server",
-        _fake_open_client_for_server,
-    )
-    monkeypatch.setattr(
-        "tela.shell.reload.on_server_reconnect",
-        _fake_on_server_reconnect,
+    name = "sse_client" if transport == "sse" else "streamable_http_client"
+    monkeypatch.setattr(downstream_clients, name, endpoint)
+    config = ServerConfig(
+        name="remote",
+        url="https://example.invalid/mcp",
+        transport=transport,
+        headers=headers,
     )
 
-    server_config = ServerConfig(name="mocked", command="unused")
-    # Set up runtime config so reconnect handler can resolve server config
-    old_runtime = get_runtime_config()
-    set_runtime_config(TelaConfig(servers={"mocked": server_config}))
-    handler = downstream._build_downstream_message_handler("mocked", server_config)
+    async def run():
+        try:
+            assert (await pool.connect_all({"remote": config})).is_ok
+            assert pool.get_tool_server("fetch") == "remote"
+        finally:
+            await asyncio.create_task(pool.disconnect_all())
 
-    try:
-        asyncio.run(handler(RuntimeError("downstream receive loop dropped")))
-    finally:
-        set_runtime_config(old_runtime.value if old_runtime.is_ok else None)
-        downstream._clients.clear()
+    asyncio.run(run())
+    (url, client), same_owner = observations
+    assert url == config.url and same_owner
+    assert client.is_closed and client.follow_redirects
+    assert all(client.headers[key] == value for key, value in headers.items())
+    if transport == "sse":
+        assert client.timeout == timeout and client.auth is auth
+    else:
+        assert client.timeout == httpx.Timeout(30.0, read=300.0)
 
-    assert observed["server_name"] == "mocked"
-    assert observed["server_config"] == server_config
-    assert observed["tool_list"][0]["name"] == "after_reconnect"
+
+@pytest.mark.parametrize("mode", ["http", "sse"])
+def test_remote_failure_diagnostics_exclude_header_values(
+    mode, tmp_path, monkeypatch, caplog
+):
+    @asynccontextmanager
+    async def failing(*args, **kwargs):
+        raise RuntimeError("connect failed with Bearer test-secret")
+        yield
+
+    monkeypatch.setattr(
+        downstream_clients,
+        "sse_client" if mode == "sse" else "streamable_http_client",
+        failing,
+    )
+    config = ServerConfig(
+        name="remote",
+        transport=mode,
+        url="https://example.invalid/mcp",
+        headers={"Authorization": "Bearer test-secret"},
+    )
+
+    async def run():
+        try:
+            assert (await pool.connect_all({"remote": config})).is_ok
+            snapshot = pool.get_downstream_startup_snapshot()
+            assert snapshot.degraded_reason == "provider_initialize_failed:remote"
+            assert (
+                "test-secret"
+                not in str(snapshot)
+                + caplog.text
+                + (tmp_path / ".tela/runtime-events.jsonl").read_text()
+            )
+        finally:
+            await pool.disconnect_all()
+
+    asyncio.run(run())

@@ -7,6 +7,7 @@ consumed by gateway status surfaces.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from tela.shell.result import Result
 from tela.shell.downstream import get_all_tools, get_downstream_startup_snapshot
@@ -28,41 +29,34 @@ class LifecycleStatusFacts:
     total_tool_calls: int
     state: str
     degraded_reason: str | None
+    inventory: dict[str, ProviderObservation]
 
 
-# @shell_complexity: aggregates facts from runtime + downstream registry + reaper; branching proportional to status dimensions
-def get_lifecycle_status_facts() -> Result[LifecycleStatusFacts, str]:
-    """Return authoritative status facts from runtime snapshot + downstream state.
+ProviderObservation = Literal["available", "not_probed", "unavailable"]
 
-    Returns:
-        Result with lifecycle/readiness facts shared by status consumers.
-    """
 
-    snapshot_result = get_runtime_status_snapshot()
-    if snapshot_result.is_err:
-        return Result(error=snapshot_result.error)
-    assert snapshot_result.value is not None
-    snapshot = snapshot_result.value
-
-    all_tools_result = get_all_tools()
-    if all_tools_result.is_err:
-        return Result(error=all_tools_result.error)
-    assert all_tools_result.value is not None
-    connected_servers = tuple(all_tools_result.value.keys())
-
-    server_count = len(snapshot.config.servers) if snapshot.config else 0
-    profile_count = len(snapshot.config.profiles) if snapshot.config else 0
-    active_connections = len(snapshot.connections)
-    total_tool_calls = snapshot.total_tool_calls
-
-    startup_result = get_downstream_startup_snapshot()
-    if startup_result.is_err:
-        return Result(error=startup_result.error)
-    assert startup_result.value is not None
-    startup = startup_result.value
-
+def read_lifecycle_status_facts() -> LifecycleStatusFacts:
+    """Return authoritative status facts from runtime snapshot and live inventory."""
+    snapshot = get_runtime_status_snapshot()
     configured_servers = set(snapshot.config.servers) if snapshot.config else set()
-    attempted_servers = set(startup.attempted_servers)
+    connected_servers = tuple(sorted(configured_servers.intersection(get_all_tools())))
+    server_count = len(configured_servers)
+    profile_count = len(snapshot.config.profiles) if snapshot.config else 0
+    startup = get_downstream_startup_snapshot()
+    attempted_servers = set(startup.attempted_servers) - set(
+        startup.in_progress_servers
+    )
+    available = set(connected_servers)
+    inventory: dict[str, ProviderObservation] = {
+        name: (
+            "available"
+            if name in available
+            else "unavailable"
+            if name in attempted_servers
+            else "not_probed"
+        )
+        for name in sorted(configured_servers)
+    }
 
     if not snapshot.running:
         state = "warming"
@@ -96,15 +90,19 @@ def get_lifecycle_status_facts() -> Result[LifecycleStatusFacts, str]:
         state = "warming"
         degraded_reason = None
 
-    return Result(
-        value=LifecycleStatusFacts(
-            snapshot=snapshot,
-            server_count=server_count,
-            profile_count=profile_count,
-            connected_servers=connected_servers,
-            active_connections=active_connections,
-            total_tool_calls=total_tool_calls,
-            state=state,
-            degraded_reason=degraded_reason,
-        )
+    return LifecycleStatusFacts(
+        snapshot=snapshot,
+        server_count=server_count,
+        profile_count=profile_count,
+        connected_servers=connected_servers,
+        active_connections=len(snapshot.connections),
+        total_tool_calls=snapshot.total_tool_calls,
+        state=state,
+        degraded_reason=degraded_reason,
+        inventory=inventory,
     )
+
+
+def get_lifecycle_status_facts() -> Result[LifecycleStatusFacts, str]:
+    """Compatibility boundary for http_auth and the pre-cutover gateway."""
+    return Result(value=read_lifecycle_status_facts())

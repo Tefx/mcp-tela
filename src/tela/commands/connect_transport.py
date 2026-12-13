@@ -1,111 +1,132 @@
-"""Transport payload helpers for ``tela connect`` bridge forwarding."""
+"""MCP stdio framing and envelope inspection without rewriting requests."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+import io
 import json
+import os
+import select
+from threading import Event
+from typing import BinaryIO, TYPE_CHECKING
 
-from tela.shell.result import Result
-from tela.shell.upstream_utils import build_forwarded_meta
+if TYPE_CHECKING:
+    from _typeshed import WriteableBuffer
 
-
-# @shell_orchestration: bridge payload adaptation is transport glue at the stdio/HTTP boundary.
-# @shell_complexity: initialize payload rewrite branches on malformed/non-initialize JSON.
-def inject_bridge_connection_id(
-    payload: bytes, *, connection_id: str | None
-) -> Result[bytes, str]:
-    """Attach bridge connection identity to MCP initialize clientInfo."""
-    if connection_id is None:
-        return Result(value=payload)
-    try:
-        message = json.loads(payload)
-    except (TypeError, ValueError):
-        return Result(value=payload)
-    if not isinstance(message, dict) or message.get("method") != "initialize":
-        return Result(value=payload)
-    params = message.get("params")
-    if not isinstance(params, dict):
-        return Result(value=payload)
-    client_info = params.get("clientInfo")
-    if not isinstance(client_info, dict):
-        return Result(value=payload)
-    if client_info.get("tela_bridge_connection_id") == connection_id:
-        return Result(value=payload)
-    enriched_message = dict(message)
-    enriched_params = dict(params)
-    enriched_client_info = dict(client_info)
-    enriched_client_info["tela_bridge_connection_id"] = connection_id
-    enriched_params["clientInfo"] = enriched_client_info
-    enriched_message["params"] = enriched_params
-    return Result(value=json.dumps(enriched_message).encode("utf-8"))
+RequestId = int | str
 
 
-# @shell_complexity: tools/call payload rewrite branches on malformed/non-tools/call JSON and non-object _meta.
-def inject_bridge_caller_meta(payload: bytes) -> Result[bytes, str]:
-    """Attach bridge host context to tools/call protocol metadata.
-
-    Invalid or unrelated frames pass through byte-for-byte. Existing caller
-    context and all other protocol metadata retain their upstream values.
-
-    Examples:
-        >>> inject_bridge_caller_meta(b'not json').value
-        b'not json'
-        >>> payload = b'{"method":"tools/call","params":{"name":"echo"}}'
-        >>> result = inject_bridge_caller_meta(payload)
-        >>> "x-tela-caller" in json.loads(result.value)["params"]["_meta"]
-        True
-    """
-    try:
-        message = json.loads(payload)
-    except (TypeError, ValueError):
-        return Result(value=payload)
-    if not isinstance(message, dict) or message.get("method") != "tools/call":
-        return Result(value=payload)
-    params = message.get("params")
-    if not isinstance(params, dict):
-        return Result(value=payload)
-    existing_meta = params.get("_meta")
-    if existing_meta is not None and not isinstance(existing_meta, dict):
-        return Result(value=payload)
-    meta_result = build_forwarded_meta(existing_meta)
-    if meta_result.is_err:
-        return Result(error=meta_result.error)
-    enriched_params = dict(params)
-    enriched_params["_meta"] = meta_result.value
-    enriched_message = dict(message)
-    enriched_message["params"] = enriched_params
-    return Result(value=json.dumps(enriched_message).encode("utf-8"))
+@dataclass(frozen=True)
+class BridgeMessage:
+    payload: bytes
+    is_content_length_framed: bool
 
 
-def extract_response_messages(
-    *, content_type: str, response_body: bytes
-) -> Result[list[bytes], str]:
-    """Convert HTTP response body into one-or-more MCP stdio payloads."""
-    if response_body == b"":
-        return Result(value=[])
-    if "text/event-stream" in content_type.lower():
-        return parse_sse_payloads(response_body)
-    return Result(value=[response_body])
+class FramingError(ValueError):
+    pass
 
 
-# @shell_complexity: parser handles event boundaries and data line accumulation.
-def parse_sse_payloads(raw_body: bytes) -> Result[list[bytes], str]:
-    """Parse SSE body into MCP JSON payload bytes."""
-    text = raw_body.decode("utf-8", errors="replace")
-    payloads: list[bytes] = []
-    current_data: list[str] = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped == "":
-            if current_data:
-                payload = "\n".join(current_data)
-                if payload and payload != "[DONE]":
-                    payloads.append(payload.encode("utf-8"))
-                current_data.clear()
+def read_framed_message(stream: BinaryIO) -> BridgeMessage | None:
+    """Read Content-Length or newline framing, preserving the JSON payload."""
+    while line := stream.readline():
+        if not line.strip():
             continue
-        if stripped.startswith("data:"):
-            current_data.append(stripped[5:].lstrip())
-    if current_data:
-        payload = "\n".join(current_data)
-        if payload and payload != "[DONE]":
-            payloads.append(payload.encode("utf-8"))
-    return Result(value=payloads)
+        if not line.lower().startswith(b"content-length:"):
+            return BridgeMessage(line.rstrip(b"\r\n"), False)
+        length = line.partition(b":")[2].strip()
+        if not length.isdigit() or len(length) > 18 or int(length) == 0:
+            raise FramingError("invalid Content-Length header")
+        while True:
+            header = stream.readline()
+            if header in {b"\r\n", b"\n"}:
+                break
+            if not header or header.lower().startswith(b"content-length:"):
+                raise FramingError("incomplete or ambiguous MCP headers")
+        # Read incrementally so an incomplete frame never causes an allocation
+        # proportional to an untrusted Content-Length header alone.
+        remaining = int(length)
+        payload = bytearray()
+        while remaining:
+            block = stream.read(min(remaining, 64 * 1024))
+            if not block:
+                raise FramingError("EOF while reading MCP frame body")
+            remaining -= len(block)
+            payload.extend(block)
+        return BridgeMessage(bytes(payload), True)
+    return None
+
+
+def write_framed_message(
+    stream: BinaryIO, payload: bytes, *, framed: bool, should_stop: Callable[[], bool]
+) -> None:
+    if framed:
+        parts = (f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii"), payload)
+    else:
+        # Raw CR/LF cannot occur inside a valid JSON string. Replace only
+        # whitespace, without round-tripping tool values through Python types.
+        parts = (payload.replace(b"\r", b" ").replace(b"\n", b" "), b"\n")
+    try:
+        fd = stream.fileno()
+    except io.UnsupportedOperation:
+        for part in parts:
+            stream.write(part)
+        stream.flush()
+        return
+    for part in parts:
+        view = memoryview(part)
+        while view:
+            if should_stop():
+                raise InterruptedError("bridge stdout interrupted")
+            if select.select([], [fd], [], 0.05)[1]:
+                # One writer owns this fd; a pipe writable according to select
+                # accepts this many bytes without blocking.
+                view = view[os.write(fd, view[: select.PIPE_BUF]) :]
+
+
+class InterruptibleStdin(io.RawIOBase):
+    """Read a POSIX stdio fd without leaving a worker blocked on process exit."""
+
+    def __init__(self, fd: int, stop: Event) -> None:
+        super().__init__()
+        self._fd = fd
+        self._stop = stop
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: WriteableBuffer) -> int:
+        view = memoryview(buffer).cast("B")
+        while len(view) and not self._stop.is_set():
+            if select.select([self._fd], [], [], 0.05)[0]:
+                data = os.read(self._fd, len(view))
+                view[: len(data)] = data
+                return len(data)
+        return 0
+
+
+def rpc_object(payload: bytes) -> dict[str, object] | None:
+    try:
+        message = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return None
+    return message
+
+
+def request_id(value: object) -> RequestId | None:
+    if isinstance(value, str) or type(value) is int:
+        return value
+    return None
+
+
+def rpc_error(identity: RequestId | None, code: str, message: str) -> bytes:
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": identity,
+            "error": {"code": -32000, "message": message, "data": {"code": code}},
+        },
+        separators=(",", ":"),
+    ).encode()

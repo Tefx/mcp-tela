@@ -1,264 +1,253 @@
-"""Integration tests for BearerAuthMiddleware wired into the MCP app.
-
-Verifies that wrapping ``streamable_http_app()`` with ``BearerAuthMiddleware``
-enforces bearer-token auth on ``/mcp`` while allowing ``/health`` through.
-"""
+"""Exercise the production listener, grant middleware and public SDK over TCP."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+import os
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+import httpx
+from mcp import types
 
-from tela.shell.http_auth import BearerAuthMiddleware
+from tela import __version__
+from tela.core.models import (
+    AuditConfig,
+    CredentialRole,
+    Posture,
+    ProfileConfig,
+    ServerConfig,
+    TelaConfig,
+    VerifiedGrant,
+)
+from tela.shell import audit, gateway
+from tela.shell.credential_store import resolve_local_credential
+from tela.shell.gateway_runtime import get_runtime_connections_snapshot
+from tela.shell.http_auth import GrantVerifier
+from tela.shell.serve_runtime import (
+    install_signal_handlers,
+    launch_streamable_http_server,
+    remove_signal_handlers,
+    stop_http_server,
+)
 
 
-# ---------------------------------------------------------------------------
-# ASGI test helpers
-# ---------------------------------------------------------------------------
+class Authority:
+    def __init__(self, root: Path):
+        self.revoked: set[str] = set()
+        self.grants: dict[str, VerifiedGrant] = {}
+        self.verifier = GrantVerifier(
+            audience="gateway",
+            lookup=self.grants.get,
+            is_revoked=self.revoked.__contains__,
+        )
+        self.root = root
+        self.config = TelaConfig(
+            audit=AuditConfig(output=str(root / "audit.jsonl")),
+            profiles={
+                "dev": ProfileConfig(
+                    name="dev", capabilities={"storage": Posture.READ_WRITE}
+                ),
+                "empty": ProfileConfig(name="empty"),
+            },
+        )
+        self.add("data")
+        self.add("other")
+        self.add("operator", None)
+        self.add("limited", "empty")
 
-_EXPECTED_TOKEN = "test-secret-token-42"
+    def add(self, name: str, profile: str | None = "dev", seconds: float = 120) -> None:
+        path = self.root / name
+        path.write_text(f"opaque-{name}\n")
+        path.chmod(0o600)
+        digest = sha256(
+            resolve_local_credential(path).get_secret_value().encode()
+        ).hexdigest()
+        self.grants[digest] = VerifiedGrant(
+            grant_id=name,
+            grant_digest=digest,
+            subject="alice",
+            audience="gateway",
+            role=CredentialRole.DATA if profile else CredentialRole.OPERATOR,
+            profile_id=profile,
+            expires_at=datetime.now(UTC) + timedelta(seconds=seconds),
+        )
+
+    def provider(self) -> None:
+        fixture = Path(__file__).parents[1] / "fixtures/fastmcp_stdio_server.py"
+        self.config.servers["local"] = ServerConfig(
+            name="local",
+            command=sys.executable,
+            args=[str(fixture)],
+            family="storage",
+            default_posture=Posture.READ_ONLY,
+            tool_prefix="dev_",
+            env={
+                "TELA_TEST_EFFECT_FILE": str(self.root / "effects"),
+                "TELA_TEST_INSTRUCTIONS": "untrusted text",
+            },
+        )
+
+    @asynccontextmanager
+    async def serve(self, *, converge: bool = True) -> AsyncIterator[httpx.AsyncClient]:
+        audit.clear_audit_entries()
+        assert (await gateway.gateway_prepare_startup(self.config)).is_ok
+        try:
+            launched = await launch_streamable_http_server(
+                config=gateway.GatewayStartupConfig(
+                    documentation_grants=frozenset({"data", "limited"})
+                ),
+                verifier=self.verifier,
+            )
+            handle = launched.value
+            assert handle is not None, launched.error
+            install_signal_handlers(asyncio.Event())
+            try:
+                if converge:
+                    assert (await gateway.gateway_converge_startup()).is_ok
+                async with httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{handle.bound_port}", trust_env=False
+                ) as client:
+                    yield client
+            finally:
+                remove_signal_handlers()
+                await stop_http_server(handle)
+        finally:
+            await gateway.gateway_shutdown()
+        assert not get_runtime_connections_snapshot()
 
 
-def _make_scope(
-    path: str,
-    method: str = "GET",
-    headers: list[tuple[bytes, bytes]] | None = None,
-) -> dict[str, Any]:
-    """Build a minimal ASGI HTTP scope."""
-    return {
-        "type": "http",
-        "method": method,
-        "path": path,
-        "headers": headers or [],
+def headers(name: str = "data", sid: str | None = None) -> dict[str, str]:
+    result = {
+        "Authorization": f"Bearer opaque-{name}",
+        "Accept": "application/json, text/event-stream",
     }
+    if sid is not None:
+        result["Mcp-Session-Id"] = sid
+    return result
 
 
-def _bearer_header(token: str) -> list[tuple[bytes, bytes]]:
-    """Build ASGI headers list with an Authorization: Bearer header."""
-    return [(b"authorization", f"Bearer {token}".encode("latin-1"))]
+INIT = {
+    "jsonrpc": "2.0",
+    "method": "initialize",
+    "id": 1,
+    "params": {
+        "protocolVersion": types.LATEST_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "client", "version": "1", "profile_id": "dev"},
+    },
+}
 
 
-class _ResponseCollector:
-    """Collects ASGI response events for assertion."""
-
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    async def __call__(self, event: dict[str, Any]) -> None:
-        self.events.append(event)
-
-    @property
-    def status(self) -> int | None:
-        for e in self.events:
-            if e["type"] == "http.response.start":
-                return e["status"]
-        return None
-
-    @property
-    def body(self) -> bytes:
-        parts: list[bytes] = []
-        for e in self.events:
-            if e["type"] == "http.response.body":
-                parts.append(e.get("body", b""))
-        return b"".join(parts)
-
-    @property
-    def json_body(self) -> Any:
-        return json.loads(self.body)
-
-
-def _run(coro: Any) -> Any:
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
-
-
-def _build_wrapped_app() -> BearerAuthMiddleware:
-    """Create a FastMCP app wrapped with BearerAuthMiddleware."""
-    server = FastMCP("test-gateway")
-
-    # Register a minimal /health custom route to mirror production.
-    @server.custom_route("/health", methods=["GET"])
-    async def _health_route(_request: Any) -> Any:
-        from starlette.responses import JSONResponse
-
-        return JSONResponse(content={"status": "ok"})
-
-    raw_app = server.streamable_http_app()
-    return BearerAuthMiddleware(
-        raw_app,
-        get_expected_token=lambda: _EXPECTED_TOKEN,
+def payload(response: httpx.Response) -> dict:
+    response.raise_for_status()
+    return json.loads(
+        next(
+            line[6:] for line in response.text.splitlines() if line.startswith("data: ")
+        )
     )
 
 
-# ---------------------------------------------------------------------------
-# Integration tests
-# ---------------------------------------------------------------------------
-
-
-def test_post_mcp_without_bearer_token_returns_401() -> None:
-    """POST /mcp without bearer token must be rejected with 401."""
-    app = _build_wrapped_app()
-    send = _ResponseCollector()
-    scope = _make_scope("/mcp", method="POST")
-    _run(app(scope, None, send))  # type: ignore[arg-type]  # test fake: receive not used
-    assert send.status == 401
-    body = send.json_body
-    assert "error" in body
-    assert body["error"].startswith("AUTH_INVALID_TOKEN")
-
-
-def test_post_mcp_with_valid_bearer_token_not_401() -> None:
-    """POST /mcp with valid bearer token must NOT return 401.
-
-    The middleware lets the request through to the inner MCP app.  Because
-    the MCP session manager is not fully initialised in this lightweight
-    test, the inner app raises ``RuntimeError``.  That proves the
-    middleware itself did **not** reject the request -- i.e. no 401.
-    """
-    app = _build_wrapped_app()
-    send = _ResponseCollector()
-    scope = _make_scope(
+async def initialize(client: httpx.AsyncClient, name: str = "data") -> dict[str, str]:
+    response = await client.post("/mcp", headers=headers(name), json=INIT)
+    result = types.InitializeResult.model_validate(payload(response)["result"])
+    assert result.instructions is None
+    assert result.capabilities.tools and result.capabilities.tools.listChanged
+    assert result.capabilities.resources and result.capabilities.resources.listChanged
+    bound = headers(name, response.headers["mcp-session-id"])
+    acknowledged = await client.post(
         "/mcp",
-        method="POST",
-        headers=_bearer_header(_EXPECTED_TOKEN),
+        headers=bound,
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+    )
+    assert acknowledged.status_code == 202
+    return bound
+
+
+async def rpc(
+    client: httpx.AsyncClient,
+    bound: dict[str, str],
+    method: str,
+    params: dict | None = None,
+    request_id: int = 2,
+) -> dict:
+    return payload(
+        await client.post(
+            "/mcp",
+            headers=bound,
+            json={
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": params or {},
+            },
+        )
     )
 
-    async def _receive() -> dict[str, Any]:
-        return {"type": "http.disconnect"}
 
-    passed_through = False
-    try:
-        _run(app(scope, _receive, send))
-    except RuntimeError:
-        # Inner MCP app raised because session manager isn't running.
-        # This proves the middleware passed the request through.
-        passed_through = True
+def test_wire_authentication_and_operator_separation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    authority = Authority(tmp_path)
 
-    if not passed_through:
-        # If no exception, the middleware itself responded -- must not be 401.
-        assert send.status is not None
-        assert send.status != 401
-    else:
-        # The request reached the inner app -- middleware did not block it.
-        assert send.status is None or send.status != 401
+    async def run() -> None:
+        async with authority.serve() as client:
+            assert (await client.get("/health")).json() == {
+                "ok": True,
+                "version": __version__,
+                "pid": os.getpid(),
+            }
+            for bad in (
+                [],
+                [("authorization", "Bearer wrong")],
+                [("authorization", "Bearer\topaque-data")],
+                [("authorization", "Beareropaque-data")],
+                [("authorization", "Bearer opaque-data")] * 2,
+                [("authorization", "Bearer opaque-operator")],
+            ):
+                for method in ("POST", "GET", "DELETE"):
+                    rejected = await client.request(method, "/mcp", headers=bad)
+                    assert rejected.status_code == 401
+                    assert rejected.json()["error"].startswith("AUTH_INVALID_TOKEN")
+                    assert "opaque" not in rejected.text
+            assert not get_runtime_connections_snapshot()
+            for scheme in ("bearer", "BEARER"):
+                result = await client.post(
+                    "/mcp",
+                    json=INIT,
+                    headers={**headers(), "Authorization": f"{scheme} opaque-data"},
+                )
+                assert payload(result)["result"]["serverInfo"]["version"] == __version__
+            for route in (
+                "/status",
+                "/operator/probe",
+                "/operator/audit",
+                "/operator/clients",
+                "/operator/projection",
+            ):
+                assert (await client.get(route, headers=headers())).status_code == 401
+                result = await client.get(route, headers=headers("operator"))
+                assert result.status_code == 200, result.text
+                assert "opaque" not in result.text
+            for timeout in ("nan", "inf", "-1", "0", "bad"):
+                assert (
+                    await client.get(
+                        f"/operator/probe?timeout_seconds={timeout}",
+                        headers=headers("operator"),
+                    )
+                ).status_code == 400
+            assert (
+                await client.get(
+                    "/operator/probe?timeout_seconds=0.5", headers=headers("operator")
+                )
+            ).json()["active_connections"] == 2
+            for path in ("/connect", "/disconnect"):
+                assert (await client.post(path, headers=headers())).status_code == 401
 
-
-def test_get_health_without_token_returns_200() -> None:
-    """GET /health without any token must return 200."""
-    app = _build_wrapped_app()
-    send = _ResponseCollector()
-    scope = _make_scope("/health", method="GET")
-
-    async def _receive() -> dict[str, Any]:
-        return {"type": "http.disconnect"}
-
-    _run(app(scope, _receive, send))
-    assert send.status == 200
-
-
-def test_post_mcp_with_wrong_token_returns_401() -> None:
-    """POST /mcp with incorrect bearer token must be rejected with 401."""
-    app = _build_wrapped_app()
-    send = _ResponseCollector()
-    scope = _make_scope(
-        "/mcp",
-        method="POST",
-        headers=_bearer_header("wrong-token"),
-    )
-    _run(app(scope, None, send))  # type: ignore[arg-type]  # test fake: receive not used
-    assert send.status == 401
-
-
-# -- Invalid Bearer Format (RFC 7235 / RFC 6750 Negative Cases) ---------------
-
-
-def test_post_mcp_with_lowercase_bearer_returns_401() -> None:
-    """POST /mcp with lowercase 'bearer' scheme must be rejected with 401.
-
-    Ref: RFC 7235 Section 2.1 defines auth-scheme as case-insensitive.
-    Ref: RFC 6750 Section 2.1 specifies "Bearer" (titlecase).
-    The current implementation uses case-sensitive prefix matching ("Bearer ").
-    This test documents the rejection behavior at the wired integration level.
-    """
-    app = _build_wrapped_app()
-    send = _ResponseCollector()
-    scope = _make_scope(
-        "/mcp",
-        method="POST",
-        headers=[(b"authorization", b"bearer test-secret-token-42")],
-    )
-    _run(app(scope, None, send))  # type: ignore[arg-type]  # test fake: receive not used
-    assert send.status == 401
-    body = send.json_body
-    assert "error" in body
-    assert body["error"].startswith("AUTH_INVALID_TOKEN")
-
-
-def test_post_mcp_with_uppercase_bearer_returns_401() -> None:
-    """POST /mcp with uppercase 'BEARER' scheme must be rejected with 401.
-
-    Ref: RFC 7235 Section 2.1 defines auth-scheme as case-insensitive.
-    Ref: RFC 6750 Section 2.1 specifies "Bearer" (titlecase).
-    The current implementation uses case-sensitive prefix matching ("Bearer ").
-    This test documents the rejection behavior at the wired integration level.
-    """
-    app = _build_wrapped_app()
-    send = _ResponseCollector()
-    scope = _make_scope(
-        "/mcp",
-        method="POST",
-        headers=[(b"authorization", b"BEARER test-secret-token-42")],
-    )
-    _run(app(scope, None, send))  # type: ignore[arg-type]  # test fake: receive not used
-    assert send.status == 401
-    body = send.json_body
-    assert "error" in body
-    assert body["error"].startswith("AUTH_INVALID_TOKEN")
-
-
-def test_post_mcp_with_bearer_no_space_returns_401() -> None:
-    """POST /mcp with 'Bearersecret' (no space) must be rejected with 401.
-
-    Ref: RFC 6750 Section 2.1 requires exactly one space between scheme and token.
-    Malformed headers without the required space separator must be rejected.
-    """
-    app = _build_wrapped_app()
-    send = _ResponseCollector()
-    # No space between "Bearer" and token - invalid per RFC 6750
-    scope = _make_scope(
-        "/mcp",
-        method="POST",
-        headers=[(b"authorization", b"BearerXtest-secret-token-42")],
-    )
-    _run(app(scope, None, send))  # type: ignore[arg-type]  # test fake: receive not used
-    assert send.status == 401
-    body = send.json_body
-    assert "error" in body
-    assert body["error"].startswith("AUTH_INVALID_TOKEN")
-
-
-def test_post_mcp_with_bearer_tab_separator_returns_401() -> None:
-    """POST /mcp with tab between Bearer and token must be rejected with 401.
-
-    Ref: RFC 6750 Section 2.1 requires exactly one space: `Bearer <token>`.
-    A tab character between scheme and token is an invalid format.
-    """
-    app = _build_wrapped_app()
-    send = _ResponseCollector()
-    # Tab between "Bearer" and token - invalid format
-    scope = _make_scope(
-        "/mcp",
-        method="POST",
-        headers=[(b"authorization", b"Bearer\ttest-secret-token-42")],
-    )
-    _run(app(scope, None, send))  # type: ignore[arg-type]  # test fake: receive not used
-    assert send.status == 401
-    body = send.json_body
-    assert "error" in body
-    assert body["error"].startswith("AUTH_INVALID_TOKEN")
+    asyncio.run(run())

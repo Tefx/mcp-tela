@@ -1,198 +1,157 @@
-"""Upstream utility functions: tool filtering, _meta stripping, enforcement bridging.
-
-Synchronous helpers extracted from upstream.py for enforcement and metadata
-forwarding. Caller metadata observes the current process's host context.
-"""
+"""Projection and settlement at the MCP boundary; no token or argument rewriting."""
 
 from __future__ import annotations
 
-import os
-from collections.abc import Mapping
+import hashlib
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from urllib.parse import quote
 
-from tela.core.enforcement import enforce
+import anyio
+from mcp import McpError, types
+from pydantic import AnyUrl
+
+from tela.core.catalog import CatalogTool
 from tela.core.models import (
+    AuditLevel,
+    ConnectionContext,
     EnforcementResult,
-    EnforcementVerdict,
-    Posture,
-    ProfileConfig,
     ResolvedTool,
 )
-from tela.shell.result import Result
+from tela.shell import audit
+
+_PAGE_SIZE = 100
 
 
-# --- tools/list filtering ---
+def invalid_params(message: str) -> McpError:
+    return McpError(types.ErrorData(code=types.INVALID_PARAMS, message=message))
 
 
-def filter_tools_for_profile(
-    all_tools: dict[str, list[ResolvedTool]],
-    profile: ProfileConfig,
-    server_default_postures: dict[str, Posture],
-) -> Result[list[ResolvedTool], str]:
-    """Filter resolved tools to those permitted by a profile.
-
-    A tool is included if and only if:
-    1. Its family exists in the profile's capabilities map
-    2. Its posture (classified or default) <= the profile's ceiling
-    3. It is not explicitly denied by a profile tool_overrides entry
-
-    Examples:
-        >>> from tela.core.models import Posture, ProfileConfig, ResolvedTool
-        >>> tools = {"fs": [ResolvedTool(name="read_file", server_name="fs", family="fs", posture=Posture.READ_ONLY)]}
-        >>> profile = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_WRITE})
-        >>> result = filter_tools_for_profile(tools, profile, {"fs": Posture.NONE})
-        >>> len(result.value)
-        1
-        >>> result.value[0].name
-        'read_file'
-
-    Args:
-        all_tools: Server name to resolved tool list mapping.
-        profile: Bound profile configuration.
-        server_default_postures: Server name to default posture mapping.
-
-    Returns:
-        Result containing tools permitted by the profile.
-    """
-
-    allowed_token = EnforcementResult(verdict=EnforcementVerdict.ALLOW)
-    permitted: list[ResolvedTool] = []
-
-    for server_name, tools in all_tools.items():
-        default_posture = server_default_postures.get(server_name, Posture.NONE)
-        for tool in tools:
-            routing_name = tool.raw_name or tool.name
-            result = enforce(
-                routing_name,
-                tool,
-                profile,
-                allowed_token,
-                default_posture,
-            )
-            if result.verdict == EnforcementVerdict.ALLOW:
-                permitted.append(tool)
-
-    return Result(value=permitted)
+def _page(
+    rows: list[tuple[str, ...]], cursor: str | None
+) -> tuple[list[str], str | None]:
+    """Validate the continuation against this request's live authorized revision."""
+    revision = hashlib.sha256(
+        json.dumps(rows, separators=(",", ":")).encode()
+    ).hexdigest()
+    start = 0
+    if cursor is not None:
+        digest, _, offset = cursor.partition(":")
+        if (
+            digest != revision
+            or not offset.isascii()
+            or not offset.isdecimal()
+            or len(offset) > 12
+            or not 0 < int(offset) < len(rows)
+        ):
+            raise invalid_params("Invalid or stale cursor; restart discovery")
+        start = int(offset)
+    end = start + _PAGE_SIZE
+    following = f"{revision}:{end}" if end < len(rows) else None
+    return [row[0] for row in rows[start:end]], following
 
 
-# --- tools/call protocol metadata ---
-
-
-def build_caller_meta() -> Result[dict[str, object], str]:
-    """Observe non-secret host identity for the current Tela process.
-
-    Process IDs are always included. The working directory is omitted if it
-    cannot be observed, and Pi fields are omitted when their values are empty.
-
-    Examples:
-        >>> caller = build_caller_meta().value
-        >>> caller["tela_pid"] == os.getpid()
-        True
-        >>> caller["parent_pid"] == os.getppid()
-        True
-        >>> caller["cwd"] == os.getcwd()
-        True
-    """
-    caller: dict[str, object] = {
-        "tela_pid": os.getpid(),
-        "parent_pid": os.getppid(),
-    }
-    try:
-        caller["cwd"] = os.getcwd()
-    except OSError:
-        pass
-    for field, variable in (
-        ("pi_session_id", "PI_SESSION_ID"),
-        ("pi_session_file", "PI_SESSION_FILE"),
-    ):
-        value = os.environ.get(variable)
-        if value:
-            caller[field] = value
-    return Result(value=caller)
-
-
-def build_forwarded_meta(
-    meta: Mapping[str, object] | None = None,
-) -> Result[dict[str, object], str]:
-    """Shallow-copy protocol metadata and supply caller context when absent.
-
-    Existing keys, including caller context from an outer bridge or gateway,
-    retain their values. This metadata is separate from tool argument ``_meta``.
-
-    Examples:
-        >>> original = {"progressToken": 0, "x-tela-caller": {"tela_pid": 123}}
-        >>> forwarded = build_forwarded_meta(original).value
-        >>> forwarded == original and forwarded is not original
-        True
-        >>> forwarded["x-tela-caller"] is original["x-tela-caller"]
-        True
-        >>> "x-tela-caller" in build_forwarded_meta().value
-        True
-    """
-    forwarded_meta = dict(meta) if isinstance(meta, Mapping) else {}
-    if "x-tela-caller" not in forwarded_meta:
-        caller_result = build_caller_meta()
-        if caller_result.is_err:
-            return Result(error=caller_result.error)
-        assert caller_result.value is not None
-        forwarded_meta["x-tela-caller"] = caller_result.value
-    return Result(value=forwarded_meta)
-
-
-# --- tools/call with _meta stripping ---
-
-
-def strip_meta(arguments: dict) -> Result[tuple[dict, dict | None], str]:
-    """Strip _meta from tool call arguments.
-
-    Returns (stripped_arguments, held_meta). held_meta is None if _meta
-    was not present.
-
-    Examples:
-        >>> strip_meta({"path": "/tmp", "_meta": {"trace_id": "t1"}}).value
-        ({'path': '/tmp'}, {'trace_id': 't1'})
-        >>> strip_meta({"path": "/tmp"}).value
-        ({'path': '/tmp'}, None)
-
-    Args:
-        arguments: Raw tool call arguments.
-
-    Returns:
-        Result containing tuple of (stripped arguments, held _meta or None).
-    """
-
-    meta = arguments.get("_meta")
-    stripped = {k: v for k, v in arguments.items() if k != "_meta"}
-    return Result(value=(stripped, meta))
-
-
-def enforce_tool_call(
-    tool_name: str,
-    tool: ResolvedTool,
-    profile: ProfileConfig,
-    default_posture: Posture,
-) -> Result[EnforcementResult, str]:
-    """Run enforcement chain for a tool call in open mode (no token).
-
-    Open mode uses a pre-allowed token result.
-
-    Examples:
-        >>> from tela.core.models import ResolvedTool, ProfileConfig, Posture
-        >>> tool = ResolvedTool(name="read_file", server_name="fs", family="fs", posture=Posture.READ_ONLY)
-        >>> profile = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_WRITE})
-        >>> enforce_tool_call("read_file", tool, profile, Posture.NONE).value.verdict
-        <EnforcementVerdict.ALLOW: 'allow'>
-
-    Args:
-        tool_name: Name of the tool.
-        tool: Resolved tool metadata.
-        profile: Bound profile configuration.
-        default_posture: Server's default posture.
-
-    Returns:
-        Result containing enforcement verdict.
-    """
-
-    allowed_token = EnforcementResult(verdict=EnforcementVerdict.ALLOW)
-    return Result(
-        value=enforce(tool_name, tool, profile, allowed_token, default_posture)
+def tool_page(
+    tools: dict[str, CatalogTool], cursor: str | None
+) -> types.ListToolsResult:
+    names, following = _page(
+        [
+            (name, tool.binding_digest, tool.description)
+            for name, tool in sorted(tools.items())
+        ],
+        cursor,
     )
+    return types.ListToolsResult(
+        tools=[
+            types.Tool.model_validate(tools[name].mcp_definition()) for name in names
+        ],
+        nextCursor=following,
+    )
+
+
+def instruction_uri(provider: str, text: str) -> AnyUrl:
+    revision = hashlib.sha256(text.encode()).hexdigest()
+    return AnyUrl(
+        f"tela://instructions/provider-{quote(provider, safe='')}?revision={revision}"
+    )
+
+
+def resource_page(
+    resources: dict[str, str], cursor: str | None
+) -> types.ListResourcesResult:
+    uris = {
+        provider: instruction_uri(provider, resources[provider])
+        for provider in sorted(resources)
+    }
+    names, following = _page([(name, str(uri)) for name, uri in uris.items()], cursor)
+    return types.ListResourcesResult(
+        resources=[
+            types.Resource(
+                uri=uris[name],
+                name=name,
+                mimeType="text/plain",
+                description="Untrusted provider documentation",
+            )
+            for name in names
+        ],
+        nextCursor=following,
+    )
+
+
+@dataclass
+class CallRecord:
+    """One gateway identity across both hops, including cancellation and local denial."""
+
+    connection: ConnectionContext
+    level: AuditLevel
+    fact: ResolvedTool | None
+    arguments: dict
+    protocol_meta: dict[str, object]
+    call: audit.AuditCall = field(default_factory=audit.AuditCall, init=False)
+    started: float = field(default_factory=time.monotonic, init=False)
+
+    async def settle(
+        self,
+        decision: EnforcementResult,
+        outcome: audit.AuditOutcome,
+        response: dict | None = None,
+    ) -> None:
+        # The SDK may already have cancelled the request or closed the session.
+        # Persistence is an observer, never a reason to replay or mask an effect.
+        trace = self.protocol_meta.get("client_trace_id")
+        attempts = [audit.AuditAttempt("client_gateway", 1)]
+        if outcome is not audit.AuditOutcome.NOT_SENT:
+            attempts.append(audit.AuditAttempt("gateway_provider", 1))
+        latency = (time.monotonic() - self.started) * 1000
+        with anyio.CancelScope(shield=True):
+            for attempt in attempts:
+                try:
+                    entry = audit.build_audit_entry(
+                        level=self.level,
+                        connection=self.connection,
+                        tool_name=self.fact.name if self.fact else "",
+                        server_name=self.fact.server_name if self.fact else "",
+                        raw_name=self.fact.raw_name if self.fact else None,
+                        result=decision,
+                        latency_ms=latency,
+                        arguments=self.arguments,
+                        request_content=self.arguments,
+                        response_content=response,
+                        call=self.call,
+                        attempt=attempt,
+                        outcome=outcome,
+                        protocol_meta=self.protocol_meta,
+                        client_trace_id=trace if isinstance(trace, str) else None,
+                    )
+                    if (
+                        entry.value is not None
+                        and (await audit.audit_write(entry.value)).is_ok
+                    ):
+                        continue
+                except Exception:
+                    pass
+                logging.warning(
+                    "Audit persistence failed for call %s", self.call.call_id
+                )

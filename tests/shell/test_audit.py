@@ -16,6 +16,7 @@ from tela.core.models import (
     MetaField,
 )
 from tela.shell.audit import (
+    AuditOutcome,
     audit_close,
     audit_init,
     audit_query,
@@ -122,33 +123,32 @@ def test_build_l3_has_all_fields() -> None:
         arguments={"k": "v"},
         request_content={"k": "v"},
         response_content={"ok": True},
+        outcome=AuditOutcome.RETURNED_SUCCESS,
     )
     assert entry_result.is_ok
     assert entry_result.value is not None
     entry = entry_result.value
-    assert (
-        entry.param_hash is not None
-        and entry.request_content is not None
-        and entry.response_content is not None
-    )
+    assert entry.param_hash is not None
+    assert entry.request_content == {"field_count": 1}
+    assert entry.response_content == {"field_count": 1}
 
 
 # --- Meta ---
 
 
-def test_meta_recorded_at_l1() -> None:
-    entry_result = build_audit_entry(
+def test_legacy_argument_meta_cannot_supply_audit_identity() -> None:
+    entry = build_audit_entry(
         AuditLevel.L1,
         _conn(),
         "t",
         "s",
         _allow(),
-        meta=MetaField(trace_id="tr-1"),
-    )
-    assert entry_result.is_ok
-    assert entry_result.value is not None
-    entry = entry_result.value
-    assert entry.meta is not None and entry.meta.trace_id == "tr-1"
+        meta=MetaField(trace_id="argument-trace"),
+        arguments={"_meta": {"trace_id": "argument-trace"}},
+    ).value
+    assert entry is not None
+    assert entry.meta is None and entry.untrusted_trace_hash is None
+    assert "argument-trace" not in entry.model_dump_json()
 
 
 # --- Denied ---
@@ -171,12 +171,21 @@ def test_build_denied_carries_metadata() -> None:
 
 
 def test_param_hash_deterministic() -> None:
-    args = {"path": "/tmp", "mode": "r"}
     e1_result = build_audit_entry(
-        AuditLevel.L2, _conn(), "t", "s", _allow(), arguments=args
+        AuditLevel.L2,
+        _conn(),
+        "t",
+        "s",
+        _allow(),
+        arguments={"path": "/tmp", "mode": "r"},
     )
     e2_result = build_audit_entry(
-        AuditLevel.L2, _conn(), "t", "s", _allow(), arguments=args
+        AuditLevel.L2,
+        _conn(),
+        "t",
+        "s",
+        _allow(),
+        arguments={"mode": "r", "path": "/tmp"},
     )
     assert e1_result.is_ok and e2_result.is_ok
     assert e1_result.value is not None and e2_result.value is not None
@@ -272,6 +281,24 @@ def test_audit_query_with_limit() -> None:
     assert result.is_ok and result.value is not None
     assert len(result.value) == 2
     clear_audit_entries()
+
+
+def test_audit_recent_query_is_bounded_even_for_oversized_limits() -> None:
+    clear_audit_entries()
+    entry = build_audit_entry(AuditLevel.L1, _conn(), "t", "s", _allow()).value
+    assert entry is not None
+
+    async def exercise() -> None:
+        for _ in range(110):
+            await audit_write(entry)
+        result = await audit_query(limit=1000)
+        assert result.value is not None
+        assert len(result.value) == 100
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        clear_audit_entries()
 
 
 def test_audit_close_succeeds() -> None:

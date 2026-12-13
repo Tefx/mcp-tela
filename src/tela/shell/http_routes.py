@@ -1,521 +1,458 @@
-"""HTTP route handler implementations for gateway HTTP endpoints.
+"""Read-only health and operator handlers for mounting on the HTTP gateway.
 
-This module implements all HTTP routes defined in ``docs/INTERFACES.md``
-section 7.2 with explicit auth requirements.
+Supply the grant attached by ``http_auth.get_verified_grant`` (never request
+body data). Operator projections describe data-plane policy, not operator
+permission to execute tools or read their documents.
 """
 
 from __future__ import annotations
 
-import logging
+import asyncio
+import json
+import math
 import os
+import time
 from dataclasses import asdict, dataclass
-from typing import Mapping
+from datetime import datetime
+from typing import Literal
 
-from tela.core.errors import (
-    CONNECTION_NOT_FOUND,
-    GATEWAY_NOT_STARTED,
-)
+from tela import __version__
+from tela.core.catalog import CatalogTool
+from tela.core.errors import GATEWAY_NOT_STARTED, PROFILE_NOT_FOUND
 from tela.core.models import (
-    ConnectRequest,
-    DisconnectRequest,
+    AuditEntry,
+    ConnectionContext,
+    CredentialRole,
+    GatewayStatus,
     HealthResponse,
-    StatusResponse,
+    VerifiedGrant,
 )
 from tela.core.classification import (
     ClientAttachment,
     Recoverability,
     classify_attachment_display_state,
 )
-from tela.shell.result import Result
-from tela.shell.audit import (
-    AuditPage,
-    audit_query_paginated,
-    get_recent_audit_entries,
-)
-from tela.shell.connection_lifecycle import cleanup_connection_by_id
-from tela.shell.gateway_lifecycle import get_lifecycle_status_facts
-from tela.shell.gateway_runtime import (
-    clear_runtime_connections,  # noqa: F401 — used in doctests
-    get_runtime_config,
-    get_runtime_status_snapshot,
-    is_runtime_running,
-    register_bridge_connection,
-    set_runtime_config,  # noqa: F401 — used in doctests
-    set_runtime_running,  # noqa: F401 — used in doctests
-)
-from tela.shell.http_auth import validate_bearer_token
 from tela.shell.adr008_registry_events import read_attachment_registry
-from tela.shell.authorization_explain import (  # noqa: F401 — route-wired export
-    handle_authorization_explain,
+from tela.shell.audit import AuditPage, audit_query_paginated, get_recent_audit_entries
+from tela.shell.gateway_lifecycle import (
+    LifecycleStatusFacts,
+    ProviderObservation,
+    read_lifecycle_status_facts,
 )
+from tela.shell.gateway_runtime import get_authorized_view, get_runtime_status_snapshot
+from tela.shell.http_auth import AUTH_ERROR
+from tela.shell.idle_shutdown import in_flight_count
+from tela.shell.result import Result
 
-logger = logging.getLogger(__name__)
+_NOT_STARTED = f"{GATEWAY_NOT_STARTED}: gateway runtime unavailable"
+
+
+def _is_operator(grant: VerifiedGrant | None) -> bool:
+    return (
+        isinstance(grant, VerifiedGrant)
+        and grant.role is CredentialRole.OPERATOR
+        and not grant.revoked
+    )
+
+
+@dataclass(frozen=True)
+class OperatorConnection:
+    """Operational connection facts, never credentials or clientInfo claims."""
+
+    connection_id: str
+    profile_id: str
+    connected_at: str
+    last_activity: str
+    tool_call_count: int
+    grant_expires_at: datetime | None
+    in_flight: int
+
+
+def _connection_payload(connection: ConnectionContext) -> OperatorConnection:
+    return OperatorConnection(
+        connection_id=connection.connection_id,
+        profile_id=connection.profile_id,
+        connected_at=connection.connected_at,
+        last_activity=connection.last_activity,
+        tool_call_count=connection.tool_call_count,
+        grant_expires_at=connection.grant_expires_at,
+        in_flight=in_flight_count(connection.connection_id),
+    )
+
+
+class OperatorStatusResponse(GatewayStatus):
+    connections: list[OperatorConnection]
+    audit_entries: list[AuditEntry]
+    inventory: dict[str, ProviderObservation]
+    in_flight: int
 
 
 @dataclass(frozen=True)
 class OperatorProbeSnapshot:
-    """Read-only operator probe snapshot for remote diagnostics.
-
-    Attributes:
-        running: Whether the current runtime snapshot is running.
-        state: Lifecycle state observed from the current runtime snapshot.
-        degraded_reason: Optional diagnostic reason when the snapshot is not
-            fully healthy or discovery metadata is incomplete.
-        active_connections: Count of active runtime connections.
-        connections: Structural connection snapshot; distinct from the count.
-    """
-
     running: bool
     state: str
     degraded_reason: str | None
     active_connections: int
-    connections: list[Mapping[str, object]]
+    connections: list[OperatorConnection]
+    inventory: dict[str, ProviderObservation]
+    in_flight: int
 
 
-def operator_probe_payload(snapshot: OperatorProbeSnapshot) -> Result[dict[str, object], str]:
-    """Return a JSON-serializable probe payload.
-
-    Args:
-        snapshot: Operator probe snapshot to serialize.
-
-    Returns:
-        Result containing a mapping suitable for ``JSONResponse``.
-    """
-
-    return Result(value=asdict(snapshot))
+def client_attachment_payload(attachment: ClientAttachment) -> dict[str, object]:
+    return attachment.model_dump(mode="json")
 
 
-def client_attachment_payload(
-    attachment: ClientAttachment,
-) -> Result[dict[str, object], str]:
-    """Return a JSON-serializable client attachment payload.
-
-    Args:
-        attachment: Client attachment model read from the registry.
-
-    Returns:
-        Result containing a JSON-mode model dump preserving ADR-008 field names.
-    """
-
-    return Result(value=attachment.model_dump(mode="json"))
+def operator_audit_payload(page: AuditPage) -> dict[str, object]:
+    return {
+        "entries": [entry.model_dump(mode="json") for entry in page.entries],
+        "next_cursor": page.next_cursor,
+        "has_more": page.has_more,
+    }
 
 
-def operator_audit_payload(page: AuditPage) -> Result[dict[str, object], str]:
-    """Return a JSON-serializable paginated audit payload.
-
-    Args:
-        page: Bounded audit page returned by ``handle_operator_audit``.
-
-    Returns:
-        Result containing the operator audit response body.
-    """
-
-    return Result(
-        value={
-            "entries": [entry.model_dump(mode="json") for entry in page.entries],
-            "next_cursor": page.next_cursor,
-            "has_more": page.has_more,
-        }
-    )
+def operator_probe_payload(snapshot: OperatorProbeSnapshot) -> dict[str, object]:
+    payload = asdict(snapshot)
+    for row, connection in zip(
+        payload["connections"], snapshot.connections, strict=True
+    ):
+        if (deadline := connection.grant_expires_at) is not None:
+            row["grant_expires_at"] = deadline.isoformat()
+    return payload
 
 
-def handle_health() -> Result[HealthResponse, str]:
-    """HTTP handler for `GET /health`.
-
-    Endpoint: GET /health
-    Auth: none
-
-    Returns:
-        HealthResponse: ``{"status": "ok", "pid": N}``
-
-    Examples:
-        >>> result = handle_health()
-        >>> result.is_ok
-        True
-        >>> result.value.status
-        'ok'
-        >>> result.value.pid > 0
-        True
-    """
-
-    return Result(value=HealthResponse(status="ok", pid=os.getpid()))
+def handle_health() -> HealthResponse:
+    """GET /health; independent of startup, inventory, audit and credential I/O."""
+    return HealthResponse(ok=True, pid=os.getpid(), version=__version__)
 
 
-# @shell_complexity: status handler branches on auth/config/uptime/server-list patterns
+def _running(facts: LifecycleStatusFacts) -> bool:
+    return facts.snapshot.config is not None and facts.snapshot.running
+
+
 def handle_status(
-    request_token: str, expected_token: str
-) -> Result[StatusResponse, str]:
-    """HTTP handler for `GET /status`.
-
-    Endpoint: GET /status
-    Auth: Bearer token required.
-
-    The caller is required to provide credentials that must validate with
-    ``validate_bearer_token`` from ``tela.shell.http_auth``.
-
-    Returns:
-        Result[StatusResponse, str] with gateway runtime status on success.
-
-    Contract note:
-        ``GET /status`` is the HTTP authority for the shared diagnostic fact set
-        consumed by ``tela status`` and host-facing bridge messaging. HTTP and
-        CLI surfaces must align to the same resolved facts instead of deriving
-        parallel state labels independently. This handler delegates to
-        ``get_lifecycle_status_facts()`` for the authoritative lifecycle
-        snapshot rather than re-deriving readiness or connectivity independently.
-
-    Examples:
-        >>> set_runtime_config(None)  # Gateway not started
-        >>> result = handle_status("valid-token", "valid-token")
-        >>> result.is_err
-        True
-        >>> result.error.startswith("GATEWAY_NOT_STARTED")
-        True
-    """
-
-    if not isinstance(request_token, str) or not isinstance(expected_token, str):
-        raise AssertionError("Precondition failed for handle_status")
-
-    auth_result = validate_bearer_token(request_token, expected_token)
-    if auth_result.is_err:
-        return Result(error=auth_result.error)
-
-    lifecycle_result = get_lifecycle_status_facts()
-    if lifecycle_result.is_err:
-        return Result(error=lifecycle_result.error)
-    assert lifecycle_result.value is not None
-    facts = lifecycle_result.value
-
-    snap = facts.snapshot
-    if snap.config is None or not snap.running:
-        return Result(error=f"{GATEWAY_NOT_STARTED}: gateway has not been started")
-
-    start_time = snap.start_time if snap.start_time else 0.0
-    uptime = 0.0
-    if start_time > 0:
-        import time
-
-        uptime = time.monotonic() - start_time
-
-    profile_count = facts.profile_count
-
-    audit_entries_result = get_recent_audit_entries()
-    if audit_entries_result.is_err:
-        return Result(error=f"AUDIT_QUERY_ERROR: {audit_entries_result.error}")
-    assert audit_entries_result.value is not None
-
-    connected_servers_list = list(facts.connected_servers)
-
-    # config_path is not stored in TelaConfig; it's in the lockfile.
-    # For HTTP status, we don't have the requested config path context,
-    # so we set these to None and let CLI status command handle mismatch detection.
-    config_path: str | None = None
-
+    *, grant: VerifiedGrant | None
+) -> Result[OperatorStatusResponse, str]:
+    """GET /status: operator-only runtime status; performs no downstream probe."""
+    if not _is_operator(grant):
+        return Result(error=AUTH_ERROR)
+    facts = read_lifecycle_status_facts()
+    if not _running(facts):
+        return Result(error=_NOT_STARTED)
+    entries = get_recent_audit_entries()
+    if entries.value is None:
+        return Result(error="AUDIT_QUERY_ERROR: recent audit unavailable")
+    start = facts.snapshot.start_time
     return Result(
-        value=StatusResponse(
-            uptime_seconds=uptime,
+        value=OperatorStatusResponse(
+            uptime_seconds=time.monotonic() - start if start is not None else 0.0,
             server_count=facts.server_count,
-            connected_servers=connected_servers_list,
+            connected_servers=list(facts.connected_servers),
             active_connections=facts.active_connections,
-            profile_count=profile_count,
+            profile_count=facts.profile_count,
             total_tool_calls=facts.total_tool_calls,
-            connections=list(snap.connections),
-            audit_entries=audit_entries_result.value,
             state=facts.state,
             degraded_reason=facts.degraded_reason,
-            config_path=config_path,
-            discovery_source=None,
-            requested_config_path=None,
-            config_mismatch=False,
+            connections=[_connection_payload(c) for c in facts.snapshot.connections],
+            audit_entries=entries.value,
+            inventory=facts.inventory,
+            in_flight=in_flight_count(),
         )
     )
 
 
-# @shell_complexity: operator probe distinguishes absent runtime, status errors, lifecycle facts, and degraded fallback.
 def handle_operator_probe(
+    *,
+    grant: VerifiedGrant | None,
     timeout_seconds: float = 5.0,
 ) -> Result[OperatorProbeSnapshot, str]:
-    """HTTP-equivalent handler for ``tela status --probe`` diagnostics.
-
-    The handler is intentionally read-only: it observes the current runtime
-    snapshot and never invokes startup, recovery, registration, admission,
-    disconnect, or session-release paths. ``timeout_seconds`` is accepted to
-    mirror the CLI probe surface; this in-process runtime observation does not
-    perform a retry loop or mutate state.
-
-    Args:
-        timeout_seconds: Positive probe timeout supplied by the caller.
-
-    Returns:
-        Result containing the current operator probe snapshot or a not-started
-        error when no runtime is active.
-
-    Examples:
-        >>> set_runtime_config(None)
-        >>> set_runtime_running(False)
-        >>> result = handle_operator_probe(timeout_seconds=0.1)
-        >>> result.is_err
-        True
-    """
-
-    if not (isinstance(timeout_seconds, int | float) and timeout_seconds > 0):
-        raise AssertionError("Precondition failed for handle_operator_probe")
-
-    snapshot_result = get_runtime_status_snapshot()
-    if snapshot_result.is_err:
-        return Result(error=snapshot_result.error)
-    assert snapshot_result.value is not None
-    snapshot = snapshot_result.value
-    if snapshot.config is None or not snapshot.running:
-        return Result(error=f"{GATEWAY_NOT_STARTED}: gateway has not been started")
-
-    lifecycle_result = get_lifecycle_status_facts()
-    if lifecycle_result.is_err:
-        return Result(error=lifecycle_result.error)
-    assert lifecycle_result.value is not None
-    facts = lifecycle_result.value
-
-    degraded_reason = facts.degraded_reason
-    if degraded_reason is None:
-        degraded_reason = "lockfile_endpoint_not_verified"
-
+    """Observe the live runtime once, without retries, recovery or mutation."""
+    if not _is_operator(grant):
+        return Result(error=AUTH_ERROR)
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        return Result(
+            error="INVALID_PARAMETER: timeout_seconds must be positive and finite"
+        )
+    facts = read_lifecycle_status_facts()
+    if not _running(facts):
+        return Result(error=_NOT_STARTED)
     return Result(
         value=OperatorProbeSnapshot(
-            running=snapshot.running,
+            running=True,
             state=facts.state,
-            degraded_reason=degraded_reason,
-            active_connections=len(snapshot.connections),
-            connections=[conn.model_dump(mode="json") for conn in snapshot.connections],
+            degraded_reason=facts.degraded_reason,
+            active_connections=facts.active_connections,
+            connections=[_connection_payload(c) for c in facts.snapshot.connections],
+            inventory=facts.inventory,
+            in_flight=in_flight_count(),
         )
     )
 
 
-# @shell_complexity: operator clients must preserve read-only absent-runtime, snapshot-error, registry-error, and success branches.
-def handle_operator_clients() -> Result[list[ClientAttachment], str]:
-    """HTTP-equivalent handler for ``tela status --clients`` diagnostics.
-
-    The handler reads the current runtime snapshot and ADR-008 attachment
-    registry only. It does not register clients, admit sessions, disconnect,
-    release sessions, recover, or rewrite registry contents.
-
-    Returns:
-        Result containing the current client attachments. If the runtime is not
-        active, an empty list is returned to avoid fabricating remote client
-        state for an absent endpoint.
-
-    Examples:
-        >>> set_runtime_config(None)
-        >>> set_runtime_running(False)
-        >>> result = handle_operator_clients()
-        >>> result.is_ok
-        True
-        >>> result.value
-        []
-    """
-
-    snapshot_result = get_runtime_status_snapshot()
-    if snapshot_result.is_err:
-        return Result(error=snapshot_result.error)
-    assert snapshot_result.value is not None
-    snapshot = snapshot_result.value
+async def handle_operator_clients(
+    *,
+    grant: VerifiedGrant | None,
+) -> Result[list[ClientAttachment], str]:
+    """Read local diagnostics independently of live sessions, without creating files."""
+    if not _is_operator(grant):
+        return Result(error=AUTH_ERROR)
+    snapshot = get_runtime_status_snapshot()
     if snapshot.config is None or not snapshot.running:
-        return Result(value=[])
-
-    registry_result = read_attachment_registry()
-    if registry_result.is_err:
-        return Result(error=registry_result.error)
-    if registry_result.value is None:
-        return Result(value=[])
+        return Result(error=_NOT_STARTED)
+    registry = await asyncio.to_thread(read_attachment_registry)
+    if registry.value is None:
+        return Result(
+            error="ATTACHMENT_REGISTRY_READ_ERROR: client attachments unavailable"
+        )
     clients: list[ClientAttachment] = []
-    for attachment in registry_result.value.attachments:
-        stale_candidate = (
+    for attachment in registry.value.attachments:
+        stale = (
             attachment.stale_candidate
             or attachment.recoverability == Recoverability.STALE
         )
-        display_state = classify_attachment_display_state(
+        display = classify_attachment_display_state(
             attachment.runtime_state,
             attachment.recoverability,
-            stale_candidate,
+            stale,
             attachment.unknown_state,
         )
         clients.append(
             attachment.model_copy(
-                update={
-                    "display_state": display_state,
-                    "stale_candidate": stale_candidate,
-                }
+                update={"display_state": display, "stale_candidate": stale}
             )
         )
     return Result(value=clients)
 
 
 async def handle_operator_audit(
+    *,
+    grant: VerifiedGrant | None,
     cursor: str | None = None,
     limit: int | None = None,
 ) -> Result[AuditPage, str]:
-    """HTTP-equivalent handler for the paginated operator audit surface.
-
-    Args:
-        cursor: Cursor returned by a previous audit page.
-        limit: Requested page size; normalized by ``audit_query_paginated``.
-
-    Returns:
-        Result containing a bounded audit page or an audit query error.
-    """
-
-    if (cursor is not None and not isinstance(cursor, str)) or (
-        limit is not None and not isinstance(limit, int)
-    ):
-        raise AssertionError("Precondition failed for handle_operator_audit")
-
+    """Return a bounded audit page, separately from tool or session access."""
+    if not _is_operator(grant):
+        return Result(error=AUTH_ERROR)
     return await audit_query_paginated(cursor=cursor, limit=limit)
 
 
-# @shell_complexity: connect endpoint must branch across auth, runtime availability, lifecycle facts, and bridge registration results.
-def handle_connect(
-    request_token: str,
-    expected_token: str,
-    payload: ConnectRequest,
-) -> Result[Mapping[str, object], str]:
-    """HTTP handler for `POST /connect`.
+ProjectionGroup = Literal["profile", "provider", "family", "tool"]
+ProjectionState = Literal["available", "empty", "partial", "not_probed", "unavailable"]
+PROJECTION_MAX_LIMIT = 100
 
-    Endpoint: POST /connect
-    Auth: Bearer token required.
 
-    The caller is required to provide credentials that must validate with
-    ``validate_bearer_token`` from ``tela.shell.http_auth``.
-
-    Registers a pending bridge connection identifier in the gateway runtime.
-
-    Profile binding is not established here. Canonical open-mode/token-mode
-    admission still occurs at MCP initialize.
-
-    This endpoint is lifecycle plumbing only and is not a readiness-gated
-    admission surface for MCP traffic. Readiness-gated admission is enforced
-    by ``POST /mcp``, while lifecycle readiness authority remains the gateway
-    runtime snapshot exposed by ``GET /status``.
-
-    Returns:
-        Result with connection confirmation on success.
-
-    Examples:
-        >>> from tela.core.models import ConnectRequest, TelaConfig
-        >>> set_runtime_config(TelaConfig())
-        >>> set_runtime_running(True)
-        >>> req = ConnectRequest(server_name="test-conn-1")
-        >>> result = handle_connect("valid-token", "valid-token", req)
-        >>> result.is_ok
-        True
-    """
-
-    if not (
-        isinstance(payload, ConnectRequest)
-        and isinstance(request_token, str)
-        and isinstance(expected_token, str)
-    ):
-        raise AssertionError("Precondition failed for handle_connect")
-
-    auth_result = validate_bearer_token(request_token, expected_token)
-    if auth_result.is_err:
-        return Result(error=auth_result.error)
-
-    config = get_runtime_config().value
-    if config is None or not is_runtime_running().value:
-        return Result(error=f"{GATEWAY_NOT_STARTED}: gateway has not been started")
-
-    lifecycle_result = get_lifecycle_status_facts()
-    if lifecycle_result.is_err:
-        return Result(error=lifecycle_result.error)
-
-    registration_result = register_bridge_connection(payload.server_name)
-    if registration_result.is_err:
-        return Result(error=registration_result.error)
-
-    return Result(
-        value={
-            "connection_id": payload.server_name,
-            "status": "connected",
-        }
+def _json_bytes(value: object) -> int:
+    return len(
+        json.dumps(
+            value,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            sort_keys=True,
+            allow_nan=False,
+        ).encode("utf-8")
     )
 
 
-# @shell_complexity: disconnect endpoint must branch across auth, runtime state, cleanup outcomes, and not-found semantics.
-def handle_disconnect(
-    request_token: str,
-    expected_token: str,
-    payload: DisconnectRequest,
-) -> Result[Mapping[str, object], str]:
-    """HTTP handler for `POST /disconnect`.
+@dataclass
+class ProjectionSize:
+    count: int = 0
+    total_bytes: int = 0
+    input_bytes: int = 0
+    output_bytes: int = 0
+    description_bytes: int = 0
 
-    Endpoint: POST /disconnect
-    Auth: Bearer token required.
+    def add(self, other: ProjectionSize) -> None:
+        self.count += other.count
+        self.total_bytes += other.total_bytes
+        self.input_bytes += other.input_bytes
+        self.output_bytes += other.output_bytes
+        self.description_bytes += other.description_bytes
 
-    The caller is required to provide credentials that must validate with
-    ``validate_bearer_token`` from ``tela.shell.http_auth``.
 
-    Deregisters a bridge connection from the gateway runtime.
+def _tool_size(tool: CatalogTool) -> ProjectionSize:
+    definition = tool.mcp_definition()
+    return ProjectionSize(
+        count=1,
+        total_bytes=_json_bytes(definition),
+        input_bytes=_json_bytes(definition["inputSchema"]),
+        output_bytes=_json_bytes(definition["outputSchema"])
+        if "outputSchema" in definition
+        else 0,
+        description_bytes=_json_bytes(definition["description"])
+        if "description" in definition
+        else 0,
+    )
 
-    Returns:
-        Result with disconnection confirmation on success.
 
-    Examples:
-        >>> from tela.core.models import DisconnectRequest, TelaConfig, ConnectionContext
-        >>> from tela.shell.gateway_runtime import add_runtime_connection
-        >>> set_runtime_config(TelaConfig())
-        >>> set_runtime_running(True)
-        >>> clear_runtime_connections()
-        >>> ctx = ConnectionContext(
-        ...     connection_id="test-disconnect-1",
-        ...     profile_id="default",
-        ...     connected_at="2026-01-01T00:00:00Z"
-        ... )
-        >>> add_runtime_connection(ctx)
-        >>> req = DisconnectRequest(connection_id="test-disconnect-1")
-        >>> result = handle_disconnect("valid-token", "valid-token", req)
-        >>> result.is_ok
-        True
-        >>> missing = handle_disconnect(
-        ...     "valid-token",
-        ...     "valid-token",
-        ...     DisconnectRequest(connection_id="does-not-exist"),
-        ... )
-        >>> missing.is_err
-        True
-        >>> missing.error.startswith("CONNECTION_NOT_FOUND")
-        True
+@dataclass(frozen=True)
+class ProjectionRow:
+    profile_id: str | None = None
+    provider_id: str | None = None
+    family: str | None = None
+    tool_name: str | None = None
+    raw_name: str | None = None
+
+
+def _row_key(
+    group_by: ProjectionGroup, profile: str, tool: CatalogTool
+) -> ProjectionRow:
+    if group_by == "profile":
+        return ProjectionRow(profile_id=profile)
+    if group_by == "provider":
+        return ProjectionRow(provider_id=tool.server_name)
+    if group_by == "family":
+        return ProjectionRow(family=tool.family)
+    return ProjectionRow(
+        profile, tool.server_name, tool.family, tool.name, tool.raw_name
+    )
+
+
+def _row_order(row: ProjectionRow) -> tuple[str, ...]:
+    return tuple(
+        value
+        for value in (
+            row.profile_id,
+            row.provider_id,
+            row.family,
+            row.tool_name,
+            row.raw_name,
+        )
+        if value is not None
+    )
+
+
+@dataclass(frozen=True)
+class ProjectionEntry:
+    key: ProjectionRow
+    size: ProjectionSize
+
+
+@dataclass(frozen=True)
+class ProjectionPage:
+    group_by: ProjectionGroup
+    state: ProjectionState
+    providers_available: int
+    providers_not_probed: int
+    providers_unavailable: int
+    totals: ProjectionSize | None
+    entries: list[ProjectionEntry] | None
+    next_cursor: str | None
+
+
+def handle_operator_projection(
+    *,
+    grant: VerifiedGrant | None,
+    group_by: ProjectionGroup = "profile",
+    profile_id: str | None = None,
+    provider_id: str | None = None,
+    family: str | None = None,
+    tool_name: str | None = None,
+    cursor: str | None = None,
+    limit: int = 50,
+) -> Result[ProjectionPage, str]:
+    """Measure authorized final tool definitions (bytes, NOT tokens).
+
+    Sum each complete MCP definition serialized as sorted-key, compact JSON,
+    using literal Unicode encoded as UTF-8 (no list/container/envelope bytes).
+    Breakdown measures the serialized *values* of inputSchema, outputSchema
+    and description (absent = zero); the total also includes keys and all
+    other fields. Each visible (profile, tool) contributes once; grouping
+    across profiles counts shared tools once per profile. No schemas or
+    provider documents are returned. Filters are exact and tool_name is the
+    exposed name. Rows sort lexicographically by the displayed key (tool:
+    profile/provider/family/exposed/raw). A cursor is a decimal row offset in
+    the same query over the live catalog, not a pinned snapshot; restart after
+    catalog changes. Totals cover all matching rows, before pagination.
     """
+    if not _is_operator(grant):
+        return Result(error=AUTH_ERROR)
+    if type(limit) is not int or not 1 <= limit <= PROJECTION_MAX_LIMIT:
+        return Result(error="INVALID_PARAMETER: limit must be between 1 and 100")
+    if group_by not in ("profile", "provider", "family", "tool"):
+        return Result(error="INVALID_PARAMETER: unknown projection grouping")
+    offset = 0
+    if cursor is not None:
+        if not (1 <= len(cursor) <= 12 and cursor.isascii() and cursor.isdecimal()):
+            return Result(error="INVALID_PARAMETER: invalid projection cursor")
+        offset = int(cursor)
 
-    if not (
-        isinstance(payload, DisconnectRequest)
-        and isinstance(request_token, str)
-        and isinstance(expected_token, str)
-    ):
-        raise AssertionError("Precondition failed for handle_disconnect")
-
-    auth_result = validate_bearer_token(request_token, expected_token)
-    if auth_result.is_err:
-        return Result(error=auth_result.error)
-
-    if get_runtime_config().value is None or not is_runtime_running().value:
-        return Result(error=f"{GATEWAY_NOT_STARTED}: gateway has not been started")
-
-    target_id = payload.connection_id
-    cleanup_result = cleanup_connection_by_id(target_id)
-    if cleanup_result.is_err:
-        return Result(error=cleanup_result.error)
-    assert cleanup_result.value is not None
-
-    if not (
-        cleanup_result.value.removed_runtime_connection
-        or cleanup_result.value.removed_bridge_registration
-    ):
+    facts = read_lifecycle_status_facts()
+    config = facts.snapshot.config
+    if config is None or not facts.snapshot.running:
+        return Result(error=_NOT_STARTED)
+    if profile_id is not None and profile_id not in config.profiles:
+        return Result(error=f"{PROFILE_NOT_FOUND}: profile not configured")
+    if provider_id is not None and provider_id not in config.servers:
+        return Result(error="PROVIDER_NOT_FOUND: provider not configured")
+    scope = (
+        [facts.inventory[provider_id]]
+        if provider_id is not None
+        else list(facts.inventory.values())
+    )
+    available = scope.count("available")
+    not_probed = scope.count("not_probed")
+    unavailable = scope.count("unavailable")
+    if not available and (unavailable or not_probed):
         return Result(
-            error=f"{CONNECTION_NOT_FOUND}: connection '{target_id}' not found"
+            value=ProjectionPage(
+                group_by,
+                "unavailable" if unavailable else "not_probed",
+                available,
+                not_probed,
+                unavailable,
+                None,
+                None,
+                None,
+            )
         )
 
+    totals = ProjectionSize()
+    groups: dict[ProjectionRow, ProjectionSize] = {}
+    tool_sizes: dict[str, ProjectionSize] = {}
+    for profile in [profile_id] if profile_id is not None else sorted(config.profiles):
+        view = get_authorized_view(profile, documentation=False)
+        if view is None:
+            return Result(
+                error="PROJECTION_UNAVAILABLE: profile projection unavailable"
+            )
+        for tool in view.tools.values():
+            if (
+                (provider_id is not None and tool.server_name != provider_id)
+                or (family is not None and tool.family != family)
+                or (tool_name is not None and tool.name != tool_name)
+            ):
+                continue
+            size = tool_sizes.get(tool.name)
+            if size is None:
+                try:
+                    size = _tool_size(tool)
+                except (ValueError, TypeError, RecursionError):
+                    return Result(
+                        error="PROJECTION_UNAVAILABLE: cannot serialize tool definition"
+                    )
+                tool_sizes[tool.name] = size
+            totals.add(size)
+            groups.setdefault(_row_key(group_by, profile, tool), ProjectionSize()).add(
+                size
+            )
+
+    keys = sorted(groups, key=_row_order)
+    if offset and offset >= len(keys):
+        return Result(
+            error="INVALID_PARAMETER: projection cursor outside current results"
+        )
+    end = offset + limit
+    state: ProjectionState = (
+        "partial" if unavailable or not_probed else "available" if keys else "empty"
+    )
     return Result(
-        value={
-            "connection_id": target_id,
-            "status": "disconnected",
-        }
+        value=ProjectionPage(
+            group_by,
+            state,
+            available,
+            not_probed,
+            unavailable,
+            totals,
+            [ProjectionEntry(key, groups[key]) for key in keys[offset:end]],
+            str(end) if end < len(keys) else None,
+        )
     )

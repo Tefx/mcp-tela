@@ -1,187 +1,266 @@
-"""Integration tests for hot reload behavior.
-
-Tests define acceptance criteria for reload implementation:
-- Accepted reload (no conflict): tools updated, upstream notified
-- Rejected reload (conflict): tools preserved, no upstream notification
-- No-drop-connection invariant: existing connections unaffected
-- TOOL_CONFLICT warning emission shape
-"""
+"""Observe publication through a real SDK client and a separate stdio process."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
 
-from tela.core.conflict import ToolConflict, detect_conflicts
-from tela.core.family import resolve_tools
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from tela.core.bearer import bind_connection
 from tela.core.models import (
-    ConnectionContext,
-    ResolvedTool,
+    CredentialRole,
+    Posture,
+    ProfileConfig,
     ServerConfig,
+    TelaConfig,
+    VerifiedGrant,
 )
-from tela.shell.downstream import (
-    connect_all,
-    disconnect_all,
-    get_all_tools,
-    get_tool_server,
-)
+from tela.shell import downstream as pool, gateway_runtime as runtime
+from tela.shell.credential_store import resolve_local_credential
+from tela.shell.http_auth import GrantVerifier
+from tela.shell.audit import audit_close, get_audit_entries
+from tela.shell.reload import ConfigWatcher, on_config_changed
+from test_mcp_auth_wire import Authority, initialize, rpc
 
 
-# --- Accepted reload: no conflict ---
-
-
-def test_re_enumerate_updates_registry() -> None:
-    """After re-enumeration, new tools should be visible in the registry.
-
-    This tests the expected behavior: when a server adds a new tool
-    and re-enumeration occurs, the registry reflects the new tool set.
-    """
-    servers = {"fs": ServerConfig(name="fs", command="cmd")}
-
-    # Initial connect with 1 tool
-    asyncio.run(connect_all(servers, tool_lists={"fs": [{"name": "read_file", "inputSchema": {}}]}))
-    assert get_tool_server("read_file").value == "fs"
-
-    # Simulate re-enumeration with 2 tools (re-connect with updated list)
-    asyncio.run(connect_all(servers, tool_lists={
-        "fs": [
-            {"name": "read_file", "inputSchema": {}},
-            {"name": "write_file", "inputSchema": {}},
-        ]
-    }))
-    assert get_tool_server("read_file").value == "fs"
-    assert get_tool_server("write_file").value == "fs"
-    asyncio.run(disconnect_all())
-
-
-def test_re_enumerate_removes_old_tools() -> None:
-    """After re-enumeration, removed tools should disappear from registry."""
-    servers = {"fs": ServerConfig(name="fs", command="cmd")}
-
-    # Initial: 2 tools
-    asyncio.run(connect_all(servers, tool_lists={
-        "fs": [{"name": "tool_a", "inputSchema": {}}, {"name": "tool_b", "inputSchema": {}}]
-    }))
-    assert get_tool_server("tool_a").value == "fs"
-    assert get_tool_server("tool_b").value == "fs"
-
-    # Re-enumerate: only tool_a
-    asyncio.run(connect_all(servers, tool_lists={
-        "fs": [{"name": "tool_a", "inputSchema": {}}]
-    }))
-    assert get_tool_server("tool_a").value == "fs"
-    assert get_tool_server("tool_b").value is None
-    asyncio.run(disconnect_all())
-
-
-# --- Rejected reload: conflict ---
-
-
-def test_conflict_detection_with_new_tool() -> None:
-    """If a re-enumerated tool conflicts with another server, detect it."""
-    existing_tools = {
-        "fs": [ResolvedTool(name="read_file", server_name="fs", family="fs")],
-    }
-    new_tools_from_other = [
-        ResolvedTool(name="read_file", server_name="custom", family="custom"),
-    ]
-    combined = {**existing_tools, "custom": new_tools_from_other}
-    conflicts = detect_conflicts(combined)
-    assert len(conflicts) == 1
-    assert conflicts[0].tool_name == "read_file"
-
-
-def test_connect_all_rejects_conflict_preserves_empty() -> None:
-    """On conflict at startup, registry is cleared (fail-fast)."""
-    servers = {
-        "fs1": ServerConfig(name="fs1", command="cmd"),
-        "fs2": ServerConfig(name="fs2", command="cmd"),
-    }
-    tool_lists = {
-        "fs1": [{"name": "same_tool", "inputSchema": {}}],
-        "fs2": [{"name": "same_tool", "inputSchema": {}}],
-    }
-    result = asyncio.run(connect_all(servers, tool_lists=tool_lists))
-    assert result.is_err
-    assert "TOOL_CONFLICT" in (result.error or "")
-    assert get_all_tools().value == {}
-
-
-# --- No-drop-connection invariant shapes ---
-
-
-def test_connection_context_survives_registry_update() -> None:
-    """ConnectionContext objects remain valid after registry changes.
-
-    The no-drop invariant means: even when the tool registry is updated,
-    existing ConnectionContext objects should still be usable for lookup.
-    """
-    conn = ConnectionContext(
-        connection_id="conn-1",
+def test_live_notifications_and_publication_precede_retired_call_drain(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / "credential"
+    path.write_text("local-test\n")
+    path.chmod(0o600)
+    token = resolve_local_credential(path).get_secret_value()
+    now = datetime.now(UTC)
+    grant = VerifiedGrant(
+        grant_id="grant",
+        grant_digest=sha256(token.encode()).hexdigest(),
+        subject="alice",
+        audience="gateway",
+        role=CredentialRole.DATA,
         profile_id="dev",
-        connected_at="2026-01-01T00:00:00Z",
+        expires_at=now + timedelta(minutes=5),
     )
-    servers = {"fs": ServerConfig(name="fs", command="cmd")}
-    asyncio.run(connect_all(servers, tool_lists={"fs": [{"name": "read_file", "inputSchema": {}}]}))
+    verifier = GrantVerifier(
+        audience="gateway",
+        lookup={grant.grant_digest: grant}.get,
+        is_revoked=set().__contains__,
+    )
+    connection = bind_connection(
+        verifier.verify(token, CredentialRole.DATA), connection_id="one", now=now
+    )
+    server = Server("gateway")
+    notifications = asyncio.Queue()
+    gap = asyncio.Event()
+    effects = tmp_path / "effects"
+    fixture = Path(__file__).parents[1] / "fixtures/fastmcp_stdio_server.py"
+    config = TelaConfig(
+        servers={
+            "local": ServerConfig(
+                name="local",
+                command=sys.executable,
+                args=[str(fixture)],
+                family="storage",
+                default_posture=Posture.READ_ONLY,
+                env={
+                    "TELA_TEST_EFFECT_FILE": str(effects),
+                    "TELA_TEST_INSTRUCTIONS": "first",
+                },
+            )
+        },
+        profiles={
+            "dev": ProfileConfig(
+                name="dev", capabilities={"storage": Posture.READ_ONLY}
+            )
+        },
+    )
 
-    # Connection was created before re-enumeration
-    assert conn.connection_id == "conn-1"
-    assert conn.profile_id == "dev"
+    @server.list_tools()
+    async def listing():
+        captured = runtime.capture_session(
+            "one",
+            server.request_context.session,
+            verifier=verifier,
+            documentation=True,
+            on_gap=gap.set,
+        )
+        if captured.is_err:
+            raise ValueError(captured.error)
+        view = runtime.get_authorized_view("dev")
+        return [
+            types.Tool.model_validate(tool.mcp_definition())
+            for tool in view.tools.values()
+        ]
 
-    # Re-enumerate (simulate tools/list_changed)
-    asyncio.run(connect_all(servers, tool_lists={
-        "fs": [{"name": "read_file", "inputSchema": {}}, {"name": "new_tool", "inputSchema": {}}]
-    }))
+    async def receive(message):
+        if isinstance(message, types.ServerNotification):
+            notifications.put_nowait(message.root.method)
 
-    # Connection still valid, profile still bound
-    assert conn.connection_id == "conn-1"
-    assert conn.profile_id == "dev"
-    asyncio.run(disconnect_all())
+    async def run():
+        held = None
+        try:
+            assert (await on_config_changed(config)).is_ok
+            runtime.add_runtime_connection(connection)
+            async with create_connected_server_and_client_session(
+                server, message_handler=receive
+            ) as client:
+                initial = await client.list_tools()
+                assert {tool.name for tool in initial.tools} >= {"ping", "effect"}
+                original = runtime.get_authorized_view("dev", documentation=True)
+                assert original.resources == {"local": "first"}
+                old = original.tools["ping"]
+                old.schema_["corrupt"] = True
+                assert "corrupt" not in pool.get_registry().get_tool("ping").schema_
+                started = asyncio.Event()
+
+                async def progress(*args):
+                    started.set()
+
+                async with asyncio.timeout(10):
+                    held = asyncio.create_task(
+                        pool.call_tool(
+                            "local",
+                            "effect",
+                            {"value": "hold-old"},
+                            progress_callback=progress,
+                        )
+                    )
+                    await started.wait()
+                    candidate = config.model_copy(deep=True)
+                    provider = candidate.servers["local"]
+                    provider.env = {"TELA_TEST_INSTRUCTIONS": "second"}
+                    provider.tool_prefix = "new_"
+                    replacement = asyncio.create_task(on_config_changed(candidate))
+                    assert (
+                        await notifications.get() == "notifications/tools/list_changed"
+                    )
+                    assert (
+                        await notifications.get()
+                        == "notifications/resources/list_changed"
+                    )
+                    assert not held.done() and not replacement.done()
+                    assert runtime.get_runtime_config() == candidate
+                    current = runtime.get_authorized_view("dev", documentation=True)
+                    assert current.resources == {"local": "second"}
+                    assert current.tools["new_ping"].family == "storage"
+                    assert (
+                        current.tools["new_ping"].target_revision != old.target_revision
+                    )
+                    assert (
+                        pool.get_tool_server("ping") is None
+                        and pool.get_tool_server("new_ping") == "local"
+                    )
+                    assert (
+                        await pool.call_tool("local", "ping", {}, discovered=old)
+                    ).is_err
+                    reply = await pool.call_tool(
+                        "local", "ping", {}, discovered=current.tools["new_ping"]
+                    )
+                    assert reply.value["content"][0]["text"] == "pong"
+                    held.cancel()
+                    await asyncio.gather(held, return_exceptions=True)
+                    assert (await replacement).is_ok
+                    assert {
+                        tool.name for tool in (await client.list_tools()).tools
+                    } == set(current.tools)
+                    assert runtime.get_runtime_connections_snapshot() == [connection]
+                    assert not gap.is_set() and notifications.empty()
+                    assert effects.read_text().splitlines().count("hold-old") == 1
+        finally:
+            if held is not None:
+                held.cancel()
+                await asyncio.gather(held, return_exceptions=True)
+            runtime.clear_runtime_connections()
+            runtime.set_runtime_config(None)
+            pool.set_change_callback(None)
+            await pool.disconnect_all()
+            await audit_close()
+
+    asyncio.run(run())
 
 
-# --- TOOL_CONFLICT warning emission shape ---
+def test_watcher_switches_audit_path_and_capacity_only_on_complete_publication(
+    tmp_path,
+):
+    authority = Authority(tmp_path)
+    authority.provider()
+    original = tmp_path / "audit.jsonl"
+    replacement = tmp_path / "new" / "audit.jsonl"
+    path = tmp_path / "config.yaml"
+    watcher = ConfigWatcher(path)
+    raw = authority.config.model_dump(mode="json")
+    for group in ("profiles", "servers"):
+        for item in raw[group].values():
+            del item["name"]
 
+    async def change(output, capacity):
+        raw["audit"] = {
+            "output": str(output) if output else None,
+            "max_entries": capacity,
+        }
+        path.write_text(json.dumps(raw))
+        return await watcher.poll()
 
-def test_tool_conflict_model_carries_warning_data() -> None:
-    """ToolConflict model carries all data needed for audit warning emission."""
-    conflict = ToolConflict(tool_name="read_file", servers=["fs1", "fs2"])
-    assert conflict.tool_name == "read_file"
-    assert len(conflict.servers) == 2
-    # The reload implementation would emit this as an audit warning:
-    # audit_write(build_audit_entry(..., error_code="TOOL_CONFLICT"))
+    async def run():
+        async with authority.serve() as client:
+            bound = await initialize(client)
+            assert "result" in await rpc(client, bound, "tools/list")
+            fact = pool.get_registry().get_tool("dev_ping")
 
+            async def call():
+                assert pool.get_registry().get_tool("dev_ping") == fact
+                response = await rpc(client, bound, "tools/call", {"name": "dev_ping"})
+                assert response["result"]["content"][0]["text"] == "pong"
+                return get_audit_entries().value[-1].call_id
 
-# --- Upstream notification shape ---
+            first = await call()
+            before = original.read_bytes()
+            assert (await change(replacement, 3)).is_ok
+            second = await call()
+            assert [e.call_id for e in get_audit_entries().value] == [
+                first,
+                second,
+                second,
+            ]
+            accepted = runtime.get_runtime_config()
+            raw["servers"]["local"]["tool_prefix"] = "rejected_"
+            assert (await change(tmp_path, 1)).error.startswith("AUDIT_INIT_ERROR:")
+            assert runtime.get_runtime_config() == accepted
+            third = await call()
+            assert [e.call_id for e in get_audit_entries().value] == [
+                second,
+                third,
+                third,
+            ]
+            raw["servers"]["local"]["tool_prefix"] = "dev_"
+            rejected = tmp_path / "rejected.jsonl"
+            raw["servers"]["local"]["command"] = str(tmp_path / "absent")
+            assert (await change(rejected, 1)).error.startswith(
+                "DOWNSTREAM_CONNECT_FAILED:"
+            )
+            assert runtime.get_runtime_config() == accepted
+            fourth = await call()
+            assert [e.call_id for e in get_audit_entries().value] == [
+                third,
+                fourth,
+                fourth,
+            ]
+            assert not rejected.exists() or not rejected.read_bytes()
+            raw["servers"]["local"]["command"] = sys.executable
+            assert (await change(None, 1)).is_ok
+            last = await call()
+            assert [e.call_id for e in get_audit_entries().value] == [last]
+            assert original.read_bytes() == before
+            assert [
+                json.loads(line)["call_id"]
+                for line in replacement.read_text().splitlines()
+            ] == [str(i) for i in (second, second, third, third, fourth, fourth)]
 
-
-def test_tools_digest_from_registry() -> None:
-    """After a successful reload, a digest of the tool list can be computed.
-
-    This tests the shape of data that would be sent in
-    notifications/tools/list_changed to upstream clients.
-    """
-    servers = {"fs": ServerConfig(name="fs", command="cmd")}
-    asyncio.run(connect_all(servers, tool_lists={
-        "fs": [{"name": "read_file", "inputSchema": {}}, {"name": "write_file", "inputSchema": {}}]
-    }))
-
-    all_tools = get_all_tools()
-    assert all_tools.value is not None
-    # Compute a simple digest from tool names
-    tool_names = sorted(t.name for ts in all_tools.value.values() for t in ts)
-    digest = ":".join(tool_names)
-    assert digest == "read_file:write_file"
-    asyncio.run(disconnect_all())
-
-
-# --- Resolve tools after reconnect ---
-
-
-def test_resolve_tools_produces_correct_family_after_reconnect() -> None:
-    """After reconnection, family mapping must be re-applied correctly."""
-    cfg = ServerConfig(name="git", command="cmd", family="devtools")
-    tools = resolve_tools("git", cfg, [
-        {"name": "git_status", "inputSchema": {}},
-        {"name": "git_diff", "inputSchema": {}},
-    ])
-    assert all(t.family == "devtools" for t in tools)
-    assert len(tools) == 2
+    asyncio.run(run())

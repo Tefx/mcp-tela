@@ -1,95 +1,81 @@
-"""Audit CLI command surface.
-
-Provides the ``tela audit`` command for querying audit log entries.
-"""
+"""Display one bounded page of operator audit history."""
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
+from pathlib import Path
 
-from tela.core.models import AuditEntry
-from tela.commands.remote_state import query_remote_state
+from tela.commands.remote_state import query_operator_audit
 from tela.shell.result import Result
 
 
+def _parse_timestamp(value: str) -> datetime:
+    timestamp = datetime.fromisoformat(value)
+    if timestamp.tzinfo is None:
+        raise ValueError("expected timezone")
+    return timestamp
+
+
 def audit_command(
+    *,
+    credential_file: Path,
+    server: str | None = None,
     since: str | None = None,
+    cursor: str | None = None,
     limit: int = 100,
     json_output: bool = False,
 ) -> Result[int, str]:
-    """Query and display audit log entries.
+    """Apply the time filter to the returned page without consuming its cursor."""
+    if limit <= 0:
+        return Result(error="AUDIT_QUERY_ERROR: --limit must be positive")
+    try:
+        threshold = _parse_timestamp(since) if since is not None else None
+    except ValueError:
+        return Result(
+            error="AUDIT_QUERY_ERROR: --since requires an ISO-8601 timestamp with timezone"
+        )
 
-    Examples:
-        >>> callable(audit_command)
-        True
-
-    Args:
-        since: ISO-8601 timestamp or relative duration filter.
-        limit: Maximum entries to return.
-        json_output: Whether to output JSON.
-
-    Returns:
-        Result with process exit code.
-    """
-    run_result = _run_audit_command(since=since, limit=limit, json_output=json_output)
-    if run_result.is_err:
-        return Result(error=run_result.error)
-    return Result(value=0)
-
-
-# @shell_complexity: command handles query errors and dual output formatting.
-def _run_audit_command(
-    since: str | None,
-    limit: int,
-    json_output: bool,
-) -> Result[None, str]:
-    """Execute audit query and render entries."""
-
-    remote_state_result = query_remote_state()
-    if remote_state_result.is_err:
-        return Result(error=remote_state_result.error)
-    assert remote_state_result.value is not None
-
-    entries_result = _filter_entries(
-        entries=remote_state_result.value.audit_entries,
-        since=since,
-        limit=limit,
+    queried = query_operator_audit(
+        credential_file=credential_file, server=server, cursor=cursor, limit=limit
     )
-    if entries_result.is_err:
-        return Result(error=entries_result.error)
-    assert entries_result.value is not None
-    entries = entries_result.value
+    page = queried.value
+    if page is None:
+        return Result(error=queried.error)
+    try:
+        entries = [
+            entry
+            for entry in page.entries
+            if threshold is None or _parse_timestamp(entry.timestamp) >= threshold
+        ]
+    except ValueError:
+        return Result(error="OPERATOR_INVALID_RESPONSE: invalid audit entry timestamp")
 
     if json_output:
-        for entry in entries:
-            print(entry.model_dump_json())
-        return Result(value=None)
-
-    for entry in entries:
-        verdict = entry.verdict.value.upper()
         print(
-            f"[{entry.timestamp}] {verdict} {entry.tool_name} ({entry.server_name}) profile={entry.profile_id}"
+            json.dumps(
+                {
+                    "entries": [entry.model_dump(mode="json") for entry in entries],
+                    "next_cursor": page.next_cursor,
+                    "has_more": page.has_more,
+                },
+                indent=2,
+            )
         )
-    return Result(value=None)
-
-
-def _filter_entries(
-    *, entries: list[AuditEntry], since: str | None, limit: int
-) -> Result[list[AuditEntry], str]:
-    """Apply ``since`` and ``limit`` filtering to audit entries."""
-
-    filtered = entries
-    if since is not None:
-        try:
-            since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
-        except ValueError:
-            return Result(error=f"AUDIT_QUERY_ERROR: invalid timestamp format: {since}")
-
-        filtered = [
-            entry
-            for entry in entries
-            if datetime.fromisoformat(entry.timestamp.replace("Z", "+00:00"))
-            >= since_dt
-        ]
-
-    return Result(value=filtered[-limit:])
+    else:
+        if not entries:
+            print("No matching audit entries on this page.")
+        for entry in entries:
+            attempt = (
+                f"{entry.attempt.hop}#{entry.attempt.number}"
+                if entry.attempt
+                else "call"
+            )
+            print(
+                f"[{entry.timestamp}] {entry.verdict.value.upper()} {entry.tool_name} "
+                f"({entry.server_name}) profile={entry.profile_id} call_id={entry.call_id} "
+                f"attempt={attempt} outcome={entry.outcome.value}"
+            )
+        if page.next_cursor is not None:
+            print(f"Next cursor: {page.next_cursor}")
+    return Result(value=0)

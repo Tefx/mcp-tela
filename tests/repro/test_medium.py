@@ -73,15 +73,15 @@ class TestM6BoundedAuditStore:
 
     def test_max_entries_eviction(self) -> None:
         from tela.shell.audit import (
-            audit_set_max_entries,
+            audit_init,
             audit_write,
             clear_audit_entries,
             get_audit_entries,
         )
-        from tela.core.models import AuditEntry
+        from tela.core.models import AuditConfig, AuditEntry
 
         clear_audit_entries()
-        asyncio.run(audit_set_max_entries(5))
+        assert asyncio.run(audit_init(AuditConfig(output=None, max_entries=5))).is_ok
 
         async def write_ten():
             for i in range(10):
@@ -100,12 +100,12 @@ class TestM6BoundedAuditStore:
         entries_result = get_audit_entries()
         assert entries_result.is_ok and entries_result.value is not None
         entries = entries_result.value
-        assert len(entries) <= 5
+        assert len(entries) == 5
         # Oldest should be evicted, newest preserved
         assert entries[-1].tool_name == "tool_9"
 
         # Reset
-        asyncio.run(audit_set_max_entries(10000))
+        assert asyncio.run(audit_init(AuditConfig(output=None))).is_ok
 
 
 # M7 ledger: the 0.3 contract retires the standalone distribution, not MCP.

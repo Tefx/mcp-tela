@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC
 from enum import Enum
-import re
-from typing import Annotated, Literal, Self, TypedDict
+from sys import maxsize
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     AfterValidator,
@@ -22,32 +21,6 @@ from pydantic import (
 from tela.core.reaper_config import ReaperPolicyConfig
 
 
-_CAPABILITY_TOKEN_DATETIME_PATTERN = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
-)
-
-
-def _validate_capability_token_datetime(value: str) -> str:
-    """Validate canonical CapabilityToken date-time fields.
-
-    Examples:
-        >>> _validate_capability_token_datetime("2026-01-01T00:00:00Z")
-        '2026-01-01T00:00:00Z'
-    """
-
-    if _CAPABILITY_TOKEN_DATETIME_PATTERN.fullmatch(value) is None:
-        raise ValueError(
-            "must be a canonical date-time with timezone (RFC3339/JSON-schema date-time)"
-        )
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError("must be a valid date-time") from exc
-    if parsed.tzinfo is None:
-        raise ValueError("must include timezone information")
-    return value
-
-
 # --- Enumerations ---
 
 
@@ -58,13 +31,6 @@ class Posture(str, Enum):
     READ_ONLY = "read_only"
     READ_WRITE = "read_write"
     DESTRUCTIVE = "destructive"
-
-
-class AuthMode(str, Enum):
-    """Authentication mode for gateway startup."""
-
-    TOKEN = "token"
-    OPEN = "open"
 
 
 class CredentialRole(str, Enum):
@@ -84,14 +50,6 @@ class GatewayTransport(str, Enum):
     STDIO = "stdio"
     SSE = "sse"
     HTTP = "http"
-
-
-class DefaultProfileResolutionStatus(str, Enum):
-    """Outcome contract for open-mode default-profile resolution."""
-
-    RESOLVED = "resolved"
-    MISSING = "missing"
-    AMBIGUOUS = "ambiguous"
 
 
 class EnforcementVerdict(str, Enum):
@@ -181,13 +139,8 @@ class AuditConfig(_ConfigModel):
     """Audit logging contract shape."""
 
     level: AuditLevel = AuditLevel.L2
-    output: Identifier = "~/.tela/audit.jsonl"
-
-
-class _ConfigReaperPolicy(ReaperPolicyConfig):
-    """Use the shared reaper fields and defaults with strict file admission."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    output: Identifier | None = "~/.tela/audit.jsonl"
+    max_entries: int = Field(default=10_000, strict=True, ge=0, le=maxsize)
 
 
 class TelaConfig(_ConfigModel):
@@ -197,44 +150,7 @@ class TelaConfig(_ConfigModel):
     servers: dict[Identifier, ServerConfig] = Field(default_factory=dict)
     profiles: dict[Identifier, ProfileConfig] = Field(default_factory=dict)
     audit: AuditConfig = Field(default_factory=AuditConfig)
-    reaper: ReaperPolicyConfig = Field(default_factory=_ConfigReaperPolicy)
-
-    @field_validator("reaper", mode="before")
-    @classmethod
-    def _validate_reaper(cls, value: object) -> ReaperPolicyConfig:
-        if isinstance(value, ReaperPolicyConfig):
-            value = value.model_dump()
-        return _ConfigReaperPolicy.model_validate(value)
-
-
-class CapabilityToken(BaseModel):
-    """Token presented by upstream client at connection time.
-
-    The canonical identity field is ``profile_id``. Legacy alias fields are
-    rejected fail-closed before authorization.
-
-    Examples:
-        >>> tok = CapabilityToken(token_id="tok_1", profile_id="dev", persona_ref="persona.dev", instance_id="inst-1", issued_at="2026-01-01T00:00:00Z", expires_at="2026-12-31T23:59:59Z", token_version="0.1.0", signature="abc")
-        >>> tok.profile_id
-        'dev'
-    """
-
-    model_config = {"extra": "forbid"}
-
-    token_id: str = Field(pattern=r"^tok_")
-    profile_id: str
-    persona_ref: str
-    instance_id: str
-    max_depth: int | None = Field(default=None, ge=0, strict=True)
-    issued_at: str
-    expires_at: str
-    token_version: Literal["0.1.0"]
-    signature: str
-
-    @field_validator("issued_at", "expires_at")
-    @classmethod
-    def _validate_canonical_datetime(cls, value: str) -> str:
-        return _validate_capability_token_datetime(value)
+    reaper: ReaperPolicyConfig = Field(default_factory=ReaperPolicyConfig)
 
 
 # --- Runtime Types ---
@@ -308,47 +224,11 @@ class ResolvedTool(BaseModel):
     meta: dict[str, object] | None = None
 
 
-class ProviderInfo(TypedDict):
-    """Per-provider summary returned by tela_list_providers."""
-
-    provider_name: str
-    profile_id: str
-    status: str  # "connected" | "disconnected" | "failed"
-    tool_prefix: str | None
-    tool_count: int
-    tool_names: list[str]  # post-enforcement-filter exposed names
-
-
-class ProfileInfo(TypedDict):
-    """Per-profile summary returned by tela_list_profiles.
-
-    Canonical schema (hard cut): ``profile_id``, ``capabilities``, ``default``.
-    No retired payload keys are emitted.
-    """
-
-    profile_id: str
-    capabilities: dict[str, str]
-    default: bool
-
-
 class ConnectionContext(BaseModel):
     """Per-connection state for an upstream client.
 
     The canonical identity field is ``profile_id``. All shared
     runtime/audit/tool-facing surfaces bind canonical ``profile_id`` only.
-
-    Recovery-critical fields (idle reconnect / explicit re-initialize):
-    - ``init_mode``: Records which auth path established this connection
-      (TOKEN or OPEN). Cannot be derived from empty initialize — required
-      for correct reconnect semantics.
-    - ``client_info_snapshot``: Preserves the clientInfo dict from MCP
-      initialize. For token mode, carries the original capability-token
-      fields needed for revalidation. Without this snapshot, reconnect
-      cannot re-derive the token validation context.
-    - ``bridge_connection_id``: Records the HTTP /connect bridge
-      connection ID when the upstream client connected via bridge. Allows
-      the gateway to correlate initialized MCP sessions back to their
-      /connect-registration.
     """
 
     model_config = {"extra": "forbid"}
@@ -358,10 +238,7 @@ class ConnectionContext(BaseModel):
     connected_at: str
     tool_call_count: int = 0
     last_activity: str = ""
-    init_mode: AuthMode | None = None
-    client_info_snapshot: dict[str, str] | None = None
-    bridge_connection_id: str | None = None
-    # Unbound contexts are accepted for legacy callers until the MCP cutover.
+    # System audit events are unbound; MCP sessions require a full grant.
     grant_id: Identifier | None = None
     grant_digest: Identifier | None = None
     subject: Identifier | None = None
@@ -452,22 +329,14 @@ class GatewayStatus(BaseModel):
 
 
 class LockfileData(BaseModel):
-    """Persisted gateway lockfile contract.
+    """Persisted gateway metadata for local discovery, not authentication."""
 
-    Required fields:
-    - pid: Process id of the running gateway.
-    - host: Host bound by gateway startup.
-    - port: Port bound by gateway startup.
-    - token: Bearer token stored for local client reuse.
-    - started_at: ISO-8601 start timestamp.
-    - config_path: Source config path used at startup.
-    - version: Gateway/runtime contract version.
-    """
+    # Legacy lockfiles may contain secrets; do not echo values in parse errors.
+    model_config = {"extra": "forbid", "hide_input_in_errors": True}
 
     pid: int
     host: str
     port: int
-    token: str
     started_at: str
     config_path: str
     version: str
@@ -476,31 +345,9 @@ class LockfileData(BaseModel):
 class HealthResponse(BaseModel):
     """Liveness response for `GET /health`."""
 
-    status: Literal["ok"] = "ok"
+    ok: Literal[True] = True
     pid: int
-
-
-class StatusResponse(GatewayStatus):
-    """Full runtime status response for `GET /status`."""
-
-    connections: list[ConnectionContext] = Field(default_factory=list)
-    audit_entries: list[AuditEntry] = Field(default_factory=list)
-
-
-class ConnectRequest(BaseModel):
-    """Registration payload for bridge connection endpoints."""
-
-    model_config = {"extra": "forbid"}
-
-    server_name: str = Field(strict=True)
-
-
-class DisconnectRequest(BaseModel):
-    """Deregistration payload for bridge connection endpoints."""
-
-    model_config = {"extra": "forbid"}
-
-    connection_id: str = Field(strict=True)
+    version: str
 
 
 class TelaError(BaseModel):
@@ -509,60 +356,3 @@ class TelaError(BaseModel):
     code: str
     message: str
     details: dict | None = None
-
-
-# --- Contract dataclasses ---
-
-
-@dataclass(frozen=True)
-class RuntimeBindingContract:
-    """CLI-to-gateway runtime binding authority for `tela start`.
-
-    Contract semantics:
-    - `transport=GatewayTransport.STDIO` when CLI omits `--port`.
-    - `transport=GatewayTransport.HTTP` when CLI provides `--port` (default remote).
-    - `transport=GatewayTransport.SSE` when CLI provides `--port --transport sse`.
-    - `cli_default_profile` reflects `--default-profile` without guessing.
-    """
-
-    config_path: str
-    transport: GatewayTransport
-    port: int | None
-    cli_default_profile: str | None
-
-
-@dataclass(frozen=True)
-class InitializeProfileBinding:
-    """Explicit upstream initialize profile-binding contract for open mode.
-
-    `status` captures acceptance outcome. If status is not `RESOLVED`,
-    `resolved_default_profile` must remain `None` and initialization must be
-    rejected by the shell boundary.
-    """
-
-    status: DefaultProfileResolutionStatus
-    resolved_default_profile: str | None
-
-
-@dataclass(frozen=True)
-class TokenInitBinding:
-    """Token-mode initialize binding contract.
-
-    Binds a capability token validation result to the connection's profile.
-    Shell must reject initialization if `token_result.verdict` is DENY.
-
-    The canonical identity field is ``profile_id`` and all shared surfaces bind
-    that canonical identity only.
-
-    Examples:
-        >>> from tela.core.models import EnforcementResult, EnforcementVerdict
-        >>> result = EnforcementResult(verdict=EnforcementVerdict.ALLOW)
-        >>> binding = TokenInitBinding(token_result=result, profile_id="dev")
-        >>> binding.profile_id
-        'dev'
-        >>> binding.token_result.verdict
-        <EnforcementVerdict.ALLOW: 'allow'>
-    """
-
-    token_result: EnforcementResult
-    profile_id: str

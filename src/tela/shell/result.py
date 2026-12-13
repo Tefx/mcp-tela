@@ -1,8 +1,7 @@
 """Shell Result type for I/O boundaries.
 
-Canonical location for the Result[T, E] type used by all Shell modules.
-Previously defined in config_loader.py, moved here to avoid misleading
-import dependencies.
+Use for fallible boundary operations. Infallible snapshots, projections and
+state transitions return their values directly.
 """
 
 from __future__ import annotations

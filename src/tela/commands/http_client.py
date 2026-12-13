@@ -1,49 +1,65 @@
-"""Shared HTTP request → retry → backoff → Result skeleton.
-
-Provides ``retry_http_request`` which centralizes the urllib request
-construction and retry/backoff semantics used across tela's connect
-bridge HTTP call sites. Response parsing, session handling, and payload
-interpretation remain in the caller.
-
-Architecture
-============
-
-This module owns **only** the request/retry/backoff/result skeleton:
-
-- Building the ``urllib_request.Request`` from caller-supplied parameters
-- Executing ``urlopen`` with configurable timeout
-- Retrying on 503 status codes (opt-in via ``retry_on_503``)
-- Retrying on transient connection errors (opt-in via ``retry_on_transient``)
-- Conditional 503 retry via caller-supplied predicate
-  (``is_503_retryable``) for domain-specific contract checks
-- Linear backoff between retries (``backoff_seconds * attempt``)
-- Returning ``Result[HTTPResponse, str]`` on success or exhaustion
-
-What this module does **not** own:
-
-- Response body/header parsing (caller responsibility)
-- Bearer header construction (caller passes ``headers`` dict)
-- Session/lifecycle management (caller responsibility)
-- Error message semantics beyond the generic ``HTTP_{code}`` /
-  ``HTTP_CONNECT_ERROR`` prefixes
-- 503 contract interpretation (caller provides ``is_503_retryable``)
-"""
+"""Control-plane HTTP; MCP data requests use the single-attempt executor."""
 
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import time
-from typing import Callable
+from collections.abc import Callable
+from typing import IO
 from urllib import error as urllib_error
 from urllib import request as urllib_request
+from urllib.parse import SplitResult, urlsplit
 
+from tela.core.bearer import extract_bearer_from_header_value
 from tela.core.http_transient import is_transient_url_error as _is_transient_url_error
+from tela.core.models import CredentialRole
 from tela.shell.result import Result
 
 
-# @shell_complexity: retry/backoff loop branches on HTTPError code, transient
-# classification, 503 predicate, and attempt exhaustion — inherent to the
-# retry skeleton.
+class _NoRedirect(urllib_request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib_request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> None:
+        # A redirect must not forward gateway credentials to a different target.
+        return None
+
+
+_opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), _NoRedirect())
+
+
+def gateway_http_url(url: str) -> SplitResult | None:
+    """Validate a direct gateway URL without rendering it in diagnostics."""
+    if any(ord(char) < 33 or ord(char) == 127 for char in url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.hostname is None
+            or parsed.port == 0
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or parsed.scheme not in {"http", "https"}
+        ):
+            return None
+    except ValueError:
+        return None
+    if parsed.scheme == "http":
+        try:
+            if not ipaddress.ip_address(parsed.hostname).is_loopback:
+                return None
+        except ValueError:
+            return None
+    return parsed
+
+
 def retry_http_request(
     *,
     url: str,
@@ -56,85 +72,74 @@ def retry_http_request(
     retry_on_503: bool = True,
     retry_on_transient: bool = True,
     is_503_retryable: Callable[[urllib_error.HTTPError], bool] | None = None,
+    credential_role: CredentialRole | None = None,
 ) -> Result[http.client.HTTPResponse, str]:
-    """Execute an HTTP request with retry and backoff on transient failures.
+    """Retry only read-only control-plane observations; never replay a POST.
 
-    Performs up to ``max_retries + 1`` attempts. On success, returns the
-    open ``http.client.HTTPResponse`` — the caller **must** close it
-    (preferably via ``with result.value:`` or ``result.value.close()``).
-
-    Retry conditions:
-
-    - **503**: Retried when ``retry_on_503=True``, attempts remain, AND
-      (if ``is_503_retryable`` is provided) the predicate returns ``True``.
-      When ``is_503_retryable`` is ``None``, all 503 responses are retried
-      when ``retry_on_503=True`` (legacy behavior).
-    - **Transient URLError**: Retried when ``retry_on_transient=True``,
-      the error is classified as transient by ``_is_transient_url_error``,
-      and attempts remain.
-
-    Backoff is linear: ``backoff_seconds * (attempt + 1)``. Attempt
-    numbering starts at 0.
-
-    ``_post_json_once`` (single attempt, no retry) maps to
-    ``max_retries=0, retry_on_503=False, retry_on_transient=False``.
-    ``_post_json`` (transient retry with backoff) maps to
-    ``max_retries=3, retry_on_503=True, retry_on_transient=True``.
-    ``_post_mcp_message`` (MCP-specific 503 contract check) maps to
-    ``retry_on_503=True, is_503_retryable=_is_mcp_transient_warming_error``.
-
-    Args:
-        url: Full URL to request.
-        method: HTTP method (default ``"POST"``).
-        headers: Complete request headers — caller constructs including
-            ``Authorization``. This preserves Bearer header semantics at
-            the edge.
-        data: Request body bytes, or ``None`` for bodyless requests.
-        max_retries: Maximum retry attempts (0 = single attempt, no retry).
-        timeout_seconds: Per-attempt socket timeout.
-        backoff_seconds: Base backoff interval (multiplied by attempt number).
-        retry_on_503: Whether to retry on HTTP 503 responses.
-        retry_on_transient: Whether to retry on transient URLErrors.
-        is_503_retryable: Optional caller-supplied predicate that determines
-            whether a specific 503 response should be retried. Receives the
-            ``HTTPError`` exception; must return ``True`` to allow retry,
-            ``False`` to fail immediately. The predicate may read the
-            error response body (e.g. to check a transient contract). When
-            ``None``, all 503 responses are retried if ``retry_on_503=True``.
-
-    Returns:
-        ``Result`` with the open ``HTTPResponse`` on success, or an error
-        string (``HTTP_{code}: {url}`` or ``HTTP_CONNECT_ERROR: {reason}``)
-        on failure.
+    Operator callers must identify their credential as operator-sourced. The
+    HTTP server remains the authority that verifies the actual credential.
+    Successful responses are open and must be closed by the caller.
     """
-    last_error: str = ""
-    for attempt in range(max_retries + 1):
-        request = urllib_request.Request(
-            url,
-            data=data,
-            method=method,
-            headers=headers,
+    parsed = gateway_http_url(url)
+    if parsed is None:
+        return Result(
+            error="HTTP_INVALID_URL: expected HTTPS or a loopback HTTP gateway"
         )
+    method = method.upper()
+    auth_names = [key for key in headers if key.lower() == "authorization"]
+    path = parsed.path
+    public_probe = path == "/health" and method == "GET"
+    if public_probe:
+        headers = {
+            key: value for key, value in headers.items() if key not in auth_names
+        }
+        auth_names = []
+    if len(auth_names) > 1 or (
+        auth_names and extract_bearer_from_header_value(headers[auth_names[0]]) is None
+    ):
+        return Result(
+            error="HTTP_CREDENTIAL_ROLE: expected one unambiguous Bearer credential"
+        )
+    if path == "/status" or path.startswith("/operator/"):
+        if credential_role is not CredentialRole.OPERATOR or not auth_names:
+            return Result(error="HTTP_CREDENTIAL_ROLE: operator credential required")
+        if any(char in path for char in "%\\;") or any(
+            segment in {"", ".", ".."} for segment in path[1:].split("/")
+        ):
+            return Result(error="HTTP_INVALID_URL: expected a canonical operator route")
+    elif (
+        path.rstrip("/") == "/mcp"
+        or (credential_role is not None and not public_probe)
+        or auth_names
+    ):
+        return Result(
+            error="HTTP_CREDENTIAL_ROLE: route not supported by control-plane client"
+        )
+
+    read_only = method in {"GET", "HEAD"} and data is None
+    retries = max(0, max_retries) if read_only else 0
+    request = urllib_request.Request(url, data=data, method=method, headers=headers)
+    for attempt in range(retries + 1):
         try:
-            response = urllib_request.urlopen(request, timeout=timeout_seconds)
-            return Result(value=response)
+            return Result(value=_opener.open(request, timeout=timeout_seconds))
         except urllib_error.HTTPError as exc:
-            if exc.code == 503 and retry_on_503 and attempt < max_retries:
-                # If caller provided a 503 predicate, defer the retry
-                # decision to it; otherwise retry unconditionally.
-                if is_503_retryable is not None and not is_503_retryable(exc):
-                    return Result(error=f"HTTP_{exc.code}: {url}")
-                time.sleep(backoff_seconds * (attempt + 1))
-                continue
-            return Result(error=f"HTTP_{exc.code}: {url}")
+            code = exc.code
+            with exc:
+                if (
+                    code != 503
+                    or not retry_on_503
+                    or attempt == retries
+                    or (is_503_retryable is not None and not is_503_retryable(exc))
+                ):
+                    return Result(error=f"HTTP_{code}: gateway request failed")
         except urllib_error.URLError as exc:
-            last_error = f"HTTP_CONNECT_ERROR: {exc.reason}"
             if (
                 not retry_on_transient
+                or attempt == retries
                 or not _is_transient_url_error(exc)
-                or attempt == max_retries
             ):
-                return Result(error=last_error)
-            time.sleep(backoff_seconds * (attempt + 1))
-
-    return Result(error=last_error)
+                return Result(error="HTTP_CONNECT_ERROR: gateway connection failed")
+        except (OSError, http.client.HTTPException, ValueError):
+            return Result(error="HTTP_CONNECT_ERROR: gateway connection failed")
+        time.sleep(backoff_seconds * (attempt + 1))
+    raise RuntimeError("unreachable HTTP retry loop exit")

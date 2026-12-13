@@ -1,55 +1,38 @@
-"""Connections CLI command surface.
-
-Provides the ``tela connections`` command for listing active upstream connections.
-"""
+"""Inspect live gateway sessions, not cached client process attachments."""
 
 from __future__ import annotations
+
 import json
+from dataclasses import asdict
+from pathlib import Path
 
-from tela.shell.result import Result
 from tela.commands.remote_state import query_remote_state
+from tela.shell.result import Result
 
 
-def connections_command(json_output: bool = False) -> Result[int, str]:
-    """List active upstream connections.
-
-    Examples:
-        >>> callable(connections_command)
-        True
-
-    Args:
-        json_output: Whether to output JSON.
-
-    Returns:
-        Result with process exit code.
-    """
-    result = _run_connections_command(json_output=json_output)
-    if result.is_err:
-        return Result(error=result.error)
-    return Result(value=0)
-
-
-# @shell_complexity: command handles transport errors and two output shapes.
-def _run_connections_command(json_output: bool) -> Result[None, str]:
-    """Execute connections command and print output."""
-
-    remote_state_result = query_remote_state()
-    if remote_state_result.is_err:
-        return Result(error=remote_state_result.error)
-    assert remote_state_result.value is not None
-    conns = remote_state_result.value.connections
+def connections_command(
+    *, credential_file: Path, server: str | None = None, json_output: bool = False
+) -> Result[int, str]:
+    queried = query_remote_state(credential_file=credential_file, server=server)
+    if queried.value is None:
+        return Result(error=queried.error)
+    sessions = queried.value.connections
     if json_output:
-        print(json.dumps([c.model_dump() for c in conns], indent=2))
-        return Result(value=None)
-
-    if not conns:
+        rows = []
+        for session in sessions:
+            row = asdict(session)
+            if (deadline := session.grant_expires_at) is not None:
+                row["grant_expires_at"] = deadline.isoformat()
+            rows.append(row)
+        print(json.dumps(rows, indent=2))
+    elif not sessions:
         print("No active connections.")
-        return Result(value=None)
-
-    for connection in conns:
-        print(
-            f"  {connection.connection_id} "
-            f"profile={connection.profile_id} "
-            f"since={connection.connected_at}"
-        )
-    return Result(value=None)
+    else:
+        for session in sessions:
+            print(
+                f"  {session.connection_id} profile={session.profile_id} "
+                f"since={session.connected_at} last_activity={session.last_activity} "
+                f"in_flight={session.in_flight} calls={session.tool_call_count} "
+                f"grant_expires_at={session.grant_expires_at or 'none'}"
+            )
+    return Result(value=0)

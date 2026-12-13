@@ -1,276 +1,130 @@
-"""Idle shutdown manager for HTTP gateway.
+"""Process idle uses live MCP connections and independently settling work.
 
-Tracks active bridge connections and triggers graceful shutdown when all
-connections are closed and the idle timeout expires.
-
-Contract: docs/INTERFACES.md §7.2
-
-Semantics:
-- Increment count on /connect, decrement on /disconnect
-- Start idle timer when count reaches 0
-- Expiry triggers shutdown callback
-- New connection resets idle timer
-- timeout_seconds=0 disables auto-shutdown
-- asyncio.Lock protects concurrent connect/disconnect
+All transitions run on the gateway event loop. Call ``refresh_process_idle``
+after publishing a session; cleanup and the dispatch scope notify directly.
+The launcher owns process ownership checks. The idle callback should signal
+stop before its first suspension; the launcher then owns teardown.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Awaitable, Callable
+import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 
-from tela.shell.result import Result
+from tela.shell.gateway_runtime import get_runtime_connections_snapshot
+
+logger = logging.getLogger(__name__)
+_in_flight: Counter[str] = Counter()
+
+
+def in_flight_count(connection_id: str | None = None) -> int:
+    """Return the per-session or process-wide count of unsettled work."""
+    return _in_flight.total() if connection_id is None else _in_flight[connection_id]
+
+
+@contextmanager
+def track_in_flight(connection_id: str) -> Iterator[None]:
+    """Internal accounting scope; admission belongs to connection_lifecycle."""
+    _in_flight[connection_id] += 1
+    try:
+        refresh_process_idle()
+        yield
+    finally:
+        _in_flight[connection_id] -= 1
+        if not _in_flight[connection_id]:
+            del _in_flight[connection_id]
+        refresh_process_idle()
 
 
 class IdleShutdownManager:
-    """Manages connection tracking and idle-timer-based shutdown.
-
-    Thread safety: All mutable state is protected by asyncio.Lock.
-    Single-instance: Module-level singleton pattern.
-
-    Attributes:
-        timeout_seconds: Idle timeout in seconds. 0 disables auto-shutdown.
-        shutdown_callback: Async callback invoked on idle expiry.
-    """
+    """Schedule one idle deadline while both live connections and work are zero."""
 
     def __init__(
         self,
         timeout_seconds: float,
         shutdown_callback: Callable[[], Awaitable[None]],
     ) -> None:
-        """Initialize idle shutdown manager.
-
-        Args:
-            timeout_seconds: Idle timeout in seconds. 0 disables auto-shutdown.
-            shutdown_callback: Async callback invoked on idle expiry.
-        """
-        self._timeout_seconds = timeout_seconds
+        self.timeout_seconds = timeout_seconds
         self._shutdown_callback = shutdown_callback
-        self._connection_count = 0
-        self._lock = asyncio.Lock()
-        self._idle_handle: asyncio.Task[None] | None = None
-
-    @property
-    def timeout_seconds(self) -> float:
-        """Return configured idle timeout in seconds."""
-        return self._timeout_seconds
+        self._timer: asyncio.Task[None] | None = None
+        self._shutdown: asyncio.Task[None] | None = None
+        self._closed = False
 
     @property
     def connection_count(self) -> int:
-        """Return current connection count.
+        return len(get_runtime_connections_snapshot())
 
-        Note: This is a snapshot and may be stale immediately after access.
-        Used for diagnostics and status queries.
-        """
-        return self._connection_count
+    def _busy(self) -> bool:
+        return bool(in_flight_count() or self.connection_count)
 
-    @property
-    def is_shutdown_disabled(self) -> bool:
-        """Return True if idle shutdown is disabled (timeout == 0)."""
-        return self._timeout_seconds <= 0
+    def refresh(self) -> None:
+        """Observe a lifecycle change without resetting an uninterrupted idle period."""
+        if self._closed or self.timeout_seconds <= 0 or self._shutdown is not None:
+            return
+        if self._busy():
+            self._cancel_timer()
+        elif self._timer is None:
+            self._timer = asyncio.create_task(self._wait_for_idle_deadline())
 
-    async def increment(self) -> Result[None, str]:
-        """Increment connection count, canceling any pending idle timer.
+    def _cancel_timer(self) -> asyncio.Task[None] | None:
+        task = self._timer
+        if task is not None:
+            task.cancel()
+            self._timer = None
+        return task
 
-        Returns:
-            Result[None, str] on success, or error string on failure.
-
-        Examples:
-            >>> import asyncio
-            >>> async def dummy_shutdown(): pass
-            >>> mgr = IdleShutdownManager(30.0, dummy_shutdown)
-            >>> result = asyncio.run(mgr.increment())
-            >>> result.is_ok
-            True
-            >>> mgr.connection_count
-            1
-        """
-        async with self._lock:
-            self._connection_count += 1
-            await self._cancel_idle_timer()
-
-        return Result(value=None)
-
-    async def decrement(self) -> Result[None, str]:
-        """Decrement connection count, starting idle timer when reaching 0.
-
-        Returns:
-            Result[None, str] on success, or error string on failure.
-
-        Raises:
-            RuntimeError: If connection count would go negative (bug).
-
-        Examples:
-            >>> import asyncio
-            >>> async def dummy_shutdown(): pass
-            >>> mgr = IdleShutdownManager(30.0, dummy_shutdown)
-            >>> _ = asyncio.run(mgr.increment())
-            >>> result = asyncio.run(mgr.decrement())
-            >>> result.is_ok
-            True
-            >>> mgr.connection_count
-            0
-        """
-        async with self._lock:
-            if self._connection_count <= 0:
-                # This is a bug: more disconnects than connects
-                return Result(
-                    error="CONNECTION_COUNT_UNDERFLOW: disconnect called without matching connect"
-                )
-
-            self._connection_count -= 1
-
-            if self._connection_count == 0 and not self.is_shutdown_disabled:
-                await self._start_idle_timer()
-
-        return Result(value=None)
-
-    async def reset(self) -> Result[None, str]:
-        """Reset manager state: cancel timer and reset connection count.
-
-        Called during gateway shutdown to clear state.
-
-        Returns:
-            Result[None, str] on success.
-
-        Examples:
-            >>> import asyncio
-            >>> async def dummy_shutdown(): pass
-            >>> mgr = IdleShutdownManager(30.0, dummy_shutdown)
-            >>> _ = asyncio.run(mgr.increment())
-            >>> result = asyncio.run(mgr.reset())
-            >>> result.is_ok
-            True
-            >>> mgr.connection_count
-            0
-        """
-        async with self._lock:
-            await self._cancel_idle_timer()
-            self._connection_count = 0
-
-        return Result(value=None)
-
-    async def _cancel_idle_timer(self) -> None:
-        """Cancel any pending idle timer. Must be called with lock held."""
-        if self._idle_handle is not None:
-            self._idle_handle.cancel()
+    async def _wait_for_idle_deadline(self) -> None:
+        await asyncio.sleep(self.timeout_seconds)
+        self._timer = None
+        if not self._busy():
+            self._shutdown = asyncio.current_task()
             try:
-                await self._idle_handle
-            except asyncio.CancelledError:
-                pass
-            self._idle_handle = None
+                await self._shutdown_callback()
+            except Exception:
+                logger.exception("Idle shutdown callback failed")
 
-    async def _start_idle_timer(self) -> None:
-        """Start idle timer. Must be called with lock held.
-
-        Precondition: connection_count == 0 and not is_shutdown_disabled.
-        """
-        # Create background task for idle expiry
-        self._idle_handle = asyncio.create_task(self._idle_timer_expired())
-
-    async def _idle_timer_expired(self) -> None:
-        """Callback for idle timer expiry. Triggers shutdown callback."""
-        try:
-            await asyncio.sleep(self._timeout_seconds)
-
-            # Timer expired without cancellation - trigger shutdown
-            await self._shutdown_callback()
-        except asyncio.CancelledError:
-            # Timer was cancelled (new connection arrived) - do nothing
-            pass
+    async def close(self) -> None:
+        """Disarm the timer and settle an already-started shutdown callback."""
+        self._closed = True
+        if (timer := self._cancel_timer()) is not None:
+            await asyncio.gather(timer, return_exceptions=True)
+        if self._shutdown is not None and self._shutdown is not asyncio.current_task():
+            await self._shutdown
 
 
-# Module-level singleton (lazily initialized)
 _manager: IdleShutdownManager | None = None
 
 
-# @invar:allow shell_result: accessor returns manager instance directly, not a failable I/O boundary.
-# @shell_orchestration: module-level singleton accessor for idle shutdown runtime state.
 def get_idle_manager() -> IdleShutdownManager | None:
-    """Return the module-level idle shutdown manager, or None if not initialized.
-
-    Examples:
-        >>> get_idle_manager() is None
-        True
-    """
     return _manager
+
+
+def refresh_process_idle() -> None:
+    if _manager is not None:
+        _manager.refresh()
 
 
 async def init_idle_manager(
     timeout_seconds: float,
     shutdown_callback: Callable[[], Awaitable[None]],
-) -> Result[IdleShutdownManager, str]:
-    """Initialize the module-level idle shutdown manager.
-
-    Must be called exactly once during gateway startup.
-    Subsequent calls will fail with an error.
-
-    Args:
-        timeout_seconds: Idle timeout in seconds. 0 disables auto-shutdown.
-        shutdown_callback: Async callback invoked on idle expiry.
-
-    Returns:
-        Result[IdleShutdownManager, str] with manager on success.
-
-    Examples:
-        >>> import asyncio
-        >>> async def dummy_shutdown(): pass
-        >>> result = asyncio.run(init_idle_manager(30.0, dummy_shutdown))
-        >>> result.is_ok
-        True
-        >>> result.value.timeout_seconds
-        30.0
-        >>> # Reset global state for test isolation
-        >>> _ = _reset_idle_manager()
-    """
+) -> IdleShutdownManager:
     global _manager
-
     if _manager is not None:
-        return Result(
-            error="IDLE_MANAGER_ALREADY_INITIALIZED: init_idle_manager called multiple times"
-        )
-
-    _manager = IdleShutdownManager(
-        timeout_seconds=timeout_seconds,
-        shutdown_callback=shutdown_callback,
-    )
-
-    return Result(value=_manager)
+        raise RuntimeError("idle shutdown manager already initialized")
+    manager = IdleShutdownManager(timeout_seconds, shutdown_callback)
+    manager.refresh()
+    _manager = manager
+    return manager
 
 
-async def shutdown_idle_manager() -> Result[None, str]:
-    """Shutdown and clear the module-level idle shutdown manager.
-
-    Called during gateway shutdown to clean up state.
-
-    Returns:
-        Result[None, str] on success.
-
-    Examples:
-        >>> import asyncio
-        >>> async def dummy_shutdown(): pass
-        >>> _ = _reset_idle_manager()
-        >>> _ = asyncio.run(init_idle_manager(30.0, dummy_shutdown))
-        >>> result = asyncio.run(shutdown_idle_manager())
-        >>> result.is_ok
-        True
-        >>> get_idle_manager() is None
-        True
-    """
+async def shutdown_idle_manager() -> None:
     global _manager
-
-    if _manager is not None:
-        await _manager.reset()
-        _manager = None
-
-    return Result(value=None)
-
-
-def _reset_idle_manager() -> Result[None, str]:
-    """Reset module-level manager (for test isolation only).
-
-    This is NOT part of the public API.
-    """
-    global _manager
-    _manager = None
-    return Result(value=None)
+    if (manager := _manager) is not None:
+        try:
+            await manager.close()
+        finally:
+            if _manager is manager:
+                _manager = None

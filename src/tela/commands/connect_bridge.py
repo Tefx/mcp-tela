@@ -1,45 +1,44 @@
-# @invar:allow file_size: bridge lifecycle module coordinates framing, forwarding,
-# recovery, readiness, and teardown — further splitting would break lifecycle cohesion.
-"""Bridge runtime for ``tela connect``: stdio framing, MCP forwarding, recovery.
-
-This module owns the bridge lifecycle after endpoint/token resolution:
-
-- **Framed message I/O**: reading/writing MCP JSON-RPC frames from stdio
-- **Forwarding loop**: the ``_forward_stdio_http`` request/response bridge
-- **Bridge lifecycle**: ``run_bridge`` coordinates connect/register/forward/disconnect
-- **Readiness polling**: ``_wait_for_gateway_readiness`` via ``GET /status``
-- **Recovery**: ``_recover_gateway`` for bounded transient-error recovery
-- **HTTP helpers**: ``_post_json``, ``_post_json_once``, ``_post_mcp_message``,
-  ``_get_gateway_status``
-
-Endpoint resolution, token precedence, autostart, and lockfile discovery remain
-in ``connect_cmd`` — the bridge module receives resolved parameters and owns
-the runtime thereafter.
-"""
+"""Own the stdio side of a data-plane MCP session and its HTTP workers."""
 
 from __future__ import annotations
 
-import json
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import Enum, auto
+import io
+from queue import Empty, SimpleQueue
 import signal
 import sys
+from threading import Event, Thread
 import time
-from datetime import datetime, timezone
-from dataclasses import dataclass
-from threading import Event
 from types import FrameType
-from typing import BinaryIO, Callable, Literal
-from urllib import error as urllib_error
-import uuid
+from typing import BinaryIO, Literal
+from uuid import uuid4
 
-from tela.core.bridge_protocol import (
-    BridgeReplayPolicy,
-    bridge_replay_policy,
-    extract_jsonrpc_method,
-    jsonrpc_is_notification,
-    jsonrpc_request_id as _core_jsonrpc_request_id,
-    response_requires_bridge_recovery as _response_requires_bridge_recovery,
+import httpx
+from mcp.types import InitializeResult
+from pydantic import ValidationError
+
+from tela.commands.bridge_http import (
+    BridgeCancelHandle,
+    BridgeHttpError,
+    BridgeHttpResponse,
+    post_mcp_http,
+    stream_mcp_sse_get,
 )
-from tela.core.models import LockfileData, StatusResponse
+from tela.commands.connect_transport import (
+    BridgeMessage,
+    InterruptibleStdin,
+    RequestId,
+    read_framed_message,
+    request_id,
+    rpc_error,
+    rpc_object,
+    write_framed_message,
+)
+from tela.commands.http_client import gateway_http_url
+from tela.core.bearer import is_bearer_token
 from tela.core.classification import (
     AttachmentDisplayState,
     ClientAttachment,
@@ -48,1503 +47,708 @@ from tela.core.classification import (
     RuntimeEventKind,
     RuntimeState,
 )
-from tela.commands.connect_transport import (
-    extract_response_messages,
-    inject_bridge_caller_meta,
-    inject_bridge_connection_id,
-)
-from tela.commands.bridge_http import BridgeHttpError, BridgeHttpResponse, post_mcp_http
-from tela.commands.http_client import retry_http_request
-from tela.shell.result import Result
 from tela.shell.adr008_registry_events import append_runtime_event, upsert_attachment
-
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
+from tela.shell.result import Result
 
 HTTP_TIMEOUT_SECONDS = 10.0
-HTTP_TRANSIENT_RETRIES = 3
-HTTP_TRANSIENT_BACKOFF_SECONDS = 0.5
-BRIDGE_READINESS_MAX_POLLS = 20
-TEARDOWN_RESUME_TIMEOUT_SECONDS = 1.0
+ADMISSION_WAIT_SECONDS = 10.0
+ADMISSION_POLL_SECONDS = 0.25
 HEARTBEAT_INTERVAL_SECONDS = 30.0
 HEARTBEAT_LEASE_SECONDS = 90.0
-
-
-# ---------------------------------------------------------------------------
-# Diagnostic helper
-# ---------------------------------------------------------------------------
-
-
-def _emit_bridge_diagnostic(message: str, connection_id: str) -> None:
-    """Write a diagnostic message to stderr for bridge troubleshooting.
-
-    Diagnostic output goes to stderr because stdout is the MCP transport.
-    Failures to write diagnostics are silently ignored — diagnostics must
-    never interrupt the bridge lifecycle.
-
-    Args:
-        message: Human-readable diagnostic detail.
-        connection_id: Bridge connection identifier for correlation.
-    """
-
-    try:
-        sys.stderr.write(f"tela connect [{connection_id}]: {message}\n")
-        sys.stderr.flush()
-    except OSError:
-        pass
-
-
-# @shell_orchestration: timestamp generation belongs at runtime diagnostic boundary.
-def _utc_timestamp() -> Result[str, str]:
-    """Return an ADR-008 UTC timestamp.
-
-    Returns:
-        Result containing ISO-8601 UTC timestamp with ``Z`` suffix.
-    """
-
-    return Result(value=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
-
-
-# @shell_orchestration: wraps runtime-event model construction and append side effect.
-def _record_runtime_event_best_effort(
-    *,
-    kind: RuntimeEventKind,
-    client_id: str,
-    client_kind: str,
-    details: dict[str, object] | None = None,
-) -> None:
-    """Append an ADR-008 runtime event without interrupting bridge I/O.
-
-    Args:
-        kind: Event kind to append.
-        client_id: Process-scoped client identifier.
-        client_kind: Client kind label.
-        details: Optional structured event details.
-    """
-
-    timestamp_result = _utc_timestamp()
-    timestamp = timestamp_result.value or "1970-01-01T00:00:00Z"
-    event = RuntimeEvent(
-        kind=kind,
-        client_id=client_id,
-        client_kind=client_kind,
-        timestamp=timestamp,
-        details=details or {},
-    )
-    _ = append_runtime_event(event)
-
-
-# @shell_orchestration: wraps attachment model construction and registry upsert side effect.
-def _heartbeat_attachment_best_effort(
-    *,
-    client_id: str = "client_unknown",
-    client_kind: str = "unknown",
-    connected_at: str = "1970-01-01T00:00:00Z",
-    runtime_state: RuntimeState = RuntimeState.ACTIVE,
-    recoverability: Recoverability = Recoverability.RECOVERABLE,
-    display_state: AttachmentDisplayState = AttachmentDisplayState.HEALTHY,
-) -> None:
-    """Upsert the ADR-008 attachment heartbeat without interrupting bridge I/O.
-
-    Args:
-        client_id: Process-scoped client identifier.
-        client_kind: Client kind label.
-        connected_at: Initial attachment timestamp.
-        runtime_state: Current runtime state.
-        recoverability: Current recoverability state.
-        display_state: Current display state.
-    """
-
-    now_result = _utc_timestamp()
-    now = now_result.value or connected_at
-    attachment = ClientAttachment(
-        client_id=client_id,
-        client_kind=client_kind,
-        display_state=display_state,
-        runtime_state=runtime_state,
-        recoverability=recoverability,
-        connected_at=connected_at,
-        last_heartbeat=now,
-    )
-    _ = upsert_attachment(attachment)
-    _record_runtime_event_best_effort(
-        kind=RuntimeEventKind.HEARTBEAT,
-        client_id=client_id,
-        client_kind=client_kind,
-        details={"lease_seconds": HEARTBEAT_LEASE_SECONDS},
-    )
-
-
-# ---------------------------------------------------------------------------
-# Framed message I/O
-# ---------------------------------------------------------------------------
+SESSION_DELETE_TIMEOUT_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
-class BridgeMessage:
-    """One stdio request payload and transport framing metadata."""
-
-    payload: bytes
-    is_content_length_framed: bool
-
-
-@dataclass(frozen=True)
-class ForwardedBridgeResponse:
-    """One recovered forwarding outcome for a single MCP request."""
+class BridgeEndpoint:
+    """A resolved data endpoint. Only the local launcher/discovery owner may vouch for HTTP."""
 
     mcp_url: str
-    bearer_token: str
-    session_id: str | None
-    response_messages: list[bytes]
+    bearer_token: str = field(repr=False)
+    trusted_local_gateway: bool = False
 
 
-@dataclass
-class BridgeRuntimeState:
-    """Mutable bridge runtime state across recovery cycles."""
-
-    base_url: str
-    host: str
-    port: int
-    bearer_token: str
-    recovery_attempts: int = 0
+RecoverEndpoint = Callable[[], Result[BridgeEndpoint, str]]
+RuntimeObserver = Callable[[RuntimeEventKind], None]
 
 
-# @shell_complexity: dual-framing detection requires header parsing branches.
-def read_framed_message(stream: BinaryIO) -> Result[BridgeMessage | None, str]:
-    """Read one MCP JSON-RPC message from stdio transport.
-
-    Supports both Content-Length framed payloads and newline-delimited JSON.
-    """
-
-    while True:
-        line = stream.readline()
-        if line == b"":
-            return Result(value=None)
-        stripped = line.strip()
-        if stripped == b"":
-            continue
-        if line.lower().startswith(b"content-length:"):
-            length_token = line.split(b":", 1)[1].strip()
-            try:
-                content_length = int(length_token)
-            except ValueError:
-                return Result(error="MCP_FORWARD_FAILED: invalid Content-Length header")
-
-            while True:
-                header_line = stream.readline()
-                if header_line == b"":
-                    return Result(
-                        error="MCP_FORWARD_FAILED: EOF while reading MCP headers"
-                    )
-                if header_line in {b"\r\n", b"\n"}:
-                    break
-
-            payload = stream.read(content_length)
-            if len(payload) != content_length:
-                return Result(
-                    error="MCP_FORWARD_FAILED: EOF while reading MCP frame body"
-                )
-            return Result(
-                value=BridgeMessage(payload=payload, is_content_length_framed=True)
-            )
-
-        return Result(
-            value=BridgeMessage(payload=stripped, is_content_length_framed=False)
-        )
+class _Phase(Enum):
+    INITIALIZING = auto()
+    AWAITING_INITIALIZED = auto()
+    ACKNOWLEDGING = auto()
+    ACTIVE = auto()
 
 
-def write_framed_message(
-    stream: BinaryIO, payload: bytes, *, framed: bool
-) -> Result[None, str]:
-    """Write one MCP JSON-RPC message to stdio transport.
+@dataclass(eq=False)
+class _Session:
+    endpoint: BridgeEndpoint
+    framed: bool
+    phase: _Phase = _Phase.INITIALIZING
+    session_id: str | None = None
+    protocol_version: str | None = None
+    deferred: list[BridgeMessage] = field(default_factory=list)
 
-    Args:
-        stream: Output stream (typically stdout).
-        payload: JSON-RPC message bytes.
-        framed: If True, wrap with Content-Length header; else newline-delimited.
 
-    Returns:
-        Result with None on success; error string on BrokenPipe/write failure.
-    """
+@dataclass(eq=False)
+class _Attempt:
+    session: _Session
+    kind: Literal["initialize", "initialized", "post", "get"]
+    frame: BridgeMessage | None = None
+    identity: RequestId | None = None
+    progress: RequestId | None = None
+    cancel: BridgeCancelHandle = field(default_factory=BridgeCancelHandle)
+    response: bytes | None = None
 
+
+@dataclass(frozen=True)
+class _Delivery:
+    attempt: _Attempt
+    payload: bytes
+
+
+@dataclass(frozen=True)
+class _Finished:
+    attempt: _Attempt
+    result: Result[BridgeHttpResponse, BridgeHttpError]
+
+
+@dataclass(frozen=True)
+class _InputClosed:
+    error: str | None = None
+
+
+_Event = BridgeMessage | _Delivery | _Finished | _InputClosed
+
+
+def _diagnostic(message: str) -> None:
     try:
-        if framed:
-            header = f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
-            stream.write(header + payload)
-        else:
-            stream.write(payload.rstrip(b"\r\n") + b"\n")
-        stream.flush()
-    except BrokenPipeError:
-        return Result(
-            error="BRIDGE_WRITE_FAILED: upstream client disconnected (BrokenPipe)"
-        )
-    except OSError as exc:
-        return Result(error=f"BRIDGE_WRITE_FAILED: {exc}")
-    return Result(value=None)
-
-
-# @shell_orchestration: best-effort request-id extraction supports transport error responses.
-def _jsonrpc_request_id(payload: bytes) -> Result[object | None, str]:
-    """Extract a JSON-RPC request id for request-level bridge errors.
-
-    Args:
-        payload: JSON-RPC request bytes.
-
-    Returns:
-        Result containing request id value, or ``None`` if unavailable.
-    """
-
-    return Result(value=_core_jsonrpc_request_id(payload))
-
-
-# @shell_orchestration: serializes request-level runtime errors for the transport writer.
-def _jsonrpc_error_response(
-    *, request_id: object | None, code: str, message: str
-) -> Result[bytes, str]:
-    """Build a JSON-RPC error response for one failed request.
-
-    Args:
-        request_id: Original request id, or ``None``.
-        code: Runtime recovery error code string.
-        message: Human-readable diagnostic message.
-
-    Returns:
-        Result containing encoded JSON-RPC error object.
-    """
-
-    return Result(
-        value=json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {
-                    "code": -32000,
-                    "message": f"{code}: {message}",
-                    "data": {"code": code},
-                },
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-    )
-
-
-# @shell_orchestration: classifies runtime recovery failures for request-level JSON-RPC.
-# @shell_complexity: stable public bridge error code mapping is intentionally centralized.
-def _recovery_error_code(error_text: str) -> Result[str | None, str]:
-    """Classify bridge runtime recovery failures for request-level JSON-RPC.
-
-    Args:
-        error_text: Internal bridge error text.
-
-    Returns:
-        Result containing public request-level error code, or ``None``.
-    """
-
-    if error_text.startswith("MCP_REQUEST_TIMEOUT"):
-        return Result(value="MCP_REQUEST_TIMEOUT")
-    if error_text.startswith("MCP_RESPONSE_INTERRUPTED"):
-        return Result(value="MCP_RESPONSE_INTERRUPTED")
-    if error_text.startswith("MCP_FORWARD_FAILED"):
-        return Result(value="MCP_FORWARD_FAILED")
-    if error_text.startswith("BRIDGE_RECOVERY_EXHAUSTED"):
-        return Result(value="BRIDGE_RECOVERY_EXHAUSTED")
-    if error_text.startswith("ATTACH_INTERRUPTED"):
-        return Result(value="ATTACH_INTERRUPTED")
-    if "RECOVERY" in error_text or error_text.startswith("GATEWAY_RECOVERY_FAILED"):
-        return Result(value="RECOVERY_FAILED_FOR_REQUEST")
-    return Result(value=None)
-
-
-# ---------------------------------------------------------------------------
-# Error classification and recovery
-# ---------------------------------------------------------------------------
-
-
-def is_recoverable_error(error: str) -> Result[bool, str]:
-    """Classify bridge/runtime errors eligible for bounded recovery."""
-
-    normalized_error = error.lower()
-    recoverable_markers = (
-        "http_connect_error",
-        "connection refused",
-        "connection reset",
-        "connection aborted",
-        "broken pipe",
-        "timed out",
-        "http_503",
-        "http 503",
-        "bridge_readiness_query_failed",
-        "bridge_not_ready: bounded readiness wait exhausted",
-    )
-    return Result(
-        value=any(marker in normalized_error for marker in recoverable_markers)
-    )
-
-
-DiscoverOrAutostartFn = Callable[..., Result[LockfileData, str]]
-
-
-def recover_gateway(
-    *,
-    host: str,
-    port: int,
-    bearer_token: str,
-    config_path: str | None,
-    default_profile: str | None,
-    discover_or_autostart: DiscoverOrAutostartFn | None = None,
-) -> Result[tuple[str, int, str], str]:
-    """Recover gateway endpoint via lockfile discovery or readiness polling.
-
-    Args:
-        host: Current gateway host.
-        port: Current gateway port.
-        bearer_token: Current bearer token.
-        config_path: Config path for discovery recovery (None in explicit-server mode).
-        default_profile: Default profile for discovery recovery.
-        discover_or_autostart: Callable for lockfile discovery/autostart. Required
-            when ``config_path`` is not None.
-
-    Returns:
-        Result with ``(host, port, token)`` tuple on success.
-    """
-
-    discovery_error = (
-        "DISCOVERY_DISABLED: explicit server mode disables autostart recovery"
-    )
-    recovered_host = host
-    recovered_port = port
-    recovered_bearer_token = bearer_token
-
-    if config_path is not None and discover_or_autostart is not None:
-        discovery_result = discover_or_autostart(
-            config_path=config_path,
-            default_profile=default_profile,
-        )
-        if discovery_result.is_ok:
-            assert discovery_result.value is not None
-            discovered = discovery_result.value
-            recovered_host = discovered.host
-            recovered_port = discovered.port
-            recovered_bearer_token = discovered.token
-            discovery_error = (
-                "DISCOVERY_SUCCEEDED: "
-                f"host={discovered.host} port={discovered.port}"
-            )
-        else:
-            discovery_error = discovery_result.error or "DISCOVERY_FAILED"
-
-    readiness_result = _wait_for_gateway_readiness(
-        status_url=f"http://{recovered_host}:{recovered_port}/status",
-        bearer_token=recovered_bearer_token,
-        max_polls=BRIDGE_READINESS_MAX_POLLS,
-    )
-    if readiness_result.is_ok:
-        return Result(value=(recovered_host, recovered_port, recovered_bearer_token))
-
-    return Result(
-        error=(
-            "GATEWAY_RECOVERY_FAILED: "
-            f"discovery={discovery_error}; readiness={readiness_result.error}"
-        )
-    )
-
-
-def _recover_bridge_transport_state(
-    *,
-    recover_transport: Callable[[], Result[tuple[str, str], str]],
-    message_method: str | None,
-    initialize_payload: bytes | None,
-    max_recovery_attempts: int,
-) -> Result[tuple[str, str, str | None], str]:
-    """Recover transport and re-bootstrap the MCP session when needed."""
-
-    recovery_result = recover_transport()
-    if recovery_result.is_err:
-        return Result(error=recovery_result.error)
-    assert recovery_result.value is not None
-    recovered_mcp_url, recovered_bearer_token = recovery_result.value
-
-    recovered_session_id: str | None = None
-    if message_method != "initialize" and initialize_payload is not None:
-        bootstrap_result = post_mcp_message(
-            mcp_url=recovered_mcp_url,
-            bearer_token=recovered_bearer_token,
-            payload=initialize_payload,
-            session_id=None,
-            max_recovery_attempts=max_recovery_attempts,
-        )
-        if bootstrap_result.is_err:
-            return Result(error=bootstrap_result.error)
-        assert bootstrap_result.value is not None
-        _content_type, _response_body, recovered_session_id = bootstrap_result.value
-
-    return Result(
-        value=(recovered_mcp_url, recovered_bearer_token, recovered_session_id)
-    )
-
-
-# ---------------------------------------------------------------------------
-# HTTP bridge helpers
-# ---------------------------------------------------------------------------
-
-
-# @shell_orchestration: parses gateway-owned warming admission body at HTTP boundary.
-def _is_mcp_transient_warming_body(body: bytes) -> Result[bool, str]:
-    """Return True when a 503 body matches the MCP warming admission contract."""
-
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return Result(value=False)
-
-    if not isinstance(payload, dict):
-        return Result(value=False)
-    retry = payload.get("retry")
-    if not isinstance(retry, dict):
-        return Result(value=False)
-    return Result(
-        value=(
-            payload.get("code") == "ADMISSION_REJECTED_WARMING"
-            and payload.get("transient") is True
-            and retry.get("authorized") is True
-            and retry.get("basis") == "gateway_signal"
-            and retry.get("expectation") == "bounded"
-            and payload.get("gateway_state") == "warming"
-        )
-    )
-
-
-# @shell_complexity: legacy facade delegates MCP data-plane I/O to ADR-009 phase-aware executor.
-def post_mcp_message(
-    *,
-    mcp_url: str,
-    bearer_token: str,
-    payload: bytes,
-    session_id: str | None = None,
-    max_recovery_attempts: int = 3,
-) -> Result[tuple[str, bytes, str | None], str]:
-    """POST payload to MCP Streamable HTTP endpoint once.
-
-    This compatibility facade preserves the historical return shape while the
-    production MCP data-plane uses ``post_mcp_http`` for phase-aware lifecycle
-    facts.  Recovery/replay is owned by the forwarding loop, not by this HTTP
-    helper; ``max_recovery_attempts`` is accepted for API compatibility only.
-    """
-
-    _ = max_recovery_attempts
-    result = post_mcp_http(
-        mcp_url=mcp_url,
-        bearer_token=bearer_token,
-        payload=payload,
-        session_id=session_id,
-        connect_timeout_seconds=HTTP_TIMEOUT_SECONDS,
-        write_timeout_seconds=HTTP_TIMEOUT_SECONDS,
-        response_timeout_seconds=None,
-        is_503_retryable=lambda body: _is_mcp_transient_warming_body(body).value is True,
-    )
-    if result.is_err:
-        error_detail = result.error
-        if error_detail is None:
-            return Result(error="MCP_FORWARD_FAILED: unknown MCP HTTP failure")
-        message = error_detail.message
-        if message.startswith("HTTP_"):
-            status = message.split(":", 1)[0].removeprefix("HTTP_")
-            return Result(error=f"MCP_FORWARD_FAILED: http {status}")
-        if message.startswith(("MCP_", "INVALID_TIMEOUT:")):
-            return Result(error=message)
-        return Result(error=f"MCP_FORWARD_FAILED: {message}")
-    assert result.value is not None
-    return Result(
-        value=(result.value.content_type, result.value.body, result.value.session_id)
-    )
-
-
-_ORIGINAL_POST_MCP_MESSAGE = post_mcp_message
-
-
-# @shell_complexity: HTTP POST with transient retry — delegates retry/backoff to
-# shared helper; caller retains lifecycle semantics (no body read on success).
-def post_json(
-    *, url: str, bearer_token: str, payload: dict[str, str]
-) -> Result[None, str]:
-    """POST JSON to a lifecycle endpoint with bearer auth and transient retry.
-
-    Retries transient connection errors (connection refused, reset, broken pipe)
-    that can occur when the gateway process is still binding or shutting down.
-    Delegates request construction and retry/backoff to ``retry_http_request``.
-    Response body is not read — the caller only needs confirmation of success.
-    """
-
-    body = json.dumps(payload).encode("utf-8")
-    result = retry_http_request(
-        url=url,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {bearer_token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        data=body,
-        max_retries=HTTP_TRANSIENT_RETRIES,
-        timeout_seconds=HTTP_TIMEOUT_SECONDS,
-        backoff_seconds=HTTP_TRANSIENT_BACKOFF_SECONDS,
-        retry_on_503=True,
-        retry_on_transient=True,
-    )
-    if result.is_err:
-        return Result(error=result.error)
-    assert result.value is not None
-    # post_json does not read the response body; close the response.
-    try:
-        result.value.close()
+        print(f"tela connect: {message}", file=sys.stderr, flush=True)
     except OSError:
         pass
-    return Result(value=None)
 
 
-def post_json_once(
-    *,
-    url: str,
-    bearer_token: str,
-    payload: dict[str, str],
-    timeout_seconds: float,
-) -> Result[None, str]:
-    """POST JSON once with a caller-supplied timeout and no retry.
-
-    Used for bounded teardown-critical-section resume attempts.
-    Delegates to ``retry_http_request`` with ``max_retries=0`` (single
-    attempt, no retry/backoff). Response body is not read — this
-    function only needs to confirm the request succeeded.
-    """
-
-    body = json.dumps(payload).encode("utf-8")
-    result = retry_http_request(
-        url=url,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {bearer_token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        data=body,
-        max_retries=0,
-        timeout_seconds=timeout_seconds,
-        retry_on_503=False,
-        retry_on_transient=False,
-    )
-    if result.is_err:
-        return Result(error=result.error)
-    assert result.value is not None
-    # post_json_once does not read the response body; close the response.
+def _delete_session(session: _Session) -> None:
+    if session.session_id is None:
+        return
+    headers = {
+        "Authorization": f"Bearer {session.endpoint.bearer_token}",
+        "Mcp-Session-Id": session.session_id,
+    }
+    if session.protocol_version is not None:
+        headers["MCP-Protocol-Version"] = session.protocol_version
+    # An initialized session can only have been obtained from a validated
+    # endpoint. DELETE is best effort; e.g. a stateless server may refuse it.
     try:
-        result.value.close()
-    except OSError:
-        pass
-    return Result(value=None)
+        with httpx.Client(
+            trust_env=False, timeout=SESSION_DELETE_TIMEOUT_SECONDS
+        ) as client:
+            with client.stream(
+                "DELETE", session.endpoint.mcp_url, headers=headers
+            ) as response:
+                if not response.is_success and response.status_code not in {404, 405}:
+                    _diagnostic("MCP session teardown could not be confirmed")
+    except (httpx.HTTPError, ValueError):
+        _diagnostic("MCP session teardown could not be confirmed")
 
 
-# @shell_complexity: readiness polling branches on HTTP statuses, auth, and transient-warming detection
-def _wait_for_gateway_readiness(
-    *, status_url: str, bearer_token: str, max_polls: int
-) -> Result[None, str]:
-    """Poll ``GET /status`` until ready or bounded non-ready exit.
+class _Bridge:
+    """Serialize session transitions and stdout; workers never mutate session state."""
 
-    ``tela connect`` consumes gateway-owned readiness truth from ``GET /status``
-    and must not infer readiness from local lifecycle labels or fixed-delay-only
-    assumptions.
-    """
+    def __init__(
+        self,
+        endpoint: BridgeEndpoint,
+        stdout: BinaryIO,
+        should_stop: Callable[[], bool],
+        recover_endpoint: RecoverEndpoint | None,
+        max_recovery_attempts: int,
+        observe: RuntimeObserver | None,
+    ) -> None:
+        self.endpoint = endpoint
+        self.stdout = stdout
+        self.should_stop = should_stop
+        self.recover_endpoint = recover_endpoint
+        self.max_recovery_attempts = max_recovery_attempts
+        self.observe = observe
+        self.recovery_attempts = 0
+        self.needs_recovery = False
+        self.events: SimpleQueue[_Event] = SimpleQueue()
+        self.stop = Event()
+        self.session: _Session | None = None
+        self.workers: dict[_Attempt, Thread] = {}
+        self.pending: dict[RequestId, _Attempt] = {}
+        self.teardown: Thread | None = None
 
-    for poll_index in range(max_polls):
-        status_result = _get_gateway_status(
-            status_url=status_url,
-            bearer_token=bearer_token,
-        )
-        if status_result.is_err:
-            return Result(error=f"BRIDGE_READINESS_QUERY_FAILED: {status_result.error}")
-        assert status_result.value is not None
-        status = status_result.value
-
-        if status.state == "ready":
-            return Result(value=None)
-
-        if status.state == "degraded":
-            return Result(value=None)
-
-        if poll_index == max_polls - 1:
-            state = status.state or "unknown"
-            detail = (
-                f"state={state} polls={max_polls}"
-                if status.degraded_reason is None
-                else f"state={state} polls={max_polls} degraded_reason={status.degraded_reason}"
-            )
-            return Result(
-                error=(
-                    "BRIDGE_NOT_READY: bounded readiness wait exhausted "
-                    f"{detail}"
-                )
-            )
-
-        time.sleep(HTTP_TRANSIENT_BACKOFF_SECONDS * (poll_index + 1))
-
-    return Result(error="BRIDGE_NOT_READY: bounded readiness wait exhausted")
-
-
-# @shell_complexity: gateway status fetch delegates retry/backoff to shared helper;
-# caller retains response parsing and StatusResponse validation.
-def _get_gateway_status(
-    *, status_url: str, bearer_token: str
-) -> Result[StatusResponse, str]:
-    """Fetch and validate ``GET /status`` gateway readiness payload.
-
-    Delegates request construction and retry/backoff to
-    ``retry_http_request``. Response parsing and StatusResponse validation
-    remain caller-owned.
-    """
-
-    result = retry_http_request(
-        url=status_url,
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {bearer_token}",
-            "Accept": "application/json",
-        },
-        max_retries=HTTP_TRANSIENT_RETRIES,
-        timeout_seconds=HTTP_TIMEOUT_SECONDS,
-        backoff_seconds=HTTP_TRANSIENT_BACKOFF_SECONDS,
-        retry_on_503=True,
-        retry_on_transient=True,
-    )
-    if result.is_err:
-        return Result(error=result.error)
-    assert result.value is not None
-
-    try:
-        decoded = result.value.read().decode("utf-8")
-    except Exception as exc:
-        return Result(error=f"INVALID_STATUS_PAYLOAD: {exc}")
-    finally:
+    def read(self, stdin: BinaryIO) -> None:
         try:
-            result.value.close()
-        except OSError:
-            pass
-
-    try:
-        parsed = json.loads(decoded)
-    except json.JSONDecodeError as exc:
-        return Result(error=f"INVALID_STATUS_PAYLOAD: {exc}")
-
-    if not isinstance(parsed, dict):
-        return Result(error="INVALID_STATUS_PAYLOAD: expected object")
-
-    try:
-        return Result(value=StatusResponse.model_validate(parsed))
-    except Exception as exc:
-        return Result(error=f"INVALID_STATUS_PAYLOAD: {exc}")
-
-
-# @shell_complexity: transient-warming error classification branches on HTTP code and body content
-def is_mcp_transient_warming_error(exc: urllib_error.HTTPError) -> Result[bool, str]:
-    """Return True when a 503 matches the transient MCP warming contract."""
-
-    if exc.code != 503:
-        return Result(value=False)
-
-    try:
-        payload = json.loads(exc.read().decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return Result(value=False)
-
-    if not isinstance(payload, dict):
-        return Result(value=False)
-
-    retry = payload.get("retry")
-    if not isinstance(retry, dict):
-        return Result(value=False)
-
-    is_contract_match = (
-        payload.get("code") == "ADMISSION_REJECTED_WARMING"
-        and payload.get("transient") is True
-        and retry.get("authorized") is True
-        and retry.get("basis") == "gateway_signal"
-        and retry.get("expectation") == "bounded"
-        and payload.get("gateway_state") == "warming"
-    )
-    return Result(value=is_contract_match)
-
-
-# @invar:allow shell_result: adapter returns typed BridgeHttpError for legacy monkeypatch seam
-# @shell_orchestration: compatibility adapter lives beside the shell monkeypatch seam it protects.
-# @shell_complexity: legacy error strings need conservative phase/admission reconstruction.
-def _legacy_bridge_http_error(error_text: str) -> BridgeHttpError:
-    """Adapt monkeypatched legacy string errors into ADR-009 error facts."""
-
-    normalized = error_text.lower()
-    if error_text.startswith("MCP_REQUEST_TIMEOUT"):
-        return BridgeHttpError(
-            phase="response_headers",
-            message=error_text,
-            request_sent=True,
-            mcp_admitted=None,
-        )
-    if error_text.startswith("MCP_RESPONSE_INTERRUPTED"):
-        return BridgeHttpError(
-            phase="response_body",
-            message=error_text,
-            request_sent=True,
-            mcp_admitted=None,
-        )
-    definitely_presend = any(
-        marker in normalized
-        for marker in (
-            "mcp_connect_failed",
-            "connection refused",
-            "failed before body send",
-        )
-    )
-    return BridgeHttpError(
-        phase="connect" if definitely_presend else "response_body",
-        message=error_text,
-        request_sent=False if definitely_presend else True,
-        mcp_admitted=None,
-    )
-
-
-# @shell_orchestration: production path uses phase-aware HTTP; legacy path supports tests that monkeypatch post_mcp_message.
-def _post_mcp_for_forwarding(
-    *,
-    mcp_url: str,
-    bearer_token: str,
-    payload: bytes,
-    session_id: str | None,
-) -> Result[BridgeHttpResponse, BridgeHttpError]:
-    """POST one MCP data-plane payload and return phase-aware result facts."""
-
-    if post_mcp_message is not _ORIGINAL_POST_MCP_MESSAGE:
-        legacy_result = post_mcp_message(
-            mcp_url=mcp_url,
-            bearer_token=bearer_token,
-            payload=payload,
-            session_id=session_id,
-        )
-        if legacy_result.is_err:
-            return Result(error=_legacy_bridge_http_error(legacy_result.error or ""))
-        assert legacy_result.value is not None
-        content_type, body, response_session_id = legacy_result.value
-        return Result(
-            value=BridgeHttpResponse(
-                content_type=content_type,
-                body=body,
-                session_id=response_session_id,
-            )
-        )
-
-    return post_mcp_http(
-        mcp_url=mcp_url,
-        bearer_token=bearer_token,
-        payload=payload,
-        session_id=session_id,
-        connect_timeout_seconds=HTTP_TIMEOUT_SECONDS,
-        write_timeout_seconds=HTTP_TIMEOUT_SECONDS,
-        response_timeout_seconds=None,
-        is_503_retryable=lambda body: _is_mcp_transient_warming_body(body).value is True,
-    )
-
-
-# @shell_complexity: request forwarding helper owns phase-aware lifecycle, recovery, response parsing, and protocol-level stale-session recovery in one bounded bridge step.
-def _forward_request_with_recovery(
-    *,
-    mcp_url: str,
-    bearer_token: str,
-    message: bytes,
-    session_id: str | None,
-    message_method: str | None,
-    initialize_payload: bytes | None,
-    max_recovery_attempts: int,
-    recover_transport: Callable[[], Result[tuple[str, str], str]] | None,
-    bridge_connection_id: str,
-) -> Result[ForwardedBridgeResponse, str]:
-    """Forward one MCP request, recovering/replaying only when ADR-009 allows it."""
-
-    current_mcp_url = mcp_url
-    current_bearer_token = bearer_token
-    current_session_id = session_id
-    replay_policy = bridge_replay_policy(message)
-    is_notification = jsonrpc_is_notification(message)
-
-    while True:
-        http_result = _post_mcp_for_forwarding(
-            mcp_url=current_mcp_url,
-            bearer_token=current_bearer_token,
-            payload=message,
-            session_id=current_session_id,
-        )
-        if http_result.is_err:
-            http_error = http_result.error or BridgeHttpError(
-                phase="response_body",
-                message="MCP_FORWARD_FAILED: unknown MCP HTTP failure",
-                request_sent=True,
-                mcp_admitted=None,
-            )
-            error_text = http_error.message or "MCP_FORWARD_FAILED: unknown MCP HTTP failure"
-
-            if error_text.startswith("MCP_REQUEST_TIMEOUT"):
-                return Result(error=error_text)
-
-            if http_error.phase == "http_status" and http_error.mcp_admitted is not False:
-                return Result(error=error_text)
-
-            can_recover_and_replay = (
-                http_error.request_sent is False
-                or http_error.mcp_admitted is False
-                or replay_policy is BridgeReplayPolicy.SAFE
-            )
-            if not can_recover_and_replay:
-                if is_notification and http_error.mcp_admitted is None:
-                    _emit_bridge_diagnostic(
-                        (
-                            "notification delivery unknown: "
-                            f"{http_error.phase} {error_text}"
-                        ),
-                        bridge_connection_id,
-                    )
-                    return Result(
-                        value=ForwardedBridgeResponse(
-                            mcp_url=current_mcp_url,
-                            bearer_token=current_bearer_token,
-                            session_id=current_session_id,
-                            response_messages=[],
-                        )
-                    )
-                return Result(
-                    error=(
-                        "MCP_RESPONSE_INTERRUPTED: MCP response interrupted after "
-                        "request send; unsafe JSON-RPC payload was not replayed"
+            try:
+                fd = stdin.fileno()
+            except io.UnsupportedOperation:
+                self._read_frames(stdin)
+            else:
+                with io.BufferedReader(InterruptibleStdin(fd, self.stop)) as pipe:
+                    self._read_frames(pipe)
+        except (OSError, ValueError):
+            if not self.stop.is_set():
+                self.events.put(
+                    _InputClosed(
+                        "MCP_FORWARD_FAILED: invalid or unreadable stdio frame"
                     )
                 )
 
-            if recover_transport is None:
-                return Result(
-                    error="RECOVERY_FAILED_FOR_REQUEST: no recovery transport available"
+    def _read_frames(self, stdin: BinaryIO) -> None:
+        while not self.stop.is_set():
+            frame = read_framed_message(stdin)
+            if frame is None:
+                self.events.put(_InputClosed())
+                return
+            self.events.put(frame)
+
+    def _execute(self, attempt: _Attempt, session_id: str | None) -> None:
+        endpoint = attempt.session.endpoint
+
+        def receive(payload: bytes) -> None:
+            self.events.put(_Delivery(attempt, payload))
+
+        frame = attempt.frame
+        if frame is None:
+            result = stream_mcp_sse_get(
+                mcp_url=endpoint.mcp_url,
+                bearer_token=endpoint.bearer_token,
+                session_id=session_id,
+                connect_timeout_seconds=HTTP_TIMEOUT_SECONDS,
+                write_timeout_seconds=HTTP_TIMEOUT_SECONDS,
+                response_timeout_seconds=None,
+                cancel=attempt.cancel,
+                on_sse_payload=receive,
+            )
+        else:
+            handshake = attempt.kind in {"initialize", "initialized"}
+            deadline = time.monotonic() + ADMISSION_WAIT_SECONDS
+            for index in range(self.max_recovery_attempts + 1):
+                result = post_mcp_http(
+                    mcp_url=endpoint.mcp_url,
+                    bearer_token=endpoint.bearer_token,
+                    session_id=session_id,
+                    payload=frame.payload,
+                    connect_timeout_seconds=HTTP_TIMEOUT_SECONDS,
+                    write_timeout_seconds=HTTP_TIMEOUT_SECONDS,
+                    response_timeout_seconds=HTTP_TIMEOUT_SECONDS
+                    if handshake
+                    else None,
+                    trusted_local_gateway=endpoint.trusted_local_gateway,
+                    cancel=attempt.cancel,
+                    on_sse_payload=receive,
                 )
+                error = result.error
+                # Only bootstrap can wait here: this exact initialize was
+                # rejected before dispatch, and no tool binding is involved.
+                if (
+                    attempt.kind != "initialize"
+                    or error is None
+                    or not error.authenticated_warming
+                ):
+                    break
+                remaining = deadline - time.monotonic()
+                if (
+                    index == self.max_recovery_attempts
+                    or remaining <= 0
+                    or self.stop.wait(min(ADMISSION_POLL_SECONDS, remaining))
+                    or time.monotonic() >= deadline
+                    or attempt.cancel.is_cancelled
+                ):
+                    break
+        self.events.put(_Finished(attempt, result))
 
-            recovery_result = _recover_bridge_transport_state(
-                recover_transport=recover_transport,
-                message_method=message_method,
-                initialize_payload=initialize_payload,
-                max_recovery_attempts=max_recovery_attempts,
-            )
-            if recovery_result.is_err:
-                return Result(error=recovery_result.error)
-            assert recovery_result.value is not None
-            current_mcp_url, current_bearer_token, current_session_id = (
-                recovery_result.value
-            )
-            continue
-
-        assert http_result.value is not None
-        response = http_result.value
-        response_messages_result = extract_response_messages(
-            content_type=response.content_type,
-            response_body=response.body,
+    def _launch(self, attempt: _Attempt) -> None:
+        if attempt.identity is not None:
+            self.pending[attempt.identity] = attempt
+        worker = Thread(
+            target=self._execute, args=(attempt, attempt.session.session_id)
         )
-        if response_messages_result.is_err:
-            return Result(error=response_messages_result.error)
-        assert response_messages_result.value is not None
-        response_messages = response_messages_result.value
+        self.workers[attempt] = worker
+        worker.start()
 
-        if not response_messages and not is_notification:
-            return Result(error="MCP_FORWARD_FAILED: empty MCP HTTP response")
+    def _record(self, kind: RuntimeEventKind) -> None:
+        if self.observe is not None:
+            self.observe(kind)
 
-        if recover_transport is not None and _response_requires_bridge_recovery(
-            response_messages
+    def _send(self, payload: bytes, *, framed: bool) -> None:
+        write_framed_message(
+            self.stdout, payload, framed=framed, should_stop=self.should_stop
+        )
+
+    def _reject(
+        self, frame: BridgeMessage, identity: RequestId | None, code: str, text: str
+    ) -> None:
+        if identity is not None:
+            self._send(
+                rpc_error(identity, code, text), framed=frame.is_content_length_framed
+            )
+
+    def _initialize(self, frame: BridgeMessage, identity: RequestId) -> None:
+        if self.session is not None:
+            self._reject(
+                frame, identity, "MCP_SESSION_ACTIVE", "An MCP session already exists"
+            )
+            return
+        if self.teardown is not None:
+            self.teardown.join()
+            self.teardown = None
+        if self.needs_recovery:
+            if self.recovery_attempts >= self.max_recovery_attempts:
+                self._record(RuntimeEventKind.RECOVERY_FAILED)
+                self._reject(
+                    frame,
+                    identity,
+                    "BRIDGE_RECOVERY_EXHAUSTED",
+                    "Session recovery budget exhausted",
+                )
+                return
+            self.recovery_attempts += 1
+            self._record(RuntimeEventKind.RECOVERY_PROBE)
+            if self.recover_endpoint is not None:
+                recovered = self.recover_endpoint()
+                if recovered.value is None or not _valid_endpoint(recovered.value):
+                    self._record(RuntimeEventKind.RECOVERY_FAILED)
+                    self._reject(
+                        frame,
+                        identity,
+                        "MCP_RECOVERY_FAILED",
+                        "Cannot resolve the data endpoint",
+                    )
+                    return
+                self.endpoint = recovered.value
+        session = _Session(self.endpoint, frame.is_content_length_framed)
+        self.session = session
+        self._launch(_Attempt(session, "initialize", frame, identity))
+
+    def input(self, frame: BridgeMessage) -> None:
+        message = rpc_object(frame.payload)
+        if message is None:
+            self._send(
+                rpc_error(None, "MCP_INVALID_FRAME", "Expected a JSON-RPC object"),
+                framed=frame.is_content_length_framed,
+            )
+            return
+        method = message.get("method")
+        identity = request_id(message.get("id"))
+        if method == "initialize":
+            if identity is not None and identity not in self.pending:
+                self._initialize(frame, identity)
+            return
+        session = self.session
+        if session is None:
+            self._reject(
+                frame,
+                identity,
+                "MCP_SESSION_REQUIRED",
+                "Initialize a fresh MCP session",
+            )
+            return
+        params = message.get("params")
+        if (
+            method == "notifications/cancelled"
+            and identity is None
+            and isinstance(params, dict)
         ):
-            # Gateway-owned reconnect-required JSON-RPC error envelopes are
-            # proof that the stale bridge rejected admission before downstream
-            # execution.  Unlike unknown post-send transport interruptions,
-            # this non-admission signal permits bounded recovery/replay even
-            # for otherwise unsafe requests such as tools/call.  Ordinary
-            # tool-result marker text is excluded by
-            # response_requires_bridge_recovery and still fails closed.
-            recovery_result = _recover_bridge_transport_state(
-                recover_transport=recover_transport,
-                message_method=message_method,
-                initialize_payload=initialize_payload,
-                max_recovery_attempts=max_recovery_attempts,
+            cancelled_id = request_id(params.get("requestId"))
+            target = (
+                self.pending.get(cancelled_id) if cancelled_id is not None else None
             )
-            if recovery_result.is_err:
-                return Result(error=recovery_result.error)
-            assert recovery_result.value is not None
-            current_mcp_url, current_bearer_token, current_session_id = (
-                recovery_result.value
+            if (
+                cancelled_id is not None
+                and target is not None
+                and target.kind == "post"
+                and target.session is session
+            ):
+                del self.pending[cancelled_id]
+                target.cancel.cancel()
+                self._launch(_Attempt(session, "post", frame))
+                return
+            if session.phase is not _Phase.ACKNOWLEDGING:
+                return
+        if session.phase is _Phase.ACKNOWLEDGING:
+            session.deferred.append(frame)
+            return
+        if (
+            session.phase is _Phase.AWAITING_INITIALIZED
+            and method == "notifications/initialized"
+            and identity is None
+        ):
+            session.phase = _Phase.ACKNOWLEDGING
+            self._launch(_Attempt(session, "initialized", frame))
+            return
+        if session.phase is not _Phase.ACTIVE:
+            self._reject(
+                frame,
+                identity,
+                "MCP_HANDSHAKE_REQUIRED",
+                "Complete MCP initialization first",
             )
-            continue
-
-        next_session_id = (
-            response.session_id
-            if response.session_id is not None
-            else current_session_id
-        )
-        return Result(
-            value=ForwardedBridgeResponse(
-                mcp_url=current_mcp_url,
-                bearer_token=current_bearer_token,
-                session_id=next_session_id,
-                response_messages=response_messages,
+            return
+        if method == "notifications/initialized" or (
+            "id" in message and identity is None
+        ):
+            return
+        if isinstance(method, str) and identity is not None:
+            if identity in self.pending:
+                return  # An error with this ID would settle the original request.
+            meta = params.get("_meta") if isinstance(params, dict) else None
+            progress = (
+                request_id(meta.get("progressToken"))
+                if isinstance(meta, dict)
+                else None
             )
+            self._launch(_Attempt(session, "post", frame, identity, progress))
+        else:
+            # Includes responses to server-initiated requests. Their IDs are
+            # in the opposite JSON-RPC namespace from client request IDs.
+            self._launch(_Attempt(session, "post", frame))
+
+    def delivery(self, delivery: _Delivery) -> None:
+        attempt, payload = delivery.attempt, delivery.payload
+        session = attempt.session
+        if self.session is not session or attempt.cancel.is_cancelled:
+            return
+        message = rpc_object(payload)
+        if message is None:
+            return
+        method = message.get("method")
+        if method is None:
+            identity = request_id(message.get("id"))
+            if (
+                identity is None
+                or type(identity) is not type(attempt.identity)
+                or self.pending.get(identity) is not attempt
+                or attempt.response is not None
+                or ("result" in message) == ("error" in message)
+            ):
+                return
+            attempt.response = payload
+            if attempt.kind == "initialize":
+                return  # The HTTP completion also carries the assigned session ID.
+            del self.pending[identity]
+        elif session.phase is not _Phase.ACTIVE or not isinstance(method, str):
+            return
+        elif method == "notifications/progress":
+            params = message.get("params")
+            progress = (
+                request_id(params.get("progressToken"))
+                if isinstance(params, dict)
+                else None
+            )
+            # The originating POST is the only request proof. A token on the
+            # independent GET stream does not identify an originating request.
+            if (
+                attempt.identity is None
+                or self.pending.get(attempt.identity) is not attempt
+                or progress is None
+                or type(progress) is not type(attempt.progress)
+                or progress != attempt.progress
+            ):
+                return
+        framed = (
+            session.framed
+            if attempt.frame is None
+            else attempt.frame.is_content_length_framed
         )
+        self._send(payload, framed=framed)
+
+    def _finish_initialize(
+        self,
+        attempt: _Attempt,
+        response: BridgeHttpResponse | None,
+        error: BridgeHttpError | None,
+    ) -> str | None:
+        session = attempt.session
+        frame = attempt.frame
+        if frame is None:
+            raise RuntimeError("initialize attempt without a frame")
+        payload = attempt.response
+        message = rpc_object(payload) if payload is not None else None
+        session_id = response.session_id if response is not None else None
+        detail = error.message if error is not None else "Invalid initialize response"
+        if session_id is not None and (
+            not session_id or not all("!" <= ch <= "~" for ch in session_id)
+        ):
+            detail = "Invalid MCP session ID"
+        else:
+            session.session_id = session_id
+            if response is not None and payload is not None and message is not None:
+                if "error" in message:
+                    self._send(payload, framed=frame.is_content_length_framed)
+                    return "MCP_ADMISSION_REJECTED: data-plane initialization failed"
+                try:
+                    initialization = InitializeResult.model_validate(
+                        message.get("result"), strict=True
+                    )
+                except ValidationError:
+                    pass
+                else:
+                    version = initialization.protocolVersion
+                    if (
+                        isinstance(version, str)
+                        and version.isascii()
+                        and version.isprintable()
+                    ):
+                        session.protocol_version = version
+                        session.phase = _Phase.AWAITING_INITIALIZED
+                        self._send(payload, framed=frame.is_content_length_framed)
+                        return None
+        self._reject(frame, attempt.identity, "MCP_ADMISSION_REJECTED", detail)
+        return "MCP_ADMISSION_REJECTED: data-plane initialization failed"
+
+    def finished(self, event: _Finished) -> str | None:
+        attempt = event.attempt
+        self.workers.pop(attempt).join()
+        session = attempt.session
+        if self.session is not session or attempt.cancel.is_cancelled:
+            return None
+        response, error = event.result.value, event.result.error
+        if response is not None and response.body:
+            self.delivery(_Delivery(attempt, response.body))
+        if (
+            attempt.identity is not None
+            and self.pending.get(attempt.identity) is attempt
+        ):
+            del self.pending[attempt.identity]
+        if attempt.kind == "initialize":
+            failure = self._finish_initialize(attempt, response, error)
+            if failure is not None and self.needs_recovery:
+                self._record(RuntimeEventKind.RECOVERY_FAILED)
+            return failure
+        if attempt.kind == "initialized":
+            if error is not None or response is None or response.body:
+                if self.needs_recovery:
+                    self._record(RuntimeEventKind.RECOVERY_FAILED)
+                return "MCP_ADMISSION_REJECTED: initialized notification failed"
+            session.phase = _Phase.ACTIVE
+            self._record(RuntimeEventKind.HEARTBEAT)
+            if self.needs_recovery:
+                self._record(RuntimeEventKind.RECOVERY_SUCCEEDED)
+            self.needs_recovery = False
+            self.recovery_attempts = 0
+            self._launch(_Attempt(session, "get"))
+            queued, session.deferred = session.deferred, []
+            for frame in queued:
+                self.input(frame)
+            return None
+        if attempt.kind == "get":
+            # GET SSE is optional. Other disconnects may have lost catalog
+            # notifications; never resume a new stream as if nothing changed.
+            if error is None or error.status_code != 405:
+                self._end_epoch(
+                    recover=error is None or error.status_code not in {401, 403}
+                )
+            return None
+        if attempt.response is None and attempt.frame is not None:
+            if error is None:
+                code, text = "MCP_RESPONSE_INTERRUPTED", "No matching MCP response"
+            elif error.request_sent is False or error.authenticated_warming:
+                code, text = "MCP_NOT_DISPATCHED", error.message
+            else:
+                code, text = "MCP_RESPONSE_INTERRUPTED", error.message
+            self._reject(attempt.frame, attempt.identity, code, text)
+            if error is not None and attempt.identity is None:
+                _diagnostic(f"notification delivery failed: {text}")
+        if error is not None and (
+            error.phase != "http_status"
+            or error.status_code in {401, 403, 404}
+            or error.authenticated_warming
+        ):
+            # Names and schemas on standard MCP are not M2 binding proof. End
+            # this epoch and require a fresh host handshake; no tools/call (or
+            # other business request) is copied into the replacement session.
+            self._end_epoch(recover=error.status_code not in {401, 403})
+        return None
+
+    def _retire_session(self) -> None:
+        session, self.session = self.session, None
+        if session is None:
+            return
+        for attempt in self.workers:
+            if attempt.session is session:
+                attempt.cancel.cancel()
+        if session.session_id is not None:
+            self.teardown = Thread(target=_delete_session, args=(session,))
+            self.teardown.start()
+
+    def _end_epoch(self, *, recover: bool) -> None:
+        self._retire_session()
+        self.needs_recovery = recover
+        _diagnostic("MCP session ended; a fresh initialize is required")
+        for attempt in self.pending.values():
+            if attempt.frame is not None:
+                self._reject(
+                    attempt.frame,
+                    attempt.identity,
+                    "MCP_RESPONSE_INTERRUPTED",
+                    "MCP session ended before the response",
+                )
+        self.pending.clear()
+
+    def close(self) -> None:
+        self.stop.set()
+        self._retire_session()
+        for worker in self.workers.values():
+            worker.join()
+        if self.teardown is not None:
+            self.teardown.join()
 
 
-def _write_bridge_response_messages(
-    *, stdout_buffer: BinaryIO, response_messages: list[bytes], framed: bool
-) -> Result[None, str]:
-    """Write one or more MCP response payloads back to the upstream client."""
-
-    for response_message in response_messages:
-        write_result = write_framed_message(
-            stdout_buffer,
-            response_message,
-            framed=framed,
-        )
-        if write_result.is_err:
-            return Result(error=write_result.error)
-    return Result(value=None)
+def _valid_endpoint(endpoint: BridgeEndpoint) -> bool:
+    parsed = gateway_http_url(endpoint.mcp_url)
+    return (
+        parsed is not None
+        and parsed.path == "/mcp"
+        and is_bearer_token(endpoint.bearer_token)
+    )
 
 
-# ---------------------------------------------------------------------------
-# Forwarding loop
-# ---------------------------------------------------------------------------
-
-
-# @shell_complexity: forwarding loop bridges stdio framing and HTTP response variants.
 def forward_stdio_http(
     *,
-    mcp_url: str,
-    bearer_token: str,
-    bridge_connection_id: str,
-    should_stop: Callable[[], bool],
+    endpoint: BridgeEndpoint,
     stdin_buffer: BinaryIO,
     stdout_buffer: BinaryIO,
+    should_stop: Callable[[], bool],
     max_recovery_attempts: int = 3,
-    recover_transport: Callable[[], Result[tuple[str, str], str]] | None = None,
-    reset_recovery_attempts: Callable[[], None] | None = None,
-    heartbeat: Callable[[], None] | None = None,
+    recover_endpoint: RecoverEndpoint | None = None,
+    observe: RuntimeObserver | None = None,
 ) -> Result[None, str]:
-    """Forward MCP stdio frames to HTTP and stream responses back.
-
-    Maintains the Streamable HTTP ``mcp-session-id`` across requests so that
-    all messages after ``initialize`` are routed to the same server session.
-    """
-
-    session_id: str | None = None
-    initialize_payload: bytes | None = None
-    last_heartbeat = 0.0
-
-    while not should_stop():
-        now = time.monotonic()
-        if heartbeat is not None and now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
-            heartbeat()
-            last_heartbeat = now
-        message_result = read_framed_message(stdin_buffer)
-        if message_result.is_err:
-            return Result(error=message_result.error)
-        assert message_result.value is not None or message_result.error is None
-        framed_message = message_result.value
-        if framed_message is None:
-            return Result(value=None)
-        bridge_payload_result = inject_bridge_connection_id(
-            framed_message.payload,
-            connection_id=bridge_connection_id,
-        )
-        if bridge_payload_result.is_err:
-            return Result(error=bridge_payload_result.error)
-        assert bridge_payload_result.value is not None
-        caller_payload_result = inject_bridge_caller_meta(bridge_payload_result.value)
-        if caller_payload_result.is_err:
-            return Result(error=caller_payload_result.error)
-        assert caller_payload_result.value is not None
-        message = caller_payload_result.value
-        message_method = extract_jsonrpc_method(message)
-        if message_method == "initialize":
-            initialize_payload = message
-
-        forward_result = _forward_request_with_recovery(
-            mcp_url=mcp_url,
-            bearer_token=bearer_token,
-            message=message,
-            session_id=session_id,
-            message_method=message_method,
-            initialize_payload=initialize_payload,
-            max_recovery_attempts=max_recovery_attempts,
-            recover_transport=recover_transport,
-            bridge_connection_id=bridge_connection_id,
-        )
-        if forward_result.is_err:
-            error_text = forward_result.error or "BRIDGE_RUNTIME_ERROR: unknown bridge failure"
-            recovery_code_result = _recovery_error_code(error_text)
-            recovery_code = recovery_code_result.value
-            if recovery_code is None:
-                return Result(error=error_text)
-            request_id_result = _jsonrpc_request_id(framed_message.payload)
-            error_payload_result = _jsonrpc_error_response(
-                request_id=request_id_result.value,
-                code=recovery_code,
-                message=error_text,
-            )
-            if error_payload_result.is_err or error_payload_result.value is None:
-                return Result(error=error_payload_result.error or error_text)
-            write_error_result = write_framed_message(
-                stdout_buffer,
-                error_payload_result.value,
-                framed=framed_message.is_content_length_framed,
-            )
-            if write_error_result.is_err:
-                return Result(error=write_error_result.error)
-            if reset_recovery_attempts is not None:
-                reset_recovery_attempts()
-            continue
-        assert forward_result.value is not None
-        mcp_url = forward_result.value.mcp_url
-        bearer_token = forward_result.value.bearer_token
-        session_id = forward_result.value.session_id
-
-        write_result = _write_bridge_response_messages(
-            stdout_buffer=stdout_buffer,
-            response_messages=forward_result.value.response_messages,
-            framed=framed_message.is_content_length_framed,
-        )
-        if write_result.is_err:
-            return Result(error=write_result.error)
-        if reset_recovery_attempts is not None:
-            reset_recovery_attempts()
-
-    return Result(value=None)
-
-
-# ---------------------------------------------------------------------------
-# Bridge lifecycle
-# ---------------------------------------------------------------------------
-
-
-BridgeLoopAction = Literal["continue", "done"]
-
-
-def _register_bridge_connection(
-    *, base_url: str, bearer_token: str, connection_id: str
-) -> Result[None, str]:
-    """Register the bridge connection with the gateway lifecycle endpoint."""
-
-    return post_json(
-        url=f"{base_url}/connect",
-        bearer_token=bearer_token,
-        payload={"server_name": connection_id},
-    )
-
-
-def _recover_inflight_transport(
-    *,
-    state: BridgeRuntimeState,
-    connection_id: str,
-    max_recovery_attempts: int,
-    recovery_config_path: str | None,
-    recovery_default_profile: str | None,
-    discover_or_autostart: DiscoverOrAutostartFn | None,
-    client_id: str,
-    client_kind: str,
-) -> Result[tuple[str, str], str]:
-    """Recover bridge transport state for an in-flight MCP request."""
-
-    if state.recovery_attempts >= max_recovery_attempts:
-        _record_runtime_event_best_effort(
-            kind=RuntimeEventKind.RECOVERY_FAILED,
-            client_id=client_id,
-            client_kind=client_kind,
-            details={"reason": "recovery_exhausted", "attempts": state.recovery_attempts},
-        )
+    """Run one stdio connection, with explicit session boundaries on transport loss."""
+    if not _valid_endpoint(endpoint):
         return Result(
-            error="BRIDGE_RECOVERY_EXHAUSTED: in-flight MCP request could not be replayed"
+            error="MCP_ENDPOINT_INVALID: expected a data Bearer and an HTTPS or loopback MCP URL"
         )
-
-    state.recovery_attempts += 1
-    _record_runtime_event_best_effort(
-        kind=RuntimeEventKind.RECOVERY_PROBE,
-        client_id=client_id,
-        client_kind=client_kind,
-        details={"attempt": state.recovery_attempts},
+    if max_recovery_attempts < 0:
+        return Result(error="INVALID_MAX_RECOVERY_ATTEMPTS: must be >= 0")
+    bridge = _Bridge(
+        endpoint,
+        stdout_buffer,
+        should_stop,
+        recover_endpoint,
+        max_recovery_attempts,
+        observe,
     )
-    gateway_recovery_result = recover_gateway(
-        host=state.host,
-        port=state.port,
-        bearer_token=state.bearer_token,
-        config_path=recovery_config_path,
-        default_profile=recovery_default_profile,
-        discover_or_autostart=discover_or_autostart,
-    )
-    if gateway_recovery_result.is_err:
-        _record_runtime_event_best_effort(
-            kind=RuntimeEventKind.RECOVERY_FAILED,
-            client_id=client_id,
-            client_kind=client_kind,
-            details={"reason": gateway_recovery_result.error or "unknown"},
-        )
-        return Result(error=f"BRIDGE_RECOVERY_FAILED: {gateway_recovery_result.error}")
-    assert gateway_recovery_result.value is not None
-    state.host, state.port, state.bearer_token = gateway_recovery_result.value
-    state.base_url = f"http://{state.host}:{state.port}"
-
-    reconnect_result = _register_bridge_connection(
-        base_url=state.base_url,
-        bearer_token=state.bearer_token,
-        connection_id=connection_id,
-    )
-    if reconnect_result.is_err:
-        _record_runtime_event_best_effort(
-            kind=RuntimeEventKind.RECOVERY_FAILED,
-            client_id=client_id,
-            client_kind=client_kind,
-            details={"reason": reconnect_result.error or "register_failed"},
-        )
-        return Result(
-            error=f"BRIDGE_RECOVERY_REGISTER_FAILED: {reconnect_result.error}"
-        )
-
-    _record_runtime_event_best_effort(
-        kind=RuntimeEventKind.RECOVERY_SUCCEEDED,
-        client_id=client_id,
-        client_kind=client_kind,
-        details={"attempt": state.recovery_attempts, "host": state.host, "port": state.port},
-    )
-    return Result(value=(f"{state.base_url}/mcp", state.bearer_token))
-
-
-# @shell_complexity: cycle helper coordinates readiness polling, forwarding, recoverability classification, and bridge-level retry budget.
-def _run_bridge_cycle(
-    *,
-    state: BridgeRuntimeState,
-    connection_id: str,
-    stop_requested: Event,
-    max_recovery_attempts: int,
-    recovery_config_path: str | None,
-    recovery_default_profile: str | None,
-    discover_or_autostart: DiscoverOrAutostartFn | None,
-    client_id: str = "client_unknown",
-    client_kind: str = "unknown",
-) -> Result[BridgeLoopAction, str]:
-    """Run one readiness + forwarding cycle for the active bridge."""
-
-    readiness_result = _wait_for_gateway_readiness(
-        status_url=f"{state.base_url}/status",
-        bearer_token=state.bearer_token,
-        max_polls=BRIDGE_READINESS_MAX_POLLS,
-    )
-    if readiness_result.is_err:
-        cycle_error = readiness_result.error or "BRIDGE_READINESS_QUERY_FAILED"
-        _emit_bridge_diagnostic(f"readiness wait stopped: {cycle_error}", connection_id)
-    else:
-        forward_result = forward_stdio_http(
-            mcp_url=f"{state.base_url}/mcp",
-            bearer_token=state.bearer_token,
-            bridge_connection_id=connection_id,
-            should_stop=stop_requested.is_set,
-            stdin_buffer=sys.stdin.buffer,
-            stdout_buffer=sys.stdout.buffer,
-            max_recovery_attempts=max_recovery_attempts,
-            recover_transport=lambda: _recover_inflight_transport(
-                state=state,
-                connection_id=connection_id,
-                max_recovery_attempts=max_recovery_attempts,
-                recovery_config_path=recovery_config_path,
-                recovery_default_profile=recovery_default_profile,
-                discover_or_autostart=discover_or_autostart,
-                client_id=client_id,
-                client_kind=client_kind,
-            ),
-            reset_recovery_attempts=lambda: setattr(state, "recovery_attempts", 0),
-        )
-        if forward_result.is_ok:
-            return Result(value="done")
-        cycle_error = (
-            forward_result.error or "BRIDGE_RUNTIME_ERROR: unknown bridge failure"
-        )
-        _emit_bridge_diagnostic(f"forwarding stopped: {cycle_error}", connection_id)
-
-    recoverable_result = is_recoverable_error(cycle_error)
-    if recoverable_result.is_err or not recoverable_result.value:
-        return Result(error=cycle_error)
-
-    if state.recovery_attempts >= max_recovery_attempts:
-        _record_runtime_event_best_effort(
-            kind=RuntimeEventKind.RECOVERY_FAILED,
-            client_id=client_id,
-            client_kind=client_kind,
-            details={"reason": cycle_error, "attempts": state.recovery_attempts},
-        )
-        return Result(error=f"BRIDGE_RECOVERY_EXHAUSTED: {cycle_error}")
-
-    recovery_result = _recover_inflight_transport(
-        state=state,
-        connection_id=connection_id,
-        max_recovery_attempts=max_recovery_attempts,
-        recovery_config_path=recovery_config_path,
-        recovery_default_profile=recovery_default_profile,
-        discover_or_autostart=discover_or_autostart,
-        client_id=client_id,
-        client_kind=client_kind,
-    )
-    if recovery_result.is_err:
-        return Result(error=recovery_result.error)
-    return Result(value="continue")
-
-
-# @shell_complexity: attach-loop helper repeatedly executes bridge cycles until completion, stop request, or interrupt.
-def _run_bridge_attach_loop(
-    *,
-    state: BridgeRuntimeState,
-    connection_id: str,
-    stop_requested: Event,
-    max_recovery_attempts: int,
-    recovery_config_path: str | None,
-    recovery_default_profile: str | None,
-    discover_or_autostart: DiscoverOrAutostartFn | None,
-    client_id: str,
-    client_kind: str,
-    connected_at: str,
-) -> Result[None, str]:
-    """Drive repeated readiness/forwarding cycles until completion or failure."""
-
+    reader = Thread(target=bridge.read, args=(stdin_buffer,))
+    reader.start()
     try:
-        last_heartbeat = 0.0
-        while not stop_requested.is_set():
-            now = time.monotonic()
-            if now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
-                _heartbeat_attachment_best_effort(
-                    client_id=client_id,
-                    client_kind=client_kind,
-                    connected_at=connected_at,
-                )
-                last_heartbeat = now
-            cycle_result = _run_bridge_cycle(
-                state=state,
-                connection_id=connection_id,
-                stop_requested=stop_requested,
-                max_recovery_attempts=max_recovery_attempts,
-                recovery_config_path=recovery_config_path,
-                recovery_default_profile=recovery_default_profile,
-                discover_or_autostart=discover_or_autostart,
-                client_id=client_id,
-                client_kind=client_kind,
-            )
-            if cycle_result.is_err:
-                return Result(error=cycle_result.error)
-            assert cycle_result.value is not None
-            if cycle_result.value == "done":
-                _record_runtime_event_best_effort(
-                    kind=RuntimeEventKind.HOST_TRANSPORT_CLOSED,
-                    client_id=client_id,
-                    client_kind=client_kind,
-                    details={"connection_id": connection_id, "reason": "stdin_eof"},
-                )
-                return Result(value=None)
-    except KeyboardInterrupt:
-        _emit_bridge_diagnostic("attach loop interrupted", connection_id)
-        return Result(error="ATTACH_INTERRUPTED: bridge attach loop interrupted")
-
-    return Result(value=None)
+        next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL_SECONDS
+        while not should_stop():
+            if (
+                observe is not None
+                and bridge.session is not None
+                and bridge.session.phase is _Phase.ACTIVE
+                and time.monotonic() >= next_heartbeat
+            ):
+                observe(RuntimeEventKind.HEARTBEAT)
+                next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL_SECONDS
+            try:
+                event = bridge.events.get(timeout=0.05)
+            except Empty:
+                continue
+            if isinstance(event, _InputClosed):
+                return Result(error=event.error)
+            if isinstance(event, BridgeMessage):
+                bridge.input(event)
+            elif isinstance(event, _Delivery):
+                bridge.delivery(event)
+            elif (error := bridge.finished(event)) is not None:
+                return Result(error=error)
+        return Result(error="ATTACH_INTERRUPTED: bridge shutdown requested")
+    except InterruptedError:
+        return Result(error="ATTACH_INTERRUPTED: bridge shutdown requested")
+    except (OSError, ValueError):
+        return Result(error="BRIDGE_WRITE_FAILED: upstream transport closed")
+    finally:
+        bridge.close()
+        reader.join()
 
 
-def _teardown_bridge_connection(
-    *, base_url: str, bearer_token: str, connection_id: str
-) -> Result[bool, str]:
-    """Best-effort bridge disconnect with bounded interrupt-safe resume."""
-
-    teardown_interrupted = False
-    disconnect_url = f"{base_url}/disconnect"
-    disconnect_payload = {"connection_id": connection_id}
-    try:
-        disconnect_result = post_json(
-            url=disconnect_url,
-            bearer_token=bearer_token,
-            payload=disconnect_payload,
-        )
-        if disconnect_result.is_err:
-            _emit_bridge_diagnostic(
-                f"disconnect failed: {disconnect_result.error}", connection_id
-            )
-    except KeyboardInterrupt:
-        teardown_interrupted = True
-        _emit_bridge_diagnostic("disconnect interrupted", connection_id)
-        current_sigint = signal.getsignal(signal.SIGINT)
-        current_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        try:
-            resumed_disconnect_result = post_json_once(
-                url=disconnect_url,
-                bearer_token=bearer_token,
-                payload=disconnect_payload,
-                timeout_seconds=TEARDOWN_RESUME_TIMEOUT_SECONDS,
-            )
-            if resumed_disconnect_result.is_err:
-                _emit_bridge_diagnostic(
-                    (f"disconnect resume failed: {resumed_disconnect_result.error}"),
-                    connection_id,
-                )
-        finally:
-            signal.signal(signal.SIGINT, current_sigint)
-            signal.signal(signal.SIGTERM, current_sigterm)
-
-    return Result(value=teardown_interrupted)
-
-
-# @shell_complexity: bridge lifecycle coordinates signal handling, connect, forward, and disconnect.
 def run_bridge(
     *,
-    host: str,
-    port: int,
-    bearer_token: str,
+    endpoint: BridgeEndpoint,
     max_recovery_attempts: int = 3,
-    recovery_config_path: str | None = None,
-    recovery_default_profile: str | None = None,
-    discover_or_autostart: DiscoverOrAutostartFn | None = None,
+    recover_endpoint: RecoverEndpoint | None = None,
     client_id: str | None = None,
     client_kind: str = "unknown",
 ) -> Result[None, str]:
-    """Run connect/register/forward/disconnect lifecycle.
+    """Run the bridge and record one local attachment across session epochs."""
+    identity = client_id if client_id is not None else f"client_{uuid4().hex}"
 
-    Args:
-        host: Gateway host address.
-        port: Gateway port number.
-        bearer_token: Bearer token for authentication.
-        max_recovery_attempts: Maximum transient error recovery retries.
-        recovery_config_path: Config path for autostart recovery (None in explicit-server mode).
-        recovery_default_profile: Default profile for autostart recovery.
-        discover_or_autostart: Callable for gateway discovery during recovery.
-        client_id: Process-scoped ADR-008 client identifier.
-        client_kind: ADR-008 client kind label.
+    def timestamp() -> str:
+        return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
-    Returns:
-        Result with None on success or error string on failure.
-    """
+    connected_at = timestamp()
+    stopping = False
 
-    resolved_client_id = client_id if client_id is not None else f"client_{uuid.uuid4().hex}"
-    connected_at_result = _utc_timestamp()
-    connected_at = connected_at_result.value or "1970-01-01T00:00:00Z"
-    state = BridgeRuntimeState(
-        base_url=f"http://{host}:{port}",
-        host=host,
-        port=port,
-        bearer_token=bearer_token,
-    )
-    connection_id = f"bridge_{uuid.uuid4().hex}"
-    stop_requested = Event()
+    def handle_stop(_signum: int, _frame: FrameType | None) -> None:
+        # Signal handlers must not take Event or queue locks on the main thread.
+        nonlocal stopping
+        stopping = True
 
-    _record_runtime_event_best_effort(
-        kind=RuntimeEventKind.CLIENT_ATTACHMENT_STARTED,
-        client_id=resolved_client_id,
-        client_kind=client_kind,
-        details={"connection_id": connection_id, "host": host, "port": port},
-    )
-    _heartbeat_attachment_best_effort(
-        client_id=resolved_client_id,
-        client_kind=client_kind,
-        connected_at=connected_at,
-        runtime_state=RuntimeState.INITIALIZING,
-        display_state=AttachmentDisplayState.STARTED,
-    )
-
-    previous_int = signal.getsignal(signal.SIGINT)
-    previous_term = signal.getsignal(signal.SIGTERM)
-
-    handling_stop = False
-
-    def _handle_stop(_signum: int, _frame: FrameType | None) -> None:
-        nonlocal handling_stop
-        # Python signal handlers can interrupt each other on the main thread.
-        # Claim shutdown before Event.set(): its Condition lock is nonrecursive.
-        # Keep the guard set through teardown so forwarded/repeated signals do
-        # not interrupt cleanup after the first KeyboardInterrupt is handled.
-        if handling_stop:
-            return
-        handling_stop = True
-        stop_requested.set()
-        raise KeyboardInterrupt("bridge interrupted by signal")
-
-    signal.signal(signal.SIGINT, _handle_stop)
-    signal.signal(signal.SIGTERM, _handle_stop)
-
-    try:
-        connect_result = _register_bridge_connection(
-            base_url=state.base_url,
-            bearer_token=state.bearer_token,
-            connection_id=connection_id,
+    def record(kind: RuntimeEventKind) -> None:
+        details: dict[str, object] = {}
+        if kind is RuntimeEventKind.HEARTBEAT:
+            attachment(
+                RuntimeState.ACTIVE,
+                AttachmentDisplayState.HEALTHY,
+                Recoverability.RECOVERABLE,
+            )
+            details["lease_seconds"] = HEARTBEAT_LEASE_SECONDS
+        append_runtime_event(
+            RuntimeEvent(
+                kind=kind,
+                client_id=identity,
+                client_kind=client_kind,
+                timestamp=timestamp(),
+                details=details,
+            )
         )
-    except KeyboardInterrupt:
-        signal.signal(signal.SIGINT, previous_int)
-        signal.signal(signal.SIGTERM, previous_term)
-        _emit_bridge_diagnostic("registration interrupted", connection_id)
-        return Result(error="INTERRUPT: bridge registration interrupted")
-    if connect_result.is_err:
-        signal.signal(signal.SIGINT, previous_int)
-        signal.signal(signal.SIGTERM, previous_term)
-        _emit_bridge_diagnostic(
-            f"registration failed: {connect_result.error}", connection_id
+
+    def attachment(
+        state: RuntimeState,
+        display: AttachmentDisplayState,
+        recoverability: Recoverability,
+    ) -> None:
+        upsert_attachment(
+            ClientAttachment(
+                client_id=identity,
+                client_kind=client_kind,
+                connected_at=connected_at,
+                last_heartbeat=timestamp(),
+                runtime_state=state,
+                display_state=display,
+                recoverability=recoverability,
+            )
         )
-        return Result(error=connect_result.error)
 
-    bridge_result: Result[None, str] = Result(value=None)
-    teardown_error: str | None = None
-
+    previous_int = signal.signal(signal.SIGINT, handle_stop)
+    previous_term = signal.signal(signal.SIGTERM, handle_stop)
     try:
-        bridge_result = _run_bridge_attach_loop(
-            state=state,
-            connection_id=connection_id,
-            stop_requested=stop_requested,
+        record(RuntimeEventKind.CLIENT_ATTACHMENT_STARTED)
+        attachment(
+            RuntimeState.INITIALIZING,
+            AttachmentDisplayState.STARTED,
+            Recoverability.RECOVERABLE,
+        )
+        return forward_stdio_http(
+            endpoint=endpoint,
             max_recovery_attempts=max_recovery_attempts,
-            recovery_config_path=recovery_config_path,
-            recovery_default_profile=recovery_default_profile,
-            discover_or_autostart=discover_or_autostart,
-            client_id=resolved_client_id,
-            client_kind=client_kind,
-            connected_at=connected_at,
+            recover_endpoint=recover_endpoint,
+            stdin_buffer=sys.stdin.buffer,
+            stdout_buffer=sys.stdout.buffer,
+            should_stop=lambda: stopping,
+            observe=record,
         )
     finally:
-        teardown_result = _teardown_bridge_connection(
-            base_url=state.base_url,
-            bearer_token=state.bearer_token,
-            connection_id=connection_id,
-        )
-        if teardown_result.is_err:
-            teardown_error = teardown_result.error or "BRIDGE_TEARDOWN_FAILED"
-            teardown_interrupted = False
-        else:
-            assert teardown_result.value is not None
-            teardown_interrupted = teardown_result.value
-        signal.signal(signal.SIGINT, previous_int)
-        signal.signal(signal.SIGTERM, previous_term)
-
-        if teardown_interrupted and bridge_result.is_ok:
-            _emit_bridge_diagnostic("disconnect interrupted after bridge completion", connection_id)
-
-        _heartbeat_attachment_best_effort(
-            client_id=resolved_client_id,
-            client_kind=client_kind,
-            connected_at=connected_at,
-            runtime_state=RuntimeState.EXITED,
-            recoverability=Recoverability.NOT_RECOVERABLE,
-            display_state=AttachmentDisplayState.EXITED,
-        )
-        _record_runtime_event_best_effort(
-            kind=RuntimeEventKind.CLIENT_PROVIDER_EXIT,
-            client_id=resolved_client_id,
-            client_kind=client_kind,
-            details={"connection_id": connection_id},
-        )
-
-    if bridge_result.is_err:
-        if teardown_error is not None:
-            return Result(error=f"{bridge_result.error}; {teardown_error}")
-        return Result(error=bridge_result.error)
-    if teardown_error is not None:
-        return Result(error=teardown_error)
-    return Result(value=None)
+        try:
+            record(RuntimeEventKind.HOST_TRANSPORT_CLOSED)
+            attachment(
+                RuntimeState.EXITED,
+                AttachmentDisplayState.EXITED,
+                Recoverability.NOT_RECOVERABLE,
+            )
+            record(RuntimeEventKind.CLIENT_PROVIDER_EXIT)
+        finally:
+            signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGTERM, previous_term)

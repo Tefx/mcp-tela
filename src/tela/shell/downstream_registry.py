@@ -1,84 +1,63 @@
-"""Downstream resolved-tool registry.
-
-Extracted from ``tela.shell.downstream`` to keep runtime orchestration
-module size below maintainability limits while preserving behavior.
-"""
+"""Validate complete inventories before publishing their derived lookup."""
 
 from __future__ import annotations
 
+from copy import deepcopy
+
+from tela.core.conflict import detect_conflicts
 from tela.core.models import ResolvedTool
 
 
 class DownstreamRegistry:
-    """In-memory registry of resolved tools from downstream servers.
-
-    Provides lookup by tool name and server name. The registry is populated
-    during connect_all and can be re-enumerated for hot reload.
-
-    Acceptance semantics for tool-prefix contract:
-    - Registry keys are final exposed upstream names (``ResolvedTool.name``).
-    - Registry entries must retain ``server_name``, ``raw_name``, and exposed
-      ``name`` together so downstream routing and audit/status/log evidence can
-      report the full mapping on the key path.
-    """
-
     def __init__(self) -> None:
-        self._tools_by_server: dict[str, list[ResolvedTool]] = {}
-        self._tool_to_server: dict[str, str] = {}
+        self._by_server: dict[str, list[ResolvedTool]] = {}
+        self._by_name: dict[str, ResolvedTool] = {}
+
+    def replace(self, inventory: dict[str, list[ResolvedTool]]) -> None:
+        conflicts = detect_conflicts(inventory)
+        if conflicts:
+            details = "; ".join(
+                f"{c.tool_name} in [{', '.join(c.servers)}]" for c in conflicts
+            )
+            raise ValueError(f"TOOL_CONFLICT: {details}")
+        self._by_server = {name: list(tools) for name, tools in inventory.items()}
+        self._by_name = {
+            tool.name: tool for tools in inventory.values() for tool in tools
+        }
 
     def register(self, server_name: str, tools: list[ResolvedTool]) -> None:
-        """Register resolved tools for a server, updating the flat lookup.
-
-        # NOTE: Exposed-name registration is authoritative for upstream
-        # ``tools/list`` and ``tools/call`` lookup. Raw downstream names remain
-        # carried on each ``ResolvedTool`` for routing and observability.
-        """
-        self.unregister(server_name)
-        self._tools_by_server[server_name] = tools
-        for tool in tools:
-            self._tool_to_server[tool.name] = server_name
+        self.replace({**self._by_server, server_name: tools})
 
     def unregister(self, server_name: str) -> None:
-        """Remove all tools for a server from the registry."""
-        tools = self._tools_by_server.pop(server_name, [])
-        for tool in tools:
-            if self._tool_to_server.get(tool.name) == server_name:
-                del self._tool_to_server[tool.name]
+        for tool in self._by_server.pop(server_name, []):
+            del self._by_name[tool.name]
 
     def get_all_tools(self) -> dict[str, list[ResolvedTool]]:
-        """Return all resolved tools grouped by server name."""
-        return dict(self._tools_by_server)
+        return {name: list(tools) for name, tools in self._by_server.items()}
 
     def get_tool_server(self, tool_name: str) -> str | None:
-        """Look up which server owns a final exposed tool name."""
-        return self._tool_to_server.get(tool_name)
+        tool = self.get_tool(tool_name)
+        return tool.server_name if tool else None
 
     def get_tool(self, tool_name: str) -> ResolvedTool | None:
-        """Look up a resolved tool by final exposed upstream name."""
-        server = self._tool_to_server.get(tool_name)
-        if server is None:
-            return None
-        for tool in self._tools_by_server.get(server, []):
-            if tool.name == tool_name:
-                return tool
-        return None
+        return self._by_name.get(tool_name)
 
-    def snapshot(self) -> tuple[dict[str, list[ResolvedTool]], dict[str, str]]:
-        """Snapshot full registry state for atomic rollback."""
-        return (
-            {k: list(v) for k, v in self._tools_by_server.items()},
-            dict(self._tool_to_server),
+    def get_raw_tool(self, provider: str, raw_name: str) -> ResolvedTool | None:
+        return next(
+            (
+                tool
+                for tool in self._by_server.get(provider, [])
+                if tool.raw_name == raw_name
+            ),
+            None,
         )
 
-    def restore(
-        self, snap: tuple[dict[str, list[ResolvedTool]], dict[str, str]]
-    ) -> None:
-        """Restore full registry state from snapshot (atomic rollback)."""
-        tools_by_server, tool_to_server = snap
-        self._tools_by_server = {k: list(v) for k, v in tools_by_server.items()}
-        self._tool_to_server = dict(tool_to_server)
+    def snapshot(self) -> dict[str, list[ResolvedTool]]:
+        return deepcopy(self._by_server)
+
+    def restore(self, snap: dict[str, list[ResolvedTool]]) -> None:
+        self.replace(deepcopy(snap))
 
     def clear(self) -> None:
-        """Clear all registry entries."""
-        self._tools_by_server.clear()
-        self._tool_to_server.clear()
+        self._by_server.clear()
+        self._by_name.clear()

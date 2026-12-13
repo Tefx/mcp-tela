@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
 from typing import NamedTuple
 
 import httpx
 import pytest
+from hypothesis import example, given, strategies as st
 from starlette.requests import Request
 from starlette.types import Receive, Scope, Send
 
+from tela.core.bearer import bind_connection
 from tela.core.models import CredentialRole, TelaConfig, VerifiedGrant
 from tela.shell import gateway_runtime
 from tela.shell.gateway_http_auth import extract_bearer_token
@@ -19,7 +21,6 @@ from tela.shell.http_auth import (
     BearerAuthMiddleware,
     GrantVerifier,
     get_verified_grant,
-    validate_bearer_token,
 )
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -59,8 +60,7 @@ def auth() -> Iterator[AuthFixture]:
     verifier = GrantVerifier(
         audience="gateway", lookup=grants.get, is_revoked=lambda _: False, now=lambda: _NOW,
     )
-    saved = gateway_runtime.get_runtime_status_snapshot().value
-    assert saved is not None
+    saved = gateway_runtime.get_runtime_status_snapshot()
     gateway_runtime.set_runtime_config(TelaConfig())
     gateway_runtime.set_runtime_running(True)
     try:
@@ -70,17 +70,20 @@ def auth() -> Iterator[AuthFixture]:
         gateway_runtime.set_runtime_config(saved.config)
 
 
-def test_legacy_route_validation_is_explicit() -> None:
-    assert validate_bearer_token(_DATA, _DATA).is_ok
-    assert validate_bearer_token(_OPERATOR, _DATA).is_err
-    assert validate_bearer_token("nön-ascii", _DATA).is_err
+def test_grant_verifier_requires_a_valid_data_bearer(auth: AuthFixture) -> None:
+    verifier = GrantVerifier(
+        audience="gateway", lookup=auth.grants.get, is_revoked=lambda _: False, now=lambda: _NOW,
+    )
+    assert verifier.verify(_DATA, CredentialRole.DATA) is not None
+    assert verifier.verify(_OPERATOR, CredentialRole.DATA) is None
+    assert verifier.verify("nön-ascii", CredentialRole.DATA) is None
 
 
 def test_middleware_rejects_missing_or_competing_sources(auth: AuthFixture) -> None:
     verifier = GrantVerifier(audience="gateway", lookup=auth.grants.get, is_revoked=lambda _: False)
-    with pytest.raises(ValueError, match="exactly one"):
+    with pytest.raises(TypeError, match="verifier"):
         BearerAuthMiddleware(auth.middleware)
-    with pytest.raises(ValueError, match="exactly one"):
+    with pytest.raises(TypeError, match="get_expected_token"):
         BearerAuthMiddleware(auth.middleware, get_expected_token=lambda: _DATA, verifier=verifier)
 
 
@@ -156,17 +159,25 @@ async def test_rejects_malformed_or_ambiguous_headers(
 
 
 @pytest.mark.anyio
-async def test_unknown_bearer_cannot_use_client_info_claims(auth: AuthFixture) -> None:
+@pytest.mark.parametrize("token", [_DATA, "unknown-secret"])
+async def test_only_the_verified_bearer_supplies_profile_authority(
+    auth: AuthFixture, token: str,
+) -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=auth.middleware), base_url="http://test",
     ) as client:
         response = await client.post(
-            "/mcp", headers={"authorization": "Bearer unknown-secret"},
-            json={"params": {"clientInfo": {"grant_id": "data", "profile_id": "work"}}},
+            "/mcp", headers={"authorization": f"Bearer {token}"},
+            json={"params": {"clientInfo": {"grant_id": "data", "profile_id": "other"}}},
         )
-    assert response.status_code == 401
-    assert response.json() == _AUTH_ERROR
-    assert auth.admitted == []
+    if token == _DATA:
+        assert response.status_code == 200
+        [(grant, _)] = auth.admitted
+        assert grant is not None and grant.profile_id == "work"
+    else:
+        assert response.status_code == 401
+        assert response.json() == _AUTH_ERROR
+        assert auth.admitted == []
 
 
 @pytest.mark.anyio
@@ -225,6 +236,48 @@ async def test_mcp_warming_is_only_signaled_after_auth(auth: AuthFixture) -> Non
         ready = await client.post("/mcp", headers={"authorization": f"Bearer {_DATA}"})
         assert ready.status_code == 200
     assert len(auth.admitted) == 1
+
+
+# Inherit the old token expiry boundary at the trusted-grant seam. Check
+# ingress and an already-bound session against the same advancing clock.
+@given(
+    lifetime_us=st.integers(min_value=1, max_value=60_000_000),
+    delta_us=st.integers(min_value=-60_000_000, max_value=60_000_000),
+    offset_minutes=st.integers(min_value=-12 * 60, max_value=14 * 60),
+)
+@example(lifetime_us=1, delta_us=-1, offset_minutes=-300)
+@example(lifetime_us=1, delta_us=0, offset_minutes=330)
+@example(lifetime_us=1, delta_us=1, offset_minutes=0)
+def test_grant_expiry_is_exclusive_at_ingress_and_session_revalidation(
+    lifetime_us: int, delta_us: int, offset_minutes: int,
+) -> None:
+    expiry = _NOW + timedelta(microseconds=lifetime_us)
+    local_zone = timezone(timedelta(minutes=offset_minutes))
+    grant = VerifiedGrant(
+        grant_id="grant-1",
+        grant_digest=sha256(_DATA.encode()).hexdigest(),
+        subject="alice",
+        audience="gateway",
+        role=CredentialRole.DATA,
+        profile_id="work",
+        expires_at=expiry.astimezone(local_zone),
+    )
+    now = _NOW
+    verifier = GrantVerifier(
+        audience="gateway", lookup={grant.grant_digest: grant}.get,
+        is_revoked=lambda _: False, now=lambda: now,
+    )
+    admitted = verifier.verify(_DATA, CredentialRole.DATA)
+    assert admitted is not None and admitted == grant
+    connection = bind_connection(admitted, connection_id="session-1", now=now)
+    assert connection is not None
+    assert connection.profile_id == grant.profile_id
+    assert connection.grant_expires_at == expiry
+
+    now = expiry + timedelta(microseconds=delta_us)
+    expected = grant if delta_us < 0 else None
+    assert verifier.verify(_DATA, CredentialRole.DATA) == expected
+    assert verifier.revalidate_session(connection) == expected
 
 
 @pytest.mark.anyio

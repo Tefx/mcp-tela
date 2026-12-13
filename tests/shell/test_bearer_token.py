@@ -31,10 +31,7 @@ from tela.shell.lockfile import generate_bearer_token
 
 
 def test_generate_bearer_token_is_urlsafe_and_long_enough() -> None:
-    result = generate_bearer_token()
-    assert result.is_ok
-    assert result.value is not None
-    token = result.value
+    token = generate_bearer_token()
 
     assert isinstance(token, str)
     assert len(token) >= 43
@@ -42,12 +39,7 @@ def test_generate_bearer_token_is_urlsafe_and_long_enough() -> None:
 
 
 def test_generate_bearer_token_is_not_constant_across_calls() -> None:
-    tokens: set[str] = set()
-    for _ in range(16):
-        result = generate_bearer_token()
-        assert result.is_ok
-        assert result.value is not None
-        tokens.add(result.value)
+    tokens = {generate_bearer_token() for _ in range(16)}
     assert len(tokens) == 16
 
 
@@ -161,7 +153,7 @@ def test_binding_denies_different_grant_even_for_same_subject() -> None:
     assert admitted is not None
     session = bind_connection(admitted, connection_id="session-1", now=_NOW)
     assert session is not None
-    assert session.client_info_snapshot is None
+    assert "client_info_snapshot" not in session.model_dump()
     assert session.profile_id == "work"
     assert _TOKEN not in session.model_dump_json()
     assert verifier.verify(_TOKEN, CredentialRole.DATA, connection=session) == first

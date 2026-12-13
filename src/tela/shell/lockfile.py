@@ -1,8 +1,4 @@
-"""Shell-level lockfile and bearer-token contracts.
-
-Contracts in this module are intentionally declarative only.
-Implementation is added in the corresponding runtime step.
-"""
+"""Atomic, secret-free discovery for the local gateway."""
 
 from __future__ import annotations
 
@@ -10,13 +6,18 @@ import fcntl
 import os
 import secrets
 import subprocess
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
+
+from pydantic import ValidationError
 
 from tela.core.models import LockfileData
 from tela.shell.result import Result
 
 LOCKFILE_PATH = Path.home() / ".tela" / "gateway.lock"
+LOCKFILE_MISSING = "LOCKFILE_READ_ERROR: lockfile does not exist"
+LOCKFILE_STALE = "LOCKFILE_STALE:"
 LOCKFILE_TMP_SUFFIX = ".tmp"
 LOCKFILE_DIRECTORY_MODE = 0o700
 LOCKFILE_FILE_MODE = 0o600
@@ -30,64 +31,40 @@ __all__ = [
     "is_stale",
     "write_lockfile",
     "read_lockfile",
-    "delete_lockfile",
     "delete_lockfile_if_owned",
     "delete_lockfile_if_stale",
-    "generate_bearer_token",
 ]
 
 
-class _IsStale:
-    """Predicate used by lockfile stale checks."""
+def is_stale(lockfile: LockfileData) -> bool:
+    """Check the local process, never the credential or its endpoint."""
+    return local_pid_is_stale(lockfile.pid)
 
-    def __call__(self, lockfile: LockfileData) -> bool:
-        """Return True when lockfile's PID does not resolve to a live process."""
 
-        zombie_result = _is_zombie_process(lockfile.pid)
-        if isinstance(zombie_result, bool):
-            return zombie_result
-        if zombie_result.is_ok and zombie_result.value is True:
-            return True
-
-        try:
-            os.kill(lockfile.pid, 0)
-        except OverflowError:
-            return True
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            # Process exists but we lack permission to signal it.
-            return False
-        except OSError:
-            return True
-
+def local_pid_is_stale(pid: int) -> bool:
+    """Return true only for an invalid, missing, or defunct local PID."""
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except (OverflowError, ProcessLookupError):
+        return True
+    except OSError:
+        # Permission and other inspection failures do not prove absence.
         return False
-
-
-is_stale = _IsStale()
-
-
-def _is_zombie_process(pid: int) -> Result[bool, str]:
-    """Return whether ``pid`` is a zombie process according to ``ps``.
-
-    Inspection failures are returned explicitly so callers can decide whether
-    to fall back to standard liveness checks.
-    """
 
     try:
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "stat="],
+            cwd="/",
+            env={"PATH": os.defpath, "LC_ALL": "C"},
             capture_output=True,
             text=True,
             check=False,
         )
-    except OSError as exc:
-        return Result(error=f"LOCKFILE_ZOMBIE_CHECK_ERROR: {exc}")
-
-    if result.returncode != 0:
-        return Result(value=False)
-
-    return Result(value="Z" in result.stdout.strip().upper())
+    except OSError:
+        return False
+    return result.returncode == 0 and result.stdout.lstrip().startswith("Z")
 
 
 def _lock_discovery_directory() -> Result[int | None, str]:
@@ -106,22 +83,10 @@ def _lock_discovery_directory() -> Result[int | None, str]:
     return Result(value=fd)
 
 
-# @shell_complexity: atomic publication handles directory, guard, and temp-file cleanup failures separately.
 def write_lockfile(data: LockfileData) -> Result[None, str]:
-    """Persist ``LockfileData`` to ``~/.tela/gateway.lock``.
-
-    Contract requirements:
-    - Write data atomically via temp-file write + ``os.rename``.
-    - Temp file should use ``LOCKFILE_TMP_SUFFIX``.
-    - Parent directory created with mode ``0o700``.
-    - Lockfile file created with mode ``0o600``.
-
-    Returns:
-        ``Result[None, str]``
-    """
-
-    if not isinstance(data, LockfileData):
-        raise AssertionError("Precondition failed for write_lockfile")
+    """Publish local discovery atomically without replacing another live PID."""
+    if data.pid <= 0:
+        return Result(error="LOCKFILE_WRITE_ERROR: expected a positive PID")
 
     try:
         LOCKFILE_PATH.parent.mkdir(
@@ -133,64 +98,75 @@ def write_lockfile(data: LockfileData) -> Result[None, str]:
 
     guard = _lock_discovery_directory()
     if guard.value is None:
-        return Result(error=f"LOCKFILE_WRITE_ERROR: {guard.error or 'directory removed'}")
+        return Result(
+            error=f"LOCKFILE_WRITE_ERROR: {guard.error or 'directory removed'}"
+        )
 
-    temp_path = LOCKFILE_PATH.with_name(f"{LOCKFILE_PATH.name}{LOCKFILE_TMP_SUFFIX}")
+    temp_path: Path | None = None
     try:
-        payload = data.model_dump_json()
-        temp_path.write_text(payload, encoding="utf-8")
-        temp_path.chmod(LOCKFILE_FILE_MODE)
+        current = _read_discovery()
+        if current.value is not None:
+            if current.value.pid != data.pid and not is_stale(current.value):
+                return Result(
+                    error="LOCKFILE_WRITE_ERROR: another live PID owns discovery"
+                )
+        elif current.error != LOCKFILE_MISSING:
+            return Result(error=current.error)
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=LOCKFILE_PATH.parent,
+            prefix=f".{LOCKFILE_PATH.name}.",
+            suffix=LOCKFILE_TMP_SUFFIX,
+            delete=False,
+        ) as stream:
+            temp_path = Path(stream.name)
+            os.fchmod(stream.fileno(), LOCKFILE_FILE_MODE)
+            stream.write(data.model_dump_json())
+            stream.flush()
+            os.fsync(stream.fileno())
         temp_path.replace(LOCKFILE_PATH)
+        temp_path = None
         return Result()
     except OSError as exc:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
         return Result(error=f"LOCKFILE_WRITE_ERROR: {exc}")
     finally:
-        os.close(guard.value)
+        try:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass  # Keep the primary publication error.
+        finally:
+            os.close(guard.value)
 
 
-# @shell_complexity: lockfile I/O branches on file-read, JSON-parse, and stale-PID detection.
-def read_lockfile() -> Result[LockfileData, str]:
-    """Read and parse ``~/.tela/gateway.lock``.
-
-    Additional contract checks:
-    - Extra fields in the lockfile are **accepted** (per Pydantic's default
-      ``extra="ignore"`` behavior) and will not cause parse errors.
-    - Only the 7 required fields defined in ``LockfileData`` are guaranteed
-      to be present; extra fields are silently ignored.
-    - Stale entries must be detected via PID liveness checks.
-
-    Staleness rule:
-    - lockfile data is considered stale when ``pid`` is not alive.
-
-    Returns:
-        ``Result[LockfileData, str]``
-    """
-
+def _read_discovery() -> Result[LockfileData, str]:
     try:
-        raw = LOCKFILE_PATH.read_text(encoding="utf-8")
+        raw = LOCKFILE_PATH.read_bytes()
     except FileNotFoundError:
-        return Result(error="LOCKFILE_READ_ERROR: lockfile does not exist")
+        return Result(error=LOCKFILE_MISSING)
     except OSError as exc:
         return Result(error=f"LOCKFILE_READ_ERROR: {exc}")
 
     try:
-        data = LockfileData.model_validate_json(raw)
-    except Exception as exc:
-        return Result(error=f"LOCKFILE_PARSE_ERROR: {exc}")
-
-    if is_stale(data):
-        return Result(
-            error=(
-                f"LOCKFILE_STALE: no live process found for pid {data.pid}; "
-                "lockfile should be considered stale"
-            )
-        )
-
+        data = LockfileData.model_validate_json(raw, strict=True)
+    except ValidationError:
+        # Even a validation location can echo a secret used as an unknown key.
+        return Result(error="LOCKFILE_PARSE_ERROR: invalid discovery record")
+    if data.pid <= 0:
+        return Result(error="LOCKFILE_PARSE_ERROR: expected a positive PID")
     return Result(value=data)
+
+
+def read_lockfile() -> Result[LockfileData, str]:
+    """Read local discovery; a live PID is not proof of admission or readiness."""
+    result = _read_discovery()
+    if result.value is not None and is_stale(result.value):
+        return Result(
+            error=f"{LOCKFILE_STALE} no live process found for pid {result.value.pid}"
+        )
+    return result
 
 
 def delete_lockfile_if_stale() -> Result[bool, str]:
@@ -203,8 +179,9 @@ def delete_lockfile_if_owned(expected_pid: int) -> Result[bool, str]:
     return _delete_matching_lockfile(lambda data: data.pid == expected_pid)
 
 
-# @shell_complexity: conditional cleanup distinguishes guard, read, parse, and unlink outcomes.
-def _delete_matching_lockfile(matches: Callable[[LockfileData], bool]) -> Result[bool, str]:
+def _delete_matching_lockfile(
+    matches: Callable[[LockfileData], bool],
+) -> Result[bool, str]:
     """Keep publication excluded from the ownership read through unlink."""
     guard = _lock_discovery_directory()
     if guard.is_err:
@@ -213,18 +190,12 @@ def _delete_matching_lockfile(matches: Callable[[LockfileData], bool]) -> Result
         return Result(value=False)
 
     try:
-        try:
-            raw = LOCKFILE_PATH.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return Result(value=False)
-        except (OSError, UnicodeError) as exc:
-            return Result(error=f"LOCKFILE_READ_ERROR: {exc}")
-
-        try:
-            data = LockfileData.model_validate_json(raw)
-        except ValueError as exc:
-            return Result(error=f"LOCKFILE_PARSE_ERROR: {exc}")
-        if not matches(data):
+        result = _read_discovery()
+        if result.value is None:
+            if result.error == LOCKFILE_MISSING:
+                return Result(value=False)
+            return Result(error=result.error)
+        if not matches(result.value):
             return Result(value=False)
 
         try:
@@ -238,44 +209,6 @@ def _delete_matching_lockfile(matches: Callable[[LockfileData], bool]) -> Result
         os.close(guard.value)
 
 
-def delete_lockfile() -> Result[None, str]:
-    """Delete ``~/.tela/gateway.lock`` during shutdown.
-
-    Stale lockfiles should be removed safely as a cleanup step.
-
-    Returns:
-        ``Result[None, str]``
-    """
-
-    try:
-        LOCKFILE_PATH.unlink()
-        return Result()
-    except FileNotFoundError:
-        return Result()
-    except OSError as exc:
-        return Result(error=f"LOCKFILE_DELETE_ERROR: {exc}")
-
-
-def generate_bearer_token() -> Result[str, str]:
-    """Generate bearer token for gateway startup.
-
-    MUST use ``secrets.token_urlsafe(32)`` and return the generated token string.
-    The token is printed to stderr by the startup flow and stored in the lockfile
-    ``token`` field.
-
-    Notes:
-        ``secrets.token_urlsafe(32)`` typically yields at least 43 printable chars.
-
-    Examples:
-        >>> result = generate_bearer_token()
-        >>> result.is_ok
-        True
-        >>> token = result.value
-        >>> token is not None
-        True
-
-    Returns:
-        Result containing generated bearer token.
-    """
-
-    return Result(value=secrets.token_urlsafe(32))
+def generate_bearer_token() -> str:
+    """Return a random Bearer; discovery never stores or prints it."""
+    return secrets.token_urlsafe(32)

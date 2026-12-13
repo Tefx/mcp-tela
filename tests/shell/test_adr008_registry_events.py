@@ -65,16 +65,49 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
-def _registry_path() -> Path:
-    result = attachment_registry_path()
-    assert result.value is not None
-    return result.value
+_registry_path = attachment_registry_path
+_events_path = runtime_events_path
 
 
-def _events_path() -> Path:
-    result = runtime_events_path()
-    assert result.value is not None
-    return result.value
+def test_repeat_handshakes_update_one_local_process_attachment(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    original = _attachment("connect-process")
+    other = _attachment("other-connect-process")
+    assert upsert_attachment_registry(original).is_ok
+    assert upsert_attachment_registry(other).is_ok
+
+    for heartbeat in ("2026-01-01T00:02:00Z", "2026-01-01T00:03:00Z"):
+        updated = original.model_copy(
+            update={"connected_at": heartbeat, "last_heartbeat": heartbeat}
+        )
+        assert upsert_attachment_registry(updated).is_ok
+        assert read_attachment_registry().value == AttachmentRegistry(
+            attachments=[
+                original.model_copy(update={"last_heartbeat": heartbeat}),
+                other,
+            ]
+        )
+    assert not _events_path().exists()
+
+
+def test_duplicate_process_ids_cannot_be_published(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    original = _attachment("connect-process")
+    assert upsert_attachment_registry(original).is_ok
+    before = _registry_path().read_bytes()
+    duplicate = AttachmentRegistry(attachments=[original, original])
+    assert write_attachment_registry(duplicate).is_err
+    assert _registry_path().read_bytes() == before
+
+    # Explicit replacement does not depend on reading the corrupt registry.
+    _registry_path().write_text(duplicate.model_dump_json(), encoding="utf-8")
+    assert read_attachment_registry().is_err
+    assert write_attachment_registry(AttachmentRegistry(attachments=[original])).is_ok
+    assert read_attachment_registry().value == AttachmentRegistry(
+        attachments=[original]
+    )
 
 
 def test_missing_files_return_empty_state(monkeypatch, tmp_path) -> None:
@@ -128,6 +161,12 @@ def test_write_read_and_upsert_registry_sets_modes(monkeypatch, tmp_path) -> Non
     assert [item.client_id for item in read_result.value.attachments] == ["c1", "c2"]
     assert _mode(_registry_path().parent) == TELA_DIRECTORY_MODE
     assert _mode(_registry_path()) == DIAGNOSTIC_FILE_MODE
+
+    # Passive reads must not chmod even an existing sidecar.
+    sidecar = _registry_path().parent / ATTACHMENT_REGISTRY_LOCK_FILENAME
+    sidecar.chmod(0o640)
+    assert read_attachment_registry().value == read_result.value
+    assert _mode(sidecar) == 0o640
 
 
 def test_upsert_compacts_terminal_history_and_preserves_active_records(
@@ -270,13 +309,13 @@ def test_empty_existing_registry_fails_closed_without_replacing_bytes(
 def test_malformed_registry_returns_parse_error(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     _registry_path().parent.mkdir(parents=True)
-    _registry_path().write_text("{not-json", encoding="utf-8")
+    _registry_path().write_bytes(b'{"attachments": [{"token": "private-bearer"}]}')
 
     result = read_attachment_registry()
 
-    assert result.is_err
-    assert result.error is not None
-    assert result.error.startswith("ATTACHMENT_REGISTRY_PARSE_ERROR")
+    assert (
+        result.error == "ATTACHMENT_REGISTRY_PARSE_ERROR: invalid attachment registry"
+    )
 
 
 def test_append_and_read_runtime_events_counts_malformed_lines(
@@ -286,16 +325,15 @@ def test_append_and_read_runtime_events_counts_malformed_lines(
     monkeypatch.setenv("HOME", str(tmp_path))
 
     append_result = append_runtime_event(_event())
-    with _events_path().open("a", encoding="utf-8") as handle:
-        handle.write("not-json\n")
-        handle.write("\n")
+    with _events_path().open("ab") as handle:
+        handle.write(b"not-json\n\xff\n\n")
     read_result = read_runtime_events()
 
     assert append_result.is_ok
     assert read_result.is_ok
     assert read_result.value is not None
     assert len(read_result.value.events) == 1
-    assert read_result.value.malformed_line_count == 1
+    assert read_result.value.malformed_line_count == 2
     assert _mode(_events_path().parent) == TELA_DIRECTORY_MODE
     assert _mode(_events_path()) == DIAGNOSTIC_FILE_MODE
 

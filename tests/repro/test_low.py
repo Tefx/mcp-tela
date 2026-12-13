@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 
 # --- L1: CLI no direct gateway import ---
 
@@ -14,7 +12,7 @@ class TestL1CliNoDirectGatewayImport:
     """L1: cli.py should not import gateway internals directly."""
 
     def test_cli_no_direct_gateway_state_import(self) -> None:
-        """cli.py may import bind_gateway_startup but not internal state."""
+        """CLI orchestration must not import private gateway state."""
         source = Path("src/tela/cli.py").read_text()
         # Should not import private state like _registry, _connections, etc.
         forbidden = ["_registry", "_connections", "_audit_entries"]
@@ -22,35 +20,8 @@ class TestL1CliNoDirectGatewayImport:
             assert item not in source, f"cli.py imports internal {item}"
 
 
-# --- L5: Pure functions in core ---
-
-
-class TestL5PureFunctionsInCore:
-    """L5: Core zone must not have I/O imports."""
-
-    def test_no_io_imports_in_core(self) -> None:
-        core_dir = Path("src/tela/core")
-        io_modules = {
-            "os",
-            "subprocess",
-            "shutil",
-            "socket",
-            "http",
-            "urllib",
-            "requests",
-        }
-
-        for py_file in core_dir.glob("*.py"):
-            if py_file.name in ("__init__.py", "contracts.py"):
-                continue
-            source = py_file.read_text()
-            for mod in io_modules:
-                for line in source.split("\n"):
-                    stripped = line.strip()
-                    if stripped.startswith("#"):
-                        continue
-                    if f"import {mod}" in stripped or f"from {mod}" in stripped:
-                        pytest.fail(f"{py_file.name} has I/O import: {stripped}")
+# L5: tests/core/test_core_purity.py checks imports and ambient effects
+# without treating pure urllib.parse as network I/O.
 
 
 # --- L11: __init__.py exists ---
@@ -95,23 +66,27 @@ class TestL13TelaErrorUsed:
 
 
 class TestL17DigestSHA256:
-    """L17: reload module imports hashlib for SHA-256 digest computation."""
+    """L17: L2 audit records hash the canonical argument payload."""
 
-    def test_hashlib_imported_in_reload(self) -> None:
-        """Verify reload.py uses hashlib (SHA-256 capability)."""
-        from pathlib import Path
-
-        source = Path("src/tela/shell/reload.py").read_text()
-        assert "import hashlib" in source
-
+    # Reload change detection is exercised behaviorally in test_reload.py.
     def test_audit_param_hash_is_sha256(self) -> None:
-        """Verify audit param hash uses SHA-256."""
-        from tela.shell.audit import _compute_param_hash
+        from hashlib import sha256
 
-        result = _compute_param_hash({"key": "value"})
-        assert result.is_ok
-        assert result.value is not None
-        assert result.value.startswith("sha256:")
+        from tela.core.models import (
+            AuditLevel, ConnectionContext, EnforcementResult, EnforcementVerdict,
+        )
+        from tela.shell.audit import build_audit_entry
+
+        connection = ConnectionContext(
+            connection_id="c1", profile_id="dev", connected_at="2026-01-01T00:00:00Z",
+        )
+        result = build_audit_entry(
+            AuditLevel.L2, connection, "read", "files",
+            EnforcementResult(verdict=EnforcementVerdict.ALLOW),
+            arguments={"key": "value"},
+        )
+        assert result.is_ok and result.value is not None
+        assert result.value.param_hash == "sha256:" + sha256(b'{"key":"value"}').hexdigest()
 
 
 # --- L18: License exists ---
@@ -140,46 +115,7 @@ class TestL19NoSourceTextTests:
         assert "models_path" not in source
 
 
-# --- L20: Profile catalog exists ---
-
-
-class TestL20ProfileCatalog:
-    """L20: Builtin profile catalog must exist with 7 profiles."""
-
-    def test_catalog_module_exists(self) -> None:
-        from tela.core.catalog import BUILTIN_PROFILES
-
-        assert len(BUILTIN_PROFILES) == 7
-
-    def test_catalog_profile_ids(self) -> None:
-        from tela.core.catalog import BUILTIN_PROFILES
-
-        expected = {
-            "read_only",
-            "fetch_external",
-            "modify_local",
-            "send_external",
-            "orchestrate",
-            "execute_safe",
-            "execute_full",
-        }
-        assert set(BUILTIN_PROFILES.keys()) == expected
-
-
-# --- L21: expand_env post meaningful ---
-
-
-class TestL21ExpandEnvPost:
-    """L21: _expand_env_token post-condition must be meaningful."""
-
-    def test_expand_env_token_basic(self) -> None:
-        from tela.core.config import _expand_env_token
-
-        result = _expand_env_token("hello $NAME world", {"NAME": "tela"})
-        assert result == "hello tela world"
-
-    def test_expand_env_braces(self) -> None:
-        from tela.core.config import _expand_env_token
-
-        result = _expand_env_token("${VAR}_suffix", {"VAR": "value"})
-        assert result == "value_suffix"
+# L20: The implicit builtin profile catalog is retired. Explicit-profile
+# admission is exercised in tests/core/test_config.py and test_models.py.
+# L21: The old decorator/helper witness is ported to a startup config test
+# using both expansion forms in tests/core/test_models.py.

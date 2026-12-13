@@ -14,21 +14,18 @@ def handle_authorization_explain(profile_id: str | None = None) -> Result[dict[s
     """Explain authority for current configured profiles and enumerated tools."""
     if profile_id is not None and (not isinstance(profile_id, str) or not profile_id.strip()):
         raise ValueError("profile id must be a non-empty string")
-    config = get_runtime_config().value
+    config = get_runtime_config()
     if config is None:
         return Result(error=f"{GATEWAY_NOT_STARTED}: gateway has not been started")
     if profile_id is not None and profile_id not in config.profiles:
         return Result(error=f"{PROFILE_NOT_FOUND}: profile '{profile_id}' not found")
 
     inventory = get_all_tools()
-    if inventory.value is None:
-        return Result(error=inventory.error or "DOWNSTREAM_UNAVAILABLE: tool inventory unavailable")
-
     profiles = []
     for current_id in [profile_id] if profile_id is not None else sorted(config.profiles):
         profile = config.profiles[current_id]
         tools = []
-        for provider_id, facts in sorted(inventory.value.items()):
+        for provider_id, facts in sorted(inventory.items()):
             provider = config.servers.get(provider_id)
             default = provider.default_posture if provider is not None else Posture.NONE
             for tool in facts:

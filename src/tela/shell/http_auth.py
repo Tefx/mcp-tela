@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
-import hmac
 import json
 
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -20,7 +19,6 @@ from tela.core.errors import ADMISSION_REJECTED_WARMING, AUTH_INVALID_TOKEN
 from tela.core.models import ConnectionContext, CredentialRole, VerifiedGrant
 from tela.shell.gateway_lifecycle import get_lifecycle_status_facts
 from tela.shell.mcp_admission_contract import McpAdmissionTransient503
-from tela.shell.result import Result
 
 AUTH_ERROR = f"{AUTH_INVALID_TOKEN}: bearer token validation failed"
 _AUTH_ERROR_BODY = json.dumps({"error": AUTH_ERROR}).encode("utf-8")
@@ -38,17 +36,6 @@ _MCP_WARMING_ERROR_PAYLOAD: McpAdmissionTransient503 = {
     "gateway_state": "warming",
 }
 _MCP_WARMING_ERROR_BODY = json.dumps(_MCP_WARMING_ERROR_PAYLOAD).encode("utf-8")
-
-
-def validate_bearer_token(request_token: str, expected_token: str) -> Result[None, str]:
-    """Legacy primitive for the not-yet-migrated gateway and route callers."""
-    if (
-        is_bearer_token(request_token)
-        and is_bearer_token(expected_token)
-        and hmac.compare_digest(request_token, expected_token)
-    ):
-        return Result(value=None)
-    return Result(error=AUTH_ERROR)
 
 
 def _is_authorization_header(name: bytes) -> bool:
@@ -172,23 +159,10 @@ async def _send_json(send: Send, status: int, body: bytes) -> None:
 
 
 class BearerAuthMiddleware:
-    """Admit verified grants before SDK handling; preserve the warming signal.
+    """Admit verified grants before SDK handling; preserve the warming signal."""
 
-    ``get_expected_token`` is only for the existing Phase 2 launcher call site.
-    It cannot be configured with, or used as a fallback for, a grant verifier.
-    """
-
-    def __init__(
-        self,
-        app: ASGIApp,
-        get_expected_token: Callable[[], str | None] | None = None,
-        *,
-        verifier: GrantVerifier | None = None,
-    ) -> None:
-        if (get_expected_token is None) == (verifier is None):
-            raise ValueError("configure exactly one HTTP authentication source")
+    def __init__(self, app: ASGIApp, *, verifier: GrantVerifier) -> None:
         self.app = app
-        self._get_expected_token = get_expected_token
         self._verifier = verifier
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -203,32 +177,20 @@ class BearerAuthMiddleware:
         method = scope["method"]
         headers: list[tuple[bytes, bytes]] = scope.get("headers", [])
         if method == "GET" and path == "/health":
-            if self._verifier is not None:
-                scope = {**scope, "headers": _without_authorization(headers)}
+            scope = {**scope, "headers": _without_authorization(headers)}
             await self.app(scope, receive, send)
             return
 
         token = extract_unique_bearer(headers)
-        if token is None:
+        role = _route_role(path)
+        if token is None or role is None or (grant := self._verifier.verify(token, role)) is None:
             await _send_json(send, 401, _AUTH_ERROR_BODY)
             return
-
-        if self._verifier is not None:
-            role = _route_role(path)
-            grant = None if role is None else self._verifier.verify(token, role)
-            if grant is None:
-                await _send_json(send, 401, _AUTH_ERROR_BODY)
-                return
-            scope = {
-                **scope,
-                _GRANT_SCOPE_KEY: grant,
-                "headers": _without_authorization(headers),
-            }
-        else:
-            expected = None if self._get_expected_token is None else self._get_expected_token()
-            if expected is None or validate_bearer_token(token, expected).is_err:
-                await _send_json(send, 401, _AUTH_ERROR_BODY)
-                return
+        scope = {
+            **scope,
+            _GRANT_SCOPE_KEY: grant,
+            "headers": _without_authorization(headers),
+        }
 
         if method == "POST" and path == "/mcp":
             lifecycle = get_lifecycle_status_facts().value

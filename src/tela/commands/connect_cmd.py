@@ -1,463 +1,370 @@
-"""Connect command entrypoint for stdio-to-HTTP bridge lifecycle.
-
-Implements ``tela connect`` service discovery, optional auto-start of
-``tela serve``, and bridge lifecycle management:
-
-1. Discover endpoint from lockfile (unless ``--server`` is given)
-2. Resolve bearer token precedence
-3. Delegate bridge runtime to ``connect_bridge``
-
-This module is the **CLI facade**: it resolves endpoint, token, and autostart
-decisions, then delegates bridge runtime (forwarding, recovery, readiness
-polling) to ``connect_bridge``.
-
-Interrupt semantics and host-facing message-state contracts are declared in
-``tela.commands.remote_state``.
-"""
-
-# @invar:allow file_size: Connect facade coordinates discovery/autostart/wiring
-# and delegates bridge runtime to connect_bridge.
+"""Resolve data credentials and local launch authority before starting a stdio bridge."""
 
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import time
-import uuid
+from collections.abc import Callable
 from pathlib import Path
+from types import FrameType
+from urllib.parse import urlsplit
+from uuid import uuid4
 
-from tela.core.models import LockfileData
-from tela.commands.connect_bridge import (
-    BRIDGE_READINESS_MAX_POLLS,
-    BridgeMessage,
-    HTTP_TIMEOUT_SECONDS,
-    HTTP_TRANSIENT_BACKOFF_SECONDS,
-    HTTP_TRANSIENT_RETRIES,
-    TEARDOWN_RESUME_TIMEOUT_SECONDS,
-    _emit_bridge_diagnostic,
-    _get_gateway_status,
-    _wait_for_gateway_readiness,
-    extract_jsonrpc_method,
-    forward_stdio_http,
-    is_mcp_transient_warming_error,
-    is_recoverable_error,
-    post_json,
-    post_json_once,
-    post_mcp_message,
-    read_framed_message,
-    recover_gateway,
-    run_bridge,
-    write_framed_message,
+from tela import __version__
+from tela.commands.connect_bridge import BridgeEndpoint, run_bridge
+from tela.commands.serve_cmd import _GrantSource
+from tela.commands.stop_cmd import (
+    local_gateway_url,
+    probe_local_health,
+    terminate_owned_gateway,
 )
-from tela.commands.serve_cmd import _resolve_bearer_token_cli_or_env
+from tela.core.models import CredentialRole, LockfileData
+from tela.shell.config_loader import load_config
+from tela.shell.credential_store import (
+    CredentialResolutionError,
+    resolve_local_credential,
+    resolve_remote_credential,
+)
+from tela.shell.lockfile import LOCKFILE_MISSING, LOCKFILE_STALE, read_lockfile
 from tela.shell.result import Result
-from tela.shell.lockfile import delete_lockfile_if_stale, read_lockfile
 from tela.shell.startup_coordinator import (
-    discover_or_autostart as _coordinator_discover_or_autostart,
+    discover_or_autostart,
+    resolve_config_path,
+    resolve_stable_runtime_cwd,
 )
-from tela.shell.startup_coordinator import resolve_stable_runtime_cwd, validate_config_path_spelling
-
-# Backward-compatible aliases — tests reference these underscore-prefixed names
-# from connect_cmd. They now delegate to connect_bridge.
-_BridgeMessage = BridgeMessage
-_read_framed_message = read_framed_message
-_write_framed_message = write_framed_message
-_extract_jsonrpc_method = extract_jsonrpc_method
-_is_recoverable_error = is_recoverable_error
-_emit_bridge_diagnostic = _emit_bridge_diagnostic
-_get_gateway_status = _get_gateway_status
-_wait_for_gateway_readiness = _wait_for_gateway_readiness
-_forward_stdio_http = forward_stdio_http
-_recover_gateway = recover_gateway
-_post_json = post_json
-_post_json_once = post_json_once
-_post_mcp_message = post_mcp_message
-_run_bridge = run_bridge
-_is_mcp_transient_warming_error = is_mcp_transient_warming_error
-BRIDGE_READINESS_MAX_POLLS = BRIDGE_READINESS_MAX_POLLS
-HTTP_TIMEOUT_SECONDS = HTTP_TIMEOUT_SECONDS
-HTTP_TRANSIENT_BACKOFF_SECONDS = HTTP_TRANSIENT_BACKOFF_SECONDS
-HTTP_TRANSIENT_RETRIES = HTTP_TRANSIENT_RETRIES
-TEARDOWN_RESUME_TIMEOUT_SECONDS = TEARDOWN_RESUME_TIMEOUT_SECONDS
-
 
 LOCKFILE_WAIT_TIMEOUT_SECONDS = 5.0
-LOCKFILE_WAIT_POLL_SECONDS = 0.1
-LOCKFILE_START_RACE_RETRIES = 3
-
-# Re-export constants for backward compatibility with test modules
-# that import from connect_cmd.
-# These are now defined in connect_bridge but re-exported here.
 
 
-class ConnectEndpoint:
-    """Resolved server endpoint for bridge transport."""
-
-    __slots__ = ("host", "port", "lockfile_token")
-
-    def __init__(self, host: str, port: int, lockfile_token: str | None) -> None:
-        self.host = host
-        self.port = port
-        self.lockfile_token = lockfile_token
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, ConnectEndpoint):
-            return NotImplemented
-        return (
-            self.host == other.host
-            and self.port == other.port
-            and self.lockfile_token == other.lockfile_token
-        )
-
-    def __repr__(self) -> str:
-        return (
-            f"ConnectEndpoint(host={self.host!r}, "
-            f"port={self.port}, lockfile_token={self.lockfile_token!r})"
-        )
+class _LaunchInterrupted(Exception):
+    pass
 
 
-# ---------------------------------------------------------------------------
-# Public entry
-# ---------------------------------------------------------------------------
-
-
-# @shell_complexity: command orchestrates lockfile discovery/autostart and bridge lifecycle.
 def connect_command(
     config_path: str = "tela.yaml",
-    default_profile: str | None = None,
     server: str | None = None,
-    token: str | None = None,
     max_recovery_attempts: int = 3,
     client_kind: str | None = None,
+    *,
+    credential_file: Path | None = None,
+    allow_local_launch: bool = False,
+    grant_file: Path | None = None,
 ) -> Result[int, str]:
-    """Run ``tela connect`` stdio bridge.
-
-    Args:
-        config_path: Config file path used when auto-starting ``tela serve``.
-        default_profile: Optional open-mode default profile for auto-started server.
-        server: Optional explicit ``host:port`` endpoint.
-        token: Optional bearer token override.
-        max_recovery_attempts: Maximum transient error recovery retries.
-        client_kind: Optional ADR-008 client kind override.
-
-    Returns:
-        Result with exit code ``0`` on success.
-    """
-
+    """Bridge to an explicit HTTPS endpoint or the coordinated local gateway."""
     if max_recovery_attempts < 0:
         return Result(error="INVALID_MAX_RECOVERY_ATTEMPTS: must be >= 0")
-
-    if server is None:
-        spelling = validate_config_path_spelling(config_path)
-        if spelling.is_err:
-            return Result(error=spelling.error)
-
-        # Keep a missing relative config eligible for wildcard discovery, but
-        # anchor an existing one before discovery and bridge recovery.
-        try:
-            path = Path(config_path)
-            expanded = path.expanduser()
-            if not expanded.is_absolute() and expanded.exists():
-                config_path = str(expanded.absolute())
-            elif expanded != path:
-                config_path = str(expanded)
-        except (OSError, RuntimeError) as exc:
-            return Result(error=f"CONFIG_PATH_RESOLVE_ERROR: {exc}")
-
-    client_kind_result = _resolve_client_kind(cli_client_kind=client_kind)
-    if client_kind_result.is_err or client_kind_result.value is None:
-        return Result(error=client_kind_result.error or "INVALID_CLIENT_KIND")
-    resolved_client_kind = client_kind_result.value
-    client_id = f"client_{uuid.uuid4().hex}"
-
-    endpoint_result = _resolve_endpoint(
-        config_path=config_path,
-        default_profile=default_profile,
-        server=server,
-    )
-    if endpoint_result.is_err:
-        return Result(error=endpoint_result.error)
-    assert endpoint_result.value is not None
-
-    token_result = _resolve_connect_token(
-        cli_token=token,
-        lockfile_token=endpoint_result.value.lockfile_token,
-    )
-    if token_result.is_err:
-        return Result(error=token_result.error)
-    assert token_result.value is not None
-
-    bridge_result = _run_bridge(
-        host=endpoint_result.value.host,
-        port=endpoint_result.value.port,
-        bearer_token=token_result.value,
-        max_recovery_attempts=max_recovery_attempts,
-        client_id=client_id,
-        client_kind=resolved_client_kind,
-        recovery_config_path=config_path if server is None else None,
-        recovery_default_profile=default_profile if server is None else None,
-        discover_or_autostart=_discover_or_autostart_bridge_adapter,
-    )
-    if bridge_result.is_err:
-        return Result(error=bridge_result.error)
-    return Result(value=0)
-
-
-# ---------------------------------------------------------------------------
-# Endpoint resolution
-# ---------------------------------------------------------------------------
-
-
-def _resolve_endpoint(
-    *,
-    config_path: str,
-    default_profile: str | None,
-    server: str | None,
-) -> Result[ConnectEndpoint, str]:
-    """Resolve endpoint either from ``--server`` or lockfile discovery."""
-
-    if server is not None:
-        server_result = _parse_server(server)
-        if server_result.is_err:
-            return Result(error=server_result.error)
-        assert server_result.value is not None
-        host, port = server_result.value
-        return Result(value=ConnectEndpoint(host=host, port=port, lockfile_token=None))
-
-    discovery_result = _discover_or_autostart(
-        config_path=config_path,
-        default_profile=default_profile,
-    )
-    if discovery_result.is_err:
-        return Result(error=discovery_result.error)
-    assert discovery_result.value is not None
-    lockfile = discovery_result.value
-    return Result(
-        value=ConnectEndpoint(
-            host=lockfile.host,
-            port=lockfile.port,
-            lockfile_token=lockfile.token,
-        )
-    )
-
-
-def _parse_server(raw_server: str) -> Result[tuple[str, int], str]:
-    """Parse explicit ``--server`` value as ``host:port``."""
-
-    host, sep, port_text = raw_server.rpartition(":")
-    if sep == "" or host == "" or port_text == "":
-        return Result(error="INVALID_SERVER: expected --server host:port")
+    if credential_file is None:
+        return Result(error="DATA_CREDENTIAL_REQUIRED: specify a private Bearer file")
     try:
-        port = int(port_text)
+        credential_file = credential_file.expanduser().absolute()
+    except (OSError, RuntimeError):
+        return Result(error="DATA_CREDENTIAL_INVALID: cannot resolve credential file")
+
+    recover_endpoint = None
+    if server is not None:
+        endpoint = _remote_endpoint(server, credential_file)
+    else:
+        # Keep wildcard discovery for absent relative paths, but pin an
+        # existing configuration before any later session-epoch recovery.
+        requested = resolve_config_path(config_path, missing="wildcard")
+        if requested.is_err:
+            return Result(error=requested.error)
+        if requested.value is not None:
+            config_path = str(requested.value)
+
+        def resolve_local(*, recovering: bool) -> Result[BridgeEndpoint, str]:
+            return _local_endpoint(
+                config_path=config_path,
+                credential_file=credential_file,
+                allow_local_launch=allow_local_launch,
+                grant_file=grant_file,
+                recovering=recovering,
+            )
+
+        endpoint = resolve_local(recovering=False)
+
+        def recover_endpoint() -> Result[BridgeEndpoint, str]:
+            return resolve_local(recovering=True)
+
+    if endpoint.value is None:
+        return Result(error=endpoint.error)
+    bridge = run_bridge(
+        endpoint=endpoint.value,
+        max_recovery_attempts=max_recovery_attempts,
+        recover_endpoint=recover_endpoint,
+        client_id=f"client_{uuid4().hex}",
+        client_kind=_resolve_client_kind(cli_client_kind=client_kind),
+    )
+    return Result(error=bridge.error) if bridge.is_err else Result(value=0)
+
+
+def _remote_endpoint(server: str, credential_file: Path) -> Result[BridgeEndpoint, str]:
+    try:
+        # Preserve explicit host:port spelling as HTTPS, never plaintext.
+        if "://" not in server:
+            server = f"https://{server}"
+            if urlsplit(server).port is None:
+                return Result(
+                    error="INVALID_SERVER: expected an HTTPS URL or host:port"
+                )
+        url, secret = resolve_remote_credential(server, credential_file)
+        if url.path not in {"/", "/mcp"}:
+            return Result(
+                error="INVALID_SERVER: expected an HTTPS origin or its /mcp endpoint"
+            )
     except ValueError:
-        return Result(error="INVALID_SERVER: expected --server host:port")
-
-    if port < 1 or port > 65535:
-        return Result(error="INVALID_SERVER: port must be in range 1..65535")
-    return Result(value=(host, port))
-
-
-def _resolve_connect_token(
-    *,
-    cli_token: str | None,
-    lockfile_token: str | None,
-) -> Result[str, str]:
-    """Resolve bearer token precedence for ``tela connect``.
-
-    Precedence order:
-    1. ``--token``
-    2. ``TELA_BEARER_TOKEN``
-    3. lockfile ``token`` field
-    """
-
-    cli_env_result = _resolve_bearer_token_cli_or_env(cli_token)
-    if cli_env_result.is_ok:
-        return cli_env_result
-
-    # Command-specific fallback: try lockfile token
-    if lockfile_token is not None:
-        return Result(value=lockfile_token)
-
-    return Result(
-        error=(
-            "MISSING_TOKEN: --server requires --token or TELA_BEARER_TOKEN "
-            "because lockfile discovery is disabled"
+        return Result(
+            error="REMOTE_CREDENTIAL_INVALID: expected an HTTPS endpoint and private Bearer file"
         )
+    return Result(
+        value=BridgeEndpoint(str(url.copy_with(path="/mcp")), secret.get_secret_value())
     )
 
 
-def _resolve_client_kind(*, cli_client_kind: str | None) -> Result[str, str]:
-    """Resolve ADR-008 client kind using CLI, environment, then unknown.
-
-    Args:
-        cli_client_kind: Optional ``--client-kind`` value.
-
-    Returns:
-        Client kind string for diagnostic attachment records.
-    """
-
-    if cli_client_kind is not None and cli_client_kind.strip() != "":
-        return Result(value=cli_client_kind)
-    env_client_kind = os.environ.get("TELA_CLIENT_KIND")
-    if env_client_kind is not None and env_client_kind.strip() != "":
-        return Result(value=env_client_kind)
-    return Result(value="unknown")
+def _resolve_client_kind(*, cli_client_kind: str | None) -> str:
+    for candidate in (cli_client_kind, os.environ.get("TELA_CLIENT_KIND")):
+        if candidate is not None and candidate.strip():
+            return candidate
+    return "unknown"
 
 
-# ---------------------------------------------------------------------------
-# Discovery / autostart
-# ---------------------------------------------------------------------------
-
-
-# @shell_complexity: discovery flow delegates to startup coordinator for leader/follower arbitration.
-def _autostart_serve_adapter(
-    config_path: str,
-    default_profile: str | None,
-) -> Result[int, str]:
-    """Adapter for startup coordinator: wraps _autostart_serve with positional args."""
-
-    return _autostart_serve(
-        config_path=config_path,
-        default_profile=default_profile,
-    )
-
-
-def _discover_or_autostart_bridge_adapter(
-    config_path: str,
-    default_profile: str | None,
-) -> Result[LockfileData, str]:
-    """Adapter linking facade discovery to bridge recovery discovery."""
-
-    return _discover_or_autostart(
-        config_path=config_path,
-        default_profile=default_profile,
-    )
-
-
-def _discover_or_autostart(
+def _local_endpoint(
     *,
     config_path: str,
-    default_profile: str | None,
-) -> Result[LockfileData, str]:
-    """Discover running server via lockfile or coordinate autostart leadership.
+    credential_file: Path,
+    allow_local_launch: bool,
+    grant_file: Path | None,
+    recovering: bool,
+) -> Result[BridgeEndpoint, str]:
+    child: subprocess.Popen[bytes] | None = None
+    launch_published = False
+    interrupted = False
+    previous_handlers: dict[
+        int, Callable[[int, FrameType | None], object] | signal.Handlers | int | None
+    ] = {}
 
-    Delegates to the startup coordinator for single-leader election and
-    config-path ownership validation during concurrent connect invocations.
-    """
+    def handle_signal(signum: int, frame: FrameType | None) -> None:
+        nonlocal interrupted
+        interrupted = True
+        if recovering and callable(previous := previous_handlers.get(signum)):
+            previous(signum, frame)
 
-    first_result = _coordinator_discover_or_autostart(
-        config_path=config_path,
-        default_profile=default_profile,
-        read_lockfile=read_lockfile,
-        wait_for_live_lockfile=_wait_for_live_lockfile,
-        autostart_serve=_autostart_serve_adapter,
-        lockfile_wait_timeout_seconds=LOCKFILE_WAIT_TIMEOUT_SECONDS,
-    )
-    if first_result.is_ok:
-        return first_result
+    def check_interrupt() -> None:
+        if interrupted:
+            raise _LaunchInterrupted
 
-    # Bounded second-chance discovery for startup races where the first
-    # coordinator run fails while the gateway is still converging.
-    retryable_error = first_result.error or ""
-    if not retryable_error.startswith("DISCOVERY_FAILED"):
-        return first_result
+    def observe() -> Result[LockfileData, str]:
+        check_interrupt()
+        if child is not None and child.poll() is not None:
+            return Result(
+                error="AUTOSTART_FAILED: gateway process exited before discovery"
+            )
+        return read_lockfile()
 
-    return _coordinator_discover_or_autostart(
-        config_path=config_path,
-        default_profile=default_profile,
-        read_lockfile=read_lockfile,
-        wait_for_live_lockfile=_wait_for_live_lockfile,
-        autostart_serve=_autostart_serve_adapter,
-        lockfile_wait_timeout_seconds=LOCKFILE_WAIT_TIMEOUT_SECONDS,
-    )
+    def launch(canonical_config: str) -> Result[int, str]:
+        nonlocal child
+        check_interrupt()
+        if grant_file is None:
+            return Result(error="GRANT_SOURCE_REQUIRED")
+        launched = _autostart_serve(config_path=canonical_config, grant_file=grant_file)
+        child = launched.value
+        return (
+            Result(value=child.pid)
+            if child is not None
+            else Result(error=launched.error)
+        )
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers[sig] = signal.signal(sig, handle_signal)
+
+        # First use read-only coordination. No health failure is passed to the
+        # coordinator as filesystem absence, and reuse needs no launch authority.
+        discovery = discover_or_autostart(
+            config_path=config_path,
+            autostart_serve=launch,
+            read=observe,
+            lockfile_wait_timeout_seconds=LOCKFILE_WAIT_TIMEOUT_SECONDS,
+        )
+        current = discovery.value
+        if (
+            current is None
+            and discovery.error
+            != "LOCAL_LAUNCH_DENIED: explicit local launch authority is required"
+        ):
+            return Result(error=discovery.error)
+        origin = local_gateway_url(current) if current is not None else None
+        if current is not None and origin is None:
+            return Result(
+                error="LOCAL_ENDPOINT_INVALID: expected a loopback discovery endpoint"
+            )
+        try:
+            secret = resolve_local_credential(credential_file, endpoint=origin)
+        except CredentialResolutionError:
+            return Result(
+                error="LOCAL_DATA_CREDENTIAL_INVALID: cannot read a valid private Bearer credential"
+            )
+
+        health = None
+        if current is not None:
+            probed = probe_local_health(current)
+            if probed.value is None:
+                return Result(error=probed.error)
+            health = probed.value
+            check_interrupt()
+            if health.version == __version__:
+                return Result(
+                    value=BridgeEndpoint(
+                        f"{origin}/mcp", secret.get_secret_value(), True
+                    )
+                )
+
+        if not allow_local_launch:
+            return Result(
+                error=(
+                    discovery.error
+                    if current is None
+                    else "GATEWAY_VERSION_MISMATCH: explicit local launch authority is required for handover"
+                )
+            )
+        if grant_file is None:
+            return Result(
+                error="GRANT_SOURCE_REQUIRED: specify a private grant file for local launch"
+            )
+        try:
+            source = _GrantSource(grant_file)
+        except ValueError:
+            return Result(
+                error="GRANT_SOURCE_INVALID: cannot read a valid private grant file"
+            )
+        grant_file = source.path
+        grant = source.verifier.verify(secret.get_secret_value(), CredentialRole.DATA)
+        if grant is None:
+            return Result(
+                error="LOCAL_DATA_CREDENTIAL_DENIED: credential is not an active data grant"
+            )
+        replacement_path = resolve_config_path(config_path)
+        if replacement_path.value is None:
+            return Result(error=replacement_path.error)
+        loaded = load_config(path=replacement_path.value)
+        if loaded.value is None:
+            return Result(error=loaded.error)
+        if grant.profile_id not in loaded.value.profiles:
+            return Result(
+                error="LOCAL_DATA_CREDENTIAL_DENIED: data grant profile is not configured"
+            )
+
+        check_interrupt()
+        if current is not None and health is not None:
+            stopped = terminate_owned_gateway(current, health)
+            if stopped.is_err:
+                return Result(error=stopped.error)
+
+        discovery = discover_or_autostart(
+            config_path=str(replacement_path.value),
+            autostart_serve=launch,
+            read=observe,
+            lockfile_wait_timeout_seconds=LOCKFILE_WAIT_TIMEOUT_SECONDS,
+            allow_local_launch=True,
+            data_credential_file=credential_file,
+        )
+        if discovery.value is None:
+            return Result(error=discovery.error)
+        launch_published = child is not None and discovery.value.pid == child.pid
+        probed = probe_local_health(discovery.value)
+        if probed.value is None:
+            return Result(error=probed.error)
+        check_interrupt()
+        if probed.value.version != __version__:
+            return Result(
+                error="GATEWAY_VERSION_MISMATCH: replacement did not report the expected version"
+            )
+        origin = local_gateway_url(discovery.value)
+        return Result(
+            value=BridgeEndpoint(f"{origin}/mcp", secret.get_secret_value(), True)
+        )
+    except (KeyboardInterrupt, _LaunchInterrupted):
+        return Result(error="ATTACH_INTERRUPTED: local gateway discovery interrupted")
+    finally:
+        try:
+            if not launch_published and child is not None and child.poll() is None:
+                observed = read_lockfile()
+                absent = observed.error == LOCKFILE_MISSING or (
+                    observed.error or ""
+                ).startswith(LOCKFILE_STALE)
+                other_owner = (
+                    observed.value is not None and observed.value.pid != child.pid
+                )
+                if absent or other_owner:
+                    # This exact child never became the shared gateway. Settle
+                    # it rather than leaving an unpublished startup behind.
+                    try:
+                        child.terminate()
+                        try:
+                            child.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=0.5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        print(
+                            "tela: unpublished gateway could not be settled",
+                            file=sys.stderr,
+                        )
+        finally:
+            for sig_num, handler in previous_handlers.items():
+                signal.signal(sig_num, handler)
 
 
-# @shell_complexity: polling loop branches on deadline, stale state, and PID identity filter.
+def _autostart_serve(
+    *, config_path: str, grant_file: Path
+) -> Result[subprocess.Popen[bytes], str]:
+    """Launch the selected config from a stable cwd, without transferring Bearers."""
+    cwd = resolve_stable_runtime_cwd()
+    if cwd.value is None:
+        return Result(error=f"AUTOSTART_FAILED: {cwd.error}")
+    env = {
+        key: value for key, value in os.environ.items() if key != "TELA_BEARER_TOKEN"
+    }
+    try:
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "tela",
+                "serve",
+                "--config",
+                config_path,
+                "--grant-file",
+                str(grant_file),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd.value,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError:
+        return Result(error="AUTOSTART_FAILED: could not launch gateway process")
+    return Result(value=child)
+
+
 def _wait_for_live_lockfile(
     timeout_seconds: float,
     expected_pid: int | None = None,
 ) -> Result[LockfileData, str]:
-    """Wait for a non-stale lockfile to become available.
-
-    Args:
-        timeout_seconds: Maximum time to wait for lockfile.
-        expected_pid: If set, only accept a lockfile whose ``pid`` matches this
-            value. This prevents cross-contamination from concurrent or stale
-            serve processes by binding lockfile identity to the specific process
-            that was spawned.
-    """
-
+    """Read-only wait for the existing doctor caller until it adopts coordination."""
     deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        lockfile_result = read_lockfile()
-        if lockfile_result.is_ok:
-            assert lockfile_result.value is not None
-            if expected_pid is not None and lockfile_result.value.pid != expected_pid:
-                time.sleep(LOCKFILE_WAIT_POLL_SECONDS)
-                continue
-            return Result(value=lockfile_result.value)
-
-        if lockfile_result.error is not None and lockfile_result.error.startswith(
-            "LOCKFILE_STALE"
-        ):
-            _ = delete_lockfile_if_stale()
-
-        time.sleep(LOCKFILE_WAIT_POLL_SECONDS)
-
-    return Result(error="LOCKFILE_WAIT_TIMEOUT: timed out waiting for gateway.lock")
-
-
-def _autostart_serve(
-    *,
-    config_path: str,
-    default_profile: str | None,
-) -> Result[int, str]:
-    """Auto-start ``tela serve`` as detached subprocess.
-
-    Returns:
-        Result with the spawned process PID on success, enabling callers to
-        validate that the lockfile belongs to the exact process that was started.
-    """
-
-    spelling = validate_config_path_spelling(config_path)
-    if spelling.is_err:
-        return Result(error=spelling.error)
-
-    try:
-        path = Path(config_path).expanduser()
-        if not path.is_absolute():
-            path = path.resolve(strict=False)
-    except (OSError, RuntimeError) as exc:
-        return Result(error=f"AUTOSTART_FAILED: {exc}")
-
-    stable_cwd = resolve_stable_runtime_cwd()
-    if stable_cwd.value is None:
-        return Result(error=f"AUTOSTART_FAILED: {stable_cwd.error}")
-
-    command: list[str] = [
-        sys.executable,
-        "-m",
-        "tela",
-        "serve",
-        "--config",
-        str(path),
-        "--idle-timeout",
-        "300",
-    ]
-    if default_profile is not None:
-        command.extend(["--default-profile", default_profile])
-
-    try:
-        proc = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            cwd=str(stable_cwd.value),
-            start_new_session=True,
-        )
-    except OSError as exc:
-        return Result(error=f"AUTOSTART_FAILED: {exc}")
-
-    return Result(value=proc.pid)
+    while True:
+        result = read_lockfile()
+        if result.value is not None and expected_pid in {None, result.value.pid}:
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return Result(
+                error="LOCKFILE_WAIT_TIMEOUT: timed out waiting for gateway.lock"
+            )
+        time.sleep(min(0.1, remaining))

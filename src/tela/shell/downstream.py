@@ -1,625 +1,362 @@
-"""Downstream server management and runtime coordination boundaries.
-
-This module owns the downstream public authority surface: connect/disconnect
-lifecycle, registry state, and query APIs. Recovery and call-path logic is
-extracted to ``tela.shell._downstream_recovery``; this module re-exports
-``call_tool`` and internal hooks for monkeypatching compatibility.
-"""
+"""Downstream pool: prepare off-lock, then publish tools and handles together."""
 
 from __future__ import annotations
 
 import asyncio
-import time
+import logging
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from mcp import types as mcp_types
-from mcp.shared.session import RequestResponder
-from typing import Literal
 
-from tela.core.errors import DOWNSTREAM_CONNECT_FAILED, DOWNSTREAM_UNAVAILABLE
-from tela.core.conflict import detect_conflicts
-from tela.core.family import resolve_tools
-from tela.core.models import ResolvedTool, ServerConfig
-from tela.shell.downstream_clients import (
-    _ClientHandle,
-    _enumerate_tools,
-    _open_client_for_server,
-)
-from tela.shell.downstream_registry import DownstreamRegistry
-from tela.shell.result import Result
-from tela.shell.gateway_runtime import get_runtime_config
-from tela.core.classification import RuntimeEventKind
-from tela.shell.downstream_startup import (
+from tela.core.config import validate_config
+from tela.core.downstream_startup import (
     DownstreamStartupSnapshot,
     ProviderStartupFailure,
     degraded_reason_from_failures,
-    is_external_task_cancellation,
-    provider_event,
-    startup_failure_from_error,
 )
-
-# Recovery constants and functions live in _downstream_recovery.
-# Re-exported here for monkeypatching compatibility and public surface stability.
-from tela.shell._downstream_recovery import (  # noqa: F401
-    _RECOVERY_STAGE_CLASSIFIER_UNKNOWN,
-    _RECOVERY_STAGE_CONVERGENCE_REJECTED,
-    _RECOVERY_STAGE_NOT_ATTEMPTED,
-    _RECOVERY_STAGE_RECONNECT_STARTED,
-    _RECOVERY_STAGE_RECONNECT_SUCCEEDED,
-    _RECOVERY_STAGE_RECOVERY_TIMEOUT,
-    _RECOVERY_STAGE_RETRY_FAILED,
-    _RECOVERY_TIMEOUT_SECONDS,
-    _acquire_recovery_lock,
-    _build_recovery_error,
-    _drop_client_for_server,
-    _emit_recovery_diagnostic,
-    _get_exception_text,
-    _get_runtime_server_config,
-    _is_recovery_eligible_exception,
-    _prune_recovery_lock_if_unused,
-    _recover_server_client,
-    call_tool,
+from tela.core.errors import DOWNSTREAM_CONNECT_FAILED, DOWNSTREAM_UNAVAILABLE
+from tela.core.family import resolve_tools
+from tela.core.models import ResolvedTool, ServerConfig, TelaConfig
+from tela.shell import downstream_startup
+from tela.shell._downstream_recovery import (
+    call_tool as call_tool,
+    cancel_retired_recoveries,
+    start_recovery,
 )
+from tela.shell.downstream_clients import _ClientHandle
+from tela.shell.downstream_registry import DownstreamRegistry
+from tela.shell.result import Result
 
-# Module-level registry instance
+
+@dataclass(eq=False)
+class _Provider:
+    config: ServerConfig
+    connection: _ClientHandle | ProviderStartupFailure
+
+    @property
+    def handle(self) -> _ClientHandle | None:
+        return self.connection if isinstance(self.connection, _ClientHandle) else None
+
+
 _registry = DownstreamRegistry()
 _registry_lock = asyncio.Lock()
+_providers: dict[str, _Provider] = {}
+_starting: set[str] = set()
+_publication = 0
+_committed = False
+_owners: set[_ClientHandle] = set()
+_refreshes: dict[_ClientHandle, asyncio.Task[None]] = {}
+_change_callback: Callable[[], Awaitable[None]] | None = None
+_OBSERVER_TIMEOUT_SECONDS = 5.0
 
 
-_clients: dict[str, _ClientHandle] = {}
-_server_instructions: dict[str, str] = {}
-_server_config_hints: dict[str, ServerConfig] = {}
-_attempted_servers: set[str] = set()
-_successful_servers: set[str] = set()
-_failed_servers: dict[str, ProviderStartupFailure] = {}
-_in_progress_servers: set[str] = set()
-_startup_complete: bool = True
-_recovery_locks: dict[str, asyncio.Lock] = {}
+def set_change_callback(callback: Callable[[], Awaitable[None]] | None) -> None:
+    """Register the upstream observer of committed changes, including losses."""
+    global _change_callback
+    _change_callback = callback
 
 
-# --- Downstream convergence contracts (from lockfile_status_contract) ---
-
-DownstreamSyncTruth = Literal["registry", "reconnect_payload", "live_reenumeration"]
-
-
-@dataclass(frozen=True)
-class DownstreamConvergenceContract:
-    """Declarative contract for downstream synchronization truth.
-
-    This module owns downstream convergence state: connected sessions, resolved
-    tool registry contents, and reconnect/reload update application.
-    """
-
-    authoritative_sources: tuple[DownstreamSyncTruth, ...]
-    not_authoritative_sources: tuple[str, ...]
-    consumer_rule: str
-
-
-DOWNSTREAM_CONVERGENCE_CONTRACT = DownstreamConvergenceContract(
-    authoritative_sources=("registry", "reconnect_payload", "live_reenumeration"),
-    not_authoritative_sources=("~/.tela/gateway.lock",),
-    consumer_rule=(
-        "Treat downstream registry state and accepted reconnect/reload payloads as sync truth. "
-        "Do not infer downstream readiness or tool convergence from lockfile discovery alone."
-    ),
-)
-
-
-PROVIDER_INITIALIZE_TIMEOUT_SECONDS = 30.0
-PROVIDER_TOOLS_LIST_TIMEOUT_SECONDS = 30.0
-
-
-@dataclass(frozen=True)
-class _ConnectedServerData:
-    """Temporary successful downstream startup result before registry publish."""
-
-    server_name: str
-    raw_tools: list[dict]
-    client_handle: _ClientHandle | None = None
-    instructions: str | None = None
-
-
-# @shell_orchestration: mutates module-owned startup convergence diagnostics
-def _mark_startup_begin(server_names: set[str]) -> None:
-    """Reset startup tracking for a new convergence attempt."""
-
-    global _startup_complete
-    _attempted_servers.clear()
-    _successful_servers.clear()
-    _failed_servers.clear()
-    _in_progress_servers.clear()
-    _attempted_servers.update(server_names)
-    _in_progress_servers.update(server_names)
-    _startup_complete = not server_names
-
-
-# @shell_orchestration: mutates module-owned startup convergence diagnostics
-def _mark_startup_finished(
-    *,
-    successful: set[str],
-    failures: dict[str, ProviderStartupFailure],
-) -> None:
-    """Publish final startup tracking after one convergence attempt settles."""
-
-    global _startup_complete
-    _successful_servers.clear()
-    _successful_servers.update(successful)
-    _failed_servers.clear()
-    _failed_servers.update(failures)
-    _in_progress_servers.clear()
-    _startup_complete = True
-
-
-def get_downstream_startup_snapshot() -> Result[DownstreamStartupSnapshot, str]:
-    """Return detached downstream startup/convergence diagnostics."""
-
-    failures = dict(_failed_servers)
-    return Result(
-        value=DownstreamStartupSnapshot(
-            attempted_servers=tuple(sorted(_attempted_servers)),
-            successful_servers=tuple(sorted(_successful_servers)),
-            failed_servers=failures,
-            in_progress_servers=tuple(sorted(_in_progress_servers)),
-            complete=_startup_complete,
-            degraded_reason=degraded_reason_from_failures(failures),
-        )
-    )
-
-
-def begin_downstream_startup_tracking(server_names: set[str]) -> Result[None, str]:
-    """Mark downstream startup as in-progress before convergence begins."""
-
-    _mark_startup_begin(set(server_names))
-    return Result(value=None)
-
-
-# @shell_orchestration: closes transport/session stack and suppresses cleanup failures
-async def _close_handle_best_effort(handle: _ClientHandle) -> None:
-    """Close one temporary handle without surfacing cleanup failures."""
-
-    try:
-        await handle.stack.aclose()
-    except BaseException:
-        return
-
-
-async def _close_client_handles(handles: list[_ClientHandle]) -> None:
-    """Close temporary client handles best-effort before registry publish."""
-
-    for handle in handles:
-        await _close_handle_best_effort(handle)
-
-
-async def _enumerate_client_tools(
-    server_name: str,
-    handle: _ClientHandle,
-) -> Result[list[dict], str]:
-    """Enumerate tools for one connected client handle."""
-
-    tools_result = await _enumerate_tools(handle.session)
-    if tools_result.is_err:
-        return Result(
-            error=(
-                f"{DOWNSTREAM_UNAVAILABLE}: "
-                f"re-enumeration failed for server '{server_name}': {tools_result.error}"
-            )
-        )
-    assert tools_result.value is not None
-    return Result(value=tools_result.value)
-
-
-# @shell_complexity: provider startup must preserve initialize/enumerate timeout, failure, success, and cleanup events.
-async def _connect_server(
-    server_name: str,
-    server_config: ServerConfig,
-) -> Result[_ConnectedServerData, str]:
-    """Open one downstream client and enumerate its tools with bounded phases."""
-
-    provider_event(
-        RuntimeEventKind.PROVIDER_STARTING,
-        server_name=server_name,
-        phase="initialize",
-    )
-    initialize_started = time.monotonic()
-    try:
-        open_result = await asyncio.wait_for(
-            _open_client_for_server(
-                server_name,
-                server_config,
-                message_handler=_build_downstream_message_handler(
-                    server_name, server_config
-                ),
-            ),
-            timeout=PROVIDER_INITIALIZE_TIMEOUT_SECONDS,
-        )
-    except asyncio.TimeoutError:
-        elapsed_ms = (time.monotonic() - initialize_started) * 1000.0
-        provider_event(
-            RuntimeEventKind.PROVIDER_TIMEOUT,
-            server_name=server_name,
-            phase="initialize",
-            details={
-                "timeout_seconds": PROVIDER_INITIALIZE_TIMEOUT_SECONDS,
-                "elapsed_ms": elapsed_ms,
-            },
-        )
-        return Result(
-            error=(
-                f"{DOWNSTREAM_CONNECT_FAILED}: "
-                f"provider_initialize_timeout:{server_name} "
-                f"timeout_seconds={PROVIDER_INITIALIZE_TIMEOUT_SECONDS}"
-            )
-        )
-    except asyncio.CancelledError as exc:
-        if is_external_task_cancellation():
-            raise
-        elapsed_ms = (time.monotonic() - initialize_started) * 1000.0
-        provider_event(
-            RuntimeEventKind.PROVIDER_FAILED,
-            server_name=server_name,
-            phase="initialize",
-            details={"error": str(exc) or "cancelled", "elapsed_ms": elapsed_ms},
-        )
-        return Result(
-            error=(
-                f"{DOWNSTREAM_CONNECT_FAILED}: "
-                f"provider_initialize_cancelled:{server_name} {exc}"
-            )
-        )
-
-    if open_result.is_err:
-        elapsed_ms = (time.monotonic() - initialize_started) * 1000.0
-        provider_event(
-            RuntimeEventKind.PROVIDER_FAILED,
-            server_name=server_name,
-            phase="initialize",
-            details={"error": open_result.error or "unknown", "elapsed_ms": elapsed_ms},
-        )
-        return Result(error=open_result.error)
-    assert open_result.value is not None
-    client_handle = open_result.value
-    provider_event(
-        RuntimeEventKind.PROVIDER_INITIALIZED,
-        server_name=server_name,
-        phase="initialize",
-        details={"elapsed_ms": (time.monotonic() - initialize_started) * 1000.0},
-    )
-
-    provider_event(
-        RuntimeEventKind.PROVIDER_TOOLS_LIST_STARTED,
-        server_name=server_name,
-        phase="tools_list",
-    )
-    tools_started = time.monotonic()
-    try:
-        tools_result = await asyncio.wait_for(
-            _enumerate_tools(client_handle.session),
-            timeout=PROVIDER_TOOLS_LIST_TIMEOUT_SECONDS,
-        )
-    except asyncio.TimeoutError:
-        elapsed_ms = (time.monotonic() - tools_started) * 1000.0
-        await _close_handle_best_effort(client_handle)
-        provider_event(
-            RuntimeEventKind.PROVIDER_TIMEOUT,
-            server_name=server_name,
-            phase="tools_list",
-            details={
-                "timeout_seconds": PROVIDER_TOOLS_LIST_TIMEOUT_SECONDS,
-                "elapsed_ms": elapsed_ms,
-            },
-        )
-        return Result(
-            error=(
-                f"{DOWNSTREAM_CONNECT_FAILED}: "
-                f"provider_tools_list_timeout:{server_name} "
-                f"timeout_seconds={PROVIDER_TOOLS_LIST_TIMEOUT_SECONDS}"
-            )
-        )
-    except asyncio.CancelledError as exc:
-        await _close_handle_best_effort(client_handle)
-        if is_external_task_cancellation():
-            raise
-        elapsed_ms = (time.monotonic() - tools_started) * 1000.0
-        provider_event(
-            RuntimeEventKind.PROVIDER_FAILED,
-            server_name=server_name,
-            phase="tools_list",
-            details={"error": str(exc) or "cancelled", "elapsed_ms": elapsed_ms},
-        )
-        return Result(
-            error=(
-                f"{DOWNSTREAM_CONNECT_FAILED}: "
-                f"provider_tools_list_cancelled:{server_name} {exc}"
-            )
-        )
-
-    if tools_result.is_err:
-        elapsed_ms = (time.monotonic() - tools_started) * 1000.0
-        await _close_handle_best_effort(client_handle)
-        provider_event(
-            RuntimeEventKind.PROVIDER_FAILED,
-            server_name=server_name,
-            phase="tools_list",
-            details={"error": tools_result.error or "unknown", "elapsed_ms": elapsed_ms},
-        )
-        return Result(
-            error=(
-                f"{DOWNSTREAM_CONNECT_FAILED}: "
-                f"server '{server_name}' connection/enumeration failed: {tools_result.error}"
-            )
-        )
-    assert tools_result.value is not None
-    provider_event(
-        RuntimeEventKind.PROVIDER_TOOLS_LIST_COMPLETED,
-        server_name=server_name,
-        phase="tools_list",
-        details={
-            "tool_count": len(tools_result.value),
-            "elapsed_ms": (time.monotonic() - tools_started) * 1000.0,
-        },
-    )
-    return Result(
-        value=_ConnectedServerData(
-            server_name=server_name,
-            raw_tools=tools_result.value,
-            client_handle=client_handle,
-            instructions=client_handle.instructions,
-        )
-    )
-
-
-# @shell_orchestration: builds callbacks that delegate downstream notifications to recovery/reload handlers
-def _build_downstream_message_handler(
-    server_name: str,
-    server_config: ServerConfig,
-):
-    """Build per-server message handler for downstream notifications/events."""
-
-    # Lazy import to avoid circular dependency: _downstream_recovery imports
-    # from this module at call time, so we cannot import it at module level.
-    from tela.shell._downstream_recovery import (
-        _handle_reconnect,
-        _handle_tools_list_changed,
-    )
-
-    async def _message_handler(
-        message: (
-            RequestResponder[mcp_types.ServerRequest, mcp_types.ClientResult]
-            | mcp_types.ServerNotification
-            | Exception
-        ),
-    ) -> None:
-        _server_config_hints[server_name] = server_config
-        if isinstance(message, Exception):
-            await _handle_reconnect(server_name, server_config)
-            return
-
-        if isinstance(message, mcp_types.ServerNotification):
-            if isinstance(message.root, mcp_types.ToolListChangedNotification):
-                await _handle_tools_list_changed(server_name, server_config)
-
-    return _message_handler
-
-
-# @shell_orchestration: closes module-owned downstream client sessions under registry lock
-async def _close_all_clients_locked() -> None:
-    """Close all connected downstream sessions/processes best-effort."""
-
-    handles = list(_clients.values())
-    _clients.clear()
-    for handle in handles:
+async def _notify() -> None:
+    if _change_callback is not None:
         try:
-            await handle.stack.aclose()
-        except BaseException:
-            continue
+            async with asyncio.timeout(_OBSERVER_TIMEOUT_SECONDS):
+                await _change_callback()
+        except Exception:
+            logging.warning("Downstream change observer failed")
 
 
-# @invar:allow shell_result: returns registry object directly, not a failable I/O boundary.
 def get_registry() -> DownstreamRegistry:
-    """Return the module-level downstream registry."""
     return _registry
 
 
-# @shell_complexity: startup path coordinates bounded transport connection, partial publication, and conflict rollback.
+def get_all_tools() -> dict[str, list[ResolvedTool]]:
+    return _registry.get_all_tools()
+
+
+def get_tool_server(tool_name: str) -> str | None:
+    return _registry.get_tool_server(tool_name)
+
+
+def get_server_instructions() -> dict[str, str]:
+    return {
+        name: handle.instructions
+        for name, provider in _providers.items()
+        if (handle := provider.handle) and handle.instructions is not None
+    }
+
+
+def get_connected_server_names() -> set[str]:
+    return {
+        name for name, provider in _providers.items() if provider.handle is not None
+    }
+
+
+def get_attempted_servers() -> set[str]:
+    return set(_providers) | _starting
+
+
+def begin_downstream_startup_tracking(server_names: set[str]) -> None:
+    global _starting
+    _starting = set(server_names)
+
+
+def get_downstream_startup_snapshot() -> DownstreamStartupSnapshot:
+    failures = {
+        name: p.connection
+        for name, p in _providers.items()
+        if isinstance(p.connection, ProviderStartupFailure)
+    }
+    return DownstreamStartupSnapshot(
+        attempted_servers=tuple(sorted(get_attempted_servers())),
+        successful_servers=tuple(sorted(get_connected_server_names())),
+        failed_servers=failures,
+        in_progress_servers=tuple(sorted(_starting)),
+        complete=not _starting,
+        degraded_reason=degraded_reason_from_failures(failures),
+    )
+
+
+def _handle_event(handle: _ClientHandle) -> None:
+    """Bind the event to its source at ingress; never wait on the receive task."""
+    provider = _providers.get(handle.name)
+    if provider is None or provider.handle is not handle:
+        return
+    if handle.lost:
+        start_recovery(provider)
+        return
+    previous = _refreshes.get(handle)
+    if previous:
+        previous.cancel()
+    task = asyncio.create_task(_changed(handle, handle.request_revision))
+    _refreshes[handle] = task
+
+
+async def _changed(handle: _ClientHandle, revision: int) -> None:
+    try:
+        outcome = await _refresh(handle, revision)
+        if outcome.is_err and _current(handle, revision):
+            # The provider invalidated the old view. Do not advertise a stale
+            # contract after losing the replacement inventory.
+            start_recovery(_providers[handle.name])
+    finally:
+        if _refreshes.get(handle) is asyncio.current_task():
+            del _refreshes[handle]
+
+
+def _current(handle: _ClientHandle, revision: int) -> bool:
+    provider = _providers.get(handle.name)
+    return (
+        provider is not None
+        and provider.handle is handle
+        and not handle.lost
+        and handle.request_revision == revision
+    )
+
+
+def _resolve(
+    handle: _ClientHandle, config: ServerConfig, raw: list[dict]
+) -> list[ResolvedTool]:
+    try:
+        return resolve_tools(
+            handle.name, config, raw, target_revision=handle.target_revision
+        )
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError(f"Invalid tool inventory for '{handle.name}'") from None
+
+
+async def _refresh(
+    handle: _ClientHandle, revision: int
+) -> Result[list[ResolvedTool], str]:
+    if not _current(handle, revision):
+        return Result(error=f"{DOWNSTREAM_UNAVAILABLE}: stale refresh")
+    try:
+        async with asyncio.timeout(
+            downstream_startup.PROVIDER_TOOLS_LIST_TIMEOUT_SECONDS
+        ):
+            raw = await handle.enumerate_tools()
+    except Exception:
+        return Result(
+            error=f"{DOWNSTREAM_UNAVAILABLE}: re-enumeration failed for '{handle.name}'"
+        )
+    async with _registry_lock:
+        if not _current(handle, revision):
+            return Result(error=f"{DOWNSTREAM_UNAVAILABLE}: stale refresh")
+        try:
+            resolved = _resolve(handle, _providers[handle.name].config, raw)
+            _registry.register(handle.name, resolved)
+        except ValueError as exc:
+            return Result(error=str(exc))
+        handle.inventory = raw
+    await _notify()
+    return Result(value=resolved)
+
+
+async def re_enumerate(server_name: str) -> Result[list[ResolvedTool], str]:
+    """Supported public surface for manually refreshing one live provider."""
+    provider = _providers.get(server_name)
+    handle = provider.handle if provider else None
+    if handle is None:
+        return Result(
+            error=f"{DOWNSTREAM_UNAVAILABLE}: '{server_name}' is not connected"
+        )
+    handle.request_revision += 1
+    return await _refresh(handle, handle.request_revision)
+
+
+def _open(config: ServerConfig) -> _ClientHandle:
+    handle = _ClientHandle(config, _handle_event)
+    _owners.add(handle)
+    handle.owner.add_done_callback(lambda _: _owners.discard(handle))
+    return handle
+
+
+def _retire(handle: _ClientHandle) -> asyncio.Task[None]:
+    # Fence new leases, but let an admitted tools/list page settle. _current
+    # rejects its stale result and _changed removes its own tracking entry.
+    handle.retire()
+    return handle.owner
+
+
+async def _drain(handles: Iterable[_ClientHandle]) -> None:
+    tasks = [_retire(handle) for handle in handles]
+    if tasks:
+        await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+
+
+def _same_transport(old: ServerConfig, new: ServerConfig) -> bool:
+    return (old.command, old.args, old.env, old.url, old.transport, old.headers) == (
+        new.command,
+        new.args,
+        new.env,
+        new.url,
+        new.transport,
+        new.headers,
+    )
+
+
 async def connect_all(
     servers: dict[str, ServerConfig],
-    tool_lists: dict[str, list[dict]] | None = None,
+    *,
+    on_commit: Callable[[], None] | None = None,
 ) -> Result[None, str]:
-    """Connect servers, publish successful providers, and record failures.
+    """Stage a complete candidate; only initial startup permits new failures.
 
-    Startup convergence is intentionally partial: one failed or timed-out
-    downstream provider must not prevent successfully enumerated providers from
-    being registered. Conflicts among successful providers remain fail-closed
-    because the exposed tool namespace would be ambiguous.
+    Reload supplies a synchronous, infallible config publication callback. No
+    await separates the registry, provider and config swaps. Reused transports
+    project their latest accepted raw inventory, not a pre-staging snapshot.
     """
+    global _providers, _publication, _committed
+    _publication += 1
+    ticket = _publication
+    _starting.clear()
+    try:
+        candidate = TelaConfig(servers=servers).model_copy(deep=True)
+    except ValueError:
+        return Result(error="Invalid provider configuration")
+    errors = validate_config(candidate)
+    if errors:
+        return Result(error=str(errors[0]))
+    servers = candidate.servers
+    if not _committed:
+        begin_downstream_startup_tracking(set(servers))
+    staged: dict[str, _ClientHandle] = {}
+    retired: set[_ClientHandle] = set()
+    try:
+        for name, config in servers.items():
+            old = _providers.get(name)
+            if old is None or (
+                config != old.config
+                and (old.handle is None or not _same_transport(old.config, config))
+            ):
+                staged[name] = _open(config)
+        results = await asyncio.gather(
+            *(downstream_startup.initialize_inventory(h) for h in staged.values())
+        )
+        prepared = dict(zip(staged, results, strict=True))
+        async with _registry_lock:
+            if ticket != _publication:
+                return Result(error="Superseded downstream publication")
+            providers: dict[str, _Provider] = {}
+            inventory: dict[str, list[ResolvedTool]] = {}
+            for name, config in servers.items():
+                if name in staged:
+                    result = prepared[name]
+                    handle = staged[name]
+                    if isinstance(result, ProviderStartupFailure):
+                        if _committed:
+                            return Result(
+                                error=f"{DOWNSTREAM_CONNECT_FAILED}: {result.reason}"
+                            )
+                        providers[name] = _Provider(config, result)
+                        continue
+                    revision, raw = result
+                    if handle.lost or revision != handle.request_revision:
+                        if _committed:
+                            return Result(
+                                error=f"{DOWNSTREAM_UNAVAILABLE}: stale candidate '{name}'"
+                            )
+                        providers[name] = _Provider(
+                            config,
+                            ProviderStartupFailure(
+                                name, "tools_list", "inventory_invalidated"
+                            ),
+                        )
+                        continue
+                    handle.inventory = raw
+                    providers[name] = _Provider(config, handle)
+                else:
+                    old = _providers[name]
+                    if old.config == config:
+                        providers[name] = old
+                    elif old.handle is not None:
+                        providers[name] = _Provider(config, old.handle)
+                    else:
+                        return Result(
+                            error=f"{DOWNSTREAM_UNAVAILABLE}: lost provider '{name}'"
+                        )
+                active = providers[name].handle
+                if active is not None:
+                    try:
+                        inventory[name] = _resolve(active, config, active.inventory)
+                    except ValueError as exc:
+                        return Result(error=str(exc))
+            try:
+                _registry.replace(inventory)
+            except ValueError as exc:
+                return Result(error=str(exc))
+            retired = {h for p in _providers.values() if (h := p.handle) is not None}
+            _providers = providers
+            _committed = True
+            recoveries = cancel_retired_recoveries()
+            if on_commit is not None:
+                on_commit()
+    finally:
+        if ticket == _publication:
+            _starting.clear()
+        live = {p.handle for p in _providers.values()}
+        await _drain(h for h in retired.union(staged.values()) if h not in live)
+    if recoveries:
+        await asyncio.gather(*recoveries, return_exceptions=True)
+    return Result()
 
+
+async def disconnect_all() -> None:
+    """Unpublish before draining. A late candidate can never undo a shutdown."""
+    global _publication, _committed
     async with _registry_lock:
-        await _close_all_clients_locked()
+        _publication += 1
+        _committed = False
         _registry.clear()
-        _server_instructions.clear()
-        _server_config_hints.clear()
-        _mark_startup_begin(set(servers.keys()))
-
-        all_resolved: dict[str, list[ResolvedTool]] = {}
-        connected: dict[str, _ConnectedServerData] = {}
-        failures: dict[str, ProviderStartupFailure] = {}
-
-        if tool_lists is not None:
-            for server_name in servers:
-                if server_name not in tool_lists:
-                    failures[server_name] = ProviderStartupFailure(
-                        server_name=server_name,
-                        phase="initialize",
-                        reason="pre_enumerated_tool_list_missing",
-                    )
-                    continue
-                connected[server_name] = _ConnectedServerData(
-                    server_name=server_name,
-                    raw_tools=tool_lists[server_name],
-                )
-        else:
-            startup_results = await asyncio.gather(
-                *[
-                    _connect_server(server_name, server_config)
-                    for server_name, server_config in servers.items()
-                ]
-            )
-            server_names_list = list(servers.keys())
-            for idx, startup_result in enumerate(startup_results):
-                server_name = server_names_list[idx]
-                if startup_result.is_err:
-                    failures[server_name] = startup_failure_from_error(
-                        server_name, startup_result.error
-                    )
-                    continue
-                assert startup_result.value is not None
-                startup = startup_result.value
-                connected[startup.server_name] = startup
-
-        for server_name, startup in connected.items():
-            server_config = servers[server_name]
-            resolved = resolve_tools(server_name, server_config, startup.raw_tools)
-            all_resolved[server_name] = resolved
-
-        conflicts = detect_conflicts(all_resolved)
-        if conflicts:
-            await _close_client_handles(
-                [
-                    startup.client_handle
-                    for startup in connected.values()
-                    if startup.client_handle is not None
-                ]
-            )
-            _registry.clear()
-            conflict_desc = "; ".join(
-                f"{c.tool_name} in [{', '.join(c.servers)}]" for c in conflicts
-            )
-            _mark_startup_finished(successful=set(), failures=failures)
-            return Result(error=f"TOOL_CONFLICT: {conflict_desc}")
-
-        for server_name, startup in connected.items():
-            server_config = servers[server_name]
-            _server_config_hints[server_name] = server_config
-            if startup.client_handle is not None:
-                _clients[server_name] = startup.client_handle
-            if startup.instructions:
-                _server_instructions[server_name] = startup.instructions
-            _registry.register(server_name, all_resolved[server_name])
-
-        _mark_startup_finished(successful=set(connected.keys()), failures=failures)
-
-    return Result(value=None)
-
-
-async def disconnect_all() -> Result[None, str]:
-    """Disconnect all servers and clear registry and connection tracking."""
-
-    global _startup_complete
-    async with _registry_lock:
-        await _close_all_clients_locked()
-        _registry.clear()
-        _server_instructions.clear()
-        _server_config_hints.clear()
-        _attempted_servers.clear()
-        _successful_servers.clear()
-        _failed_servers.clear()
-        _in_progress_servers.clear()
-        _startup_complete = True
-        _recovery_locks.clear()
-    return Result(value=None)
-
-
-def get_server_instructions() -> Result[dict[str, str], str]:
-    """Return MCP initialize instructions keyed by server name."""
-
-    return Result(value=dict(_server_instructions))
-
-
-async def get_connected_server_names() -> Result[set[str], str]:
-    """Return names of servers that currently have active client handles."""
-    async with _registry_lock:
-        return Result(value=set(_clients.keys()))
-
-
-def get_attempted_servers() -> Result[set[str], str]:
-    """Return server names included in the most recent connect attempt."""
-    return Result(value=set(_attempted_servers))
-
-
-def get_successful_servers() -> Result[set[str], str]:
-    """Return server names that connected successfully."""
-    return Result(value=set(_successful_servers))
-
-
-def get_all_tools() -> Result[dict[str, list[ResolvedTool]], str]:
-    """Return resolved tools grouped by server name."""
-
-    return Result(value=_registry.get_all_tools())
-
-
-def get_tool_server(tool_name: str) -> Result[str | None, str]:
-    """Return the owning server name for an exposed tool, if present."""
-
-    return Result(value=_registry.get_tool_server(tool_name))
-
-
-# @shell_complexity: re-enumeration validates live runtime and server ownership before registry update.
-async def re_enumerate(
-    server_name: str,
-) -> Result[list[ResolvedTool], str]:
-    """Re-enumerate and re-register tools for a single connected server.
-
-    Supported public surface for the shell module boundary.
-
-    Classification: RESOLVED_EXTERNAL_CONTRACT — explicitly supported public API
-    for manual re-enumeration of downstream server tools. Listed under Public API
-    in docs/DESIGN.md. Consumed by reload.py as _manual_reenumerate_adapter.
-
-    Callers may use this to trigger re-enumeration outside of automatic reconnect
-    or reload events. The function validates that the server is connected and
-    present in the runtime config before updating the registry.
-    """
-
-    async with _registry_lock:
-        client = _clients.get(server_name)
-        if client is None:
-            return Result(
-                error=(
-                    f"{DOWNSTREAM_UNAVAILABLE}: downstream server '{server_name}' is not connected"
-                )
-            )
-
-        config = get_runtime_config().value
-        if config is None:
-            return Result(
-                error=f"{DOWNSTREAM_UNAVAILABLE}: gateway runtime config is not loaded"
-            )
-
-        server_config = config.servers.get(server_name)
-        if server_config is None:
-            return Result(
-                error=(
-                    f"{DOWNSTREAM_UNAVAILABLE}: server '{server_name}' not found in runtime config"
-                )
-            )
-
-        tools_result = await _enumerate_tools(client.session)
-        if tools_result.is_err:
-            return Result(
-                error=(
-                    f"{DOWNSTREAM_UNAVAILABLE}: "
-                    f"re-enumeration failed for server '{server_name}': {tools_result.error}"
-                )
-            )
-
-        assert tools_result.value is not None
-        snap = _registry.snapshot()
-        resolved = resolve_tools(server_name, server_config, tools_result.value)
-        _registry.register(server_name, resolved)
-        conflicts = detect_conflicts(_registry.get_all_tools())
-        if conflicts:
-            _registry.restore(snap)
-            conflict_desc = "; ".join(
-                f"{c.tool_name} in [{', '.join(c.servers)}]" for c in conflicts
-            )
-            return Result(error=f"TOOL_CONFLICT: {conflict_desc}")
-        return Result(value=resolved)
+        _providers.clear()
+        _starting.clear()
+        tasks = [
+            *cancel_retired_recoveries(),
+            *(
+                task
+                for task in _refreshes.values()
+                if task is not asyncio.current_task()
+            ),
+        ]
+        handles = list(_owners)
+    await _drain(handles)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)

@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from tela.core.config import parse_config
 from tela.core.errors import ConfigContractError
 from tela.core.models import EnforcementVerdict, Posture, ServerConfig
+from tela.core.reaper_config import ReaperPolicyConfig
 
 
 @pytest.mark.parametrize("raw", [None, [], {}, {"version": True}, {"version": "0.2.0"}, {"version": "$VERSION"}])
@@ -55,6 +56,7 @@ def test_inline_identity_always_rejected(section: str, field: str, value: object
     {"resolved_default_profile": "dev"}, {"builtin_profiles": []},
     {"persona": "p"}, {"instance": "i"}, {"depth": 1},
     {"audit": {"level": "L4"}}, {"audit": {"unknown": True}},
+    *({"audit": {"max_entries": n}} for n in (-1, True, "5", 1.5, 2**64)),
     {"reaper": {"unknown": True}}, {"reaper": {"sweep_interval_seconds": "10"}},
     {"reaper": {"sweep_interval_seconds": True}}, {"reaper": {"sweep_interval_seconds": float("inf")}},
     {"profiles": []}, {"profiles": {"dev": {"default": False}}},
@@ -140,7 +142,7 @@ def test_admit_stdio_http_sse_and_preserve_configurable_fields() -> None:
             "sse": {"url": "http://example.com/sse", "transport": "sse", "instructions": "Replacement"},
         },
         "audit": {"level": "L3", "output": "audit.jsonl"},
-        "reaper": {"sweep_interval_seconds": 60, "bridge_idle_ttl_seconds": 1800.0},
+        "reaper": {"sweep_interval_seconds": 60, "native_idle_ttl_seconds": 1800.0},
     }, {})
     assert config.servers["local"].headers == config.servers["http"].headers == {}
     assert config.servers["local"].tool_prefix == "host_"
@@ -153,10 +155,20 @@ def test_admit_stdio_http_sse_and_preserve_configurable_fields() -> None:
     assert config.audit.level.value == "L3"
     assert config.audit.output == "audit.jsonl"
     assert config.reaper.sweep_interval_seconds == 60.0
-    assert config.reaper.native_idle_ttl_seconds == 0.0
-    assert config.reaper.bridge_idle_ttl_seconds == 1800.0
+    assert config.reaper.native_idle_ttl_seconds == 1800.0
     defaults = parse_config({"version": "0.3.0"}, {}).reaper
-    assert (defaults.sweep_interval_seconds, defaults.bridge_idle_ttl_seconds) == (30.0, 900.0)
+    assert (defaults.sweep_interval_seconds, defaults.native_idle_ttl_seconds) == (30.0, 0.0)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("bridge_idle_ttl_seconds", 0), ("bridge_idle_ttl_seconds", 900), ("unknown_ttl", 1),
+])
+def test_reaper_rejects_retired_and_unknown_keys(key: str, value: int) -> None:
+    # TELA-0.3-CONTRACT.md:14 retires bridge registrations, hence their TTL.
+    with pytest.raises(ValidationError, match=key):
+        ReaperPolicyConfig.model_validate({key: value})
+    with pytest.raises(ConfigContractError, match=f"reaper.{key}"):
+        parse_config({"version": "0.3.0", "reaper": {key: value}}, {})
 
 
 def test_profile_rule_candidate_binds_to_static_provider_not_family() -> None:
