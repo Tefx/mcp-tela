@@ -1,5 +1,7 @@
 # Tela Hard-Cut Canonical Alignment
 
+> **ARCHIVED / HISTORICAL (0.2.0)** — Superseded by the [Tela 0.3.0 contract](TELA-0.3-CONTRACT.md) and [current interfaces](INTERFACES.md). Do not use this document as 0.3.0 guidance.
+
 ## Status
 
 Complete

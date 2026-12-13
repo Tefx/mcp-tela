@@ -28,6 +28,7 @@ from tela.shell.credential_store import (
     resolve_local_credential,
     resolve_remote_credential,
 )
+from tela.shell.downstream_clients import transport_log_boundary
 from tela.shell.lockfile import LOCKFILE_MISSING, LOCKFILE_STALE, read_lockfile
 from tela.shell.result import Result
 from tela.shell.startup_coordinator import (
@@ -43,6 +44,7 @@ class _LaunchInterrupted(Exception):
     pass
 
 
+@transport_log_boundary()
 def connect_command(
     config_path: str = "tela.yaml",
     server: str | None = None,

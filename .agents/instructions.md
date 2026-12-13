@@ -75,12 +75,17 @@ optimized Python; do not depend on decorators or assertions.
 
 ### Verification
 
-Run `uv run mypy src` (also the pre-commit check). Run the test suite with
+Run `uv run ruff check` and `uv run mypy src` (also pre-commit checks). Run
 `uv run pytest` and `uv run python -O -m pytest` to verify ordinary and optimized
-behavior. The 0.3.0 import-direction check is
-`uv run pytest tests/core/test_core_purity.py` once that focused test lands.
-Add `uv run ruff check` when the follow-up tooling step adds Ruff to the project
-dependencies and lockfile.
+behavior. Verify Core import direction with
+`uv run pytest tests/core/test_core_purity.py`.
+
+An existing development virtualenv can run the equivalent checks directly
+(for example, `.venv/bin/ruff check`). If that environment does not import Tela
+from this checkout, run from the checkout root with
+`PYTHONPATH="$PWD/src" MYPYPATH="$PWD/src"`. Use absolute paths because some tests
+launch subprocesses from temporary directories. The integration subprocess
+tests support unset parent variables and default to the checkout's `src`.
 
 ### Evidence Standard
 

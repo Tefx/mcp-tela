@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import subprocess
 import time
 from ipaddress import ip_address
 
@@ -85,6 +86,21 @@ def probe_local_health(discovery: LockfileData) -> Result[HealthResponse, str]:
     return Result(value=health)
 
 
+def _owned_by_current_user(pid: int) -> bool:
+    try:
+        owner = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "uid="],
+            cwd="/",
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+            capture_output=True,
+            text=True,
+            timeout=_HEALTH_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return owner.returncode == 0 and owner.stdout.strip() == str(os.getuid())
+
+
 def terminate_owned_gateway(
     discovery: LockfileData,
     health: HealthResponse,
@@ -95,6 +111,7 @@ def terminate_owned_gateway(
         discovery.pid in {1, os.getpid()}
         or health.pid != discovery.pid
         or current.value != discovery
+        or not _owned_by_current_user(discovery.pid)
     ):
         return Result(
             error="STOP_OWNER_MISMATCH: current gateway ownership could not be confirmed"

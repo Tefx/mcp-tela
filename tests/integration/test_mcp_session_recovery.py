@@ -866,7 +866,7 @@ def test_legacy_sse_redirected_pong_does_not_abort_matching_client_id(http_peer,
 @pytest.mark.parametrize("transport", ["sse", "http"])
 @pytest.mark.parametrize("reload", [False, True])
 @pytest.mark.parametrize("status", [307, 308])
-def test_notification_refresh_during_sibling_redirect(
+def test_manual_refresh_during_sibling_redirect(
     http_peer, gates, transport, reload, status
 ):
     authority, effects, openings, _ = http_peer
@@ -885,12 +885,15 @@ def test_notification_refresh_during_sibling_redirect(
         ):
             bound = await initialize(client)
             assert "result" in await rpc(client, bound, "tools/list")
+            # A voluntary refresh, unlike a list_changed invalidation, permits
+            # a sibling dispatch while its listing is in flight.
             gates.hold_list = True
-            assert (
-                await downstream.call_tool("remote", "effect", {"case": "notify"})
-            ).is_ok
+            old = downstream.get_registry().get_tool("effect")
+            (owner,) = [
+                t for t in asyncio.all_tasks() if t.get_name() == "downstream:remote"
+            ]
+            refresh = tasks.create_task(downstream.re_enumerate("remote"))
             assert await asyncio.to_thread(gates.held.wait, 3)
-            ((old, refresh),) = downstream._refreshes.items()
             # The only outstanding SDK request is the peer's gated tools/list.
             # Observe its typed result, not just a successful socket write.
             (listing,) = [
@@ -912,7 +915,7 @@ def test_notification_refresh_during_sibling_redirect(
             assert details["recovery_stage"] == (
                 "not_attempted" if reload else "reconnect_succeeded"
             )
-            assert effects == ["notify", status]
+            assert effects == [status]
             rows = (
                 await client.get("/operator/audit", headers=headers("operator"))
             ).json()["entries"]
@@ -921,23 +924,19 @@ def test_notification_refresh_during_sibling_redirect(
             assert fresh.target_revision != old.target_revision
             downstream.set_change_callback(changed)
             if transport == "sse":
-                assert downstream._refreshes == {old: refresh}
-                assert (
-                    not old.owner.done() and not refresh.done() and not listing.done()
-                )
+                assert not owner.done() and not refresh.done() and not listing.done()
                 if reload:
                     assert not swap.done()
                 gates.deliver.set()
             # Streamable HTTP's failed SDK task group must settle without a reply.
-            await old.owner
+            await owner
             assert not refresh.cancelled()
-            await refresh
+            assert (await refresh).is_err
             if transport == "sse":
                 assert [tool.name for tool in listing.result().tools] == ["stale"]
             if reload:
                 assert (await swap).is_ok
-            assert not downstream._refreshes and not changes
-            assert old.inventory == [{"name": "effect", "inputSchema": {}}]
+            assert not changes
             assert (
                 registry.get_tool("effect") is fresh
                 and registry.get_tool("stale") is None
@@ -945,7 +944,63 @@ def test_notification_refresh_during_sibling_redirect(
             assert "result" in await rpc(client, bound, "tools/list")
             reply = await call("next", 4)
             assert reply["result"]["content"][0]["text"] == "ok"
-        assert len(openings) == 2 and effects == ["notify", status, "next"]
+        assert len(openings) == 2 and effects == [status, "next"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["sse", "http"])
+def test_invalidated_notification_refresh_drains_without_republishing(
+    http_peer, gates, transport
+):
+    authority, effects, openings, _ = http_peer
+    remote = authority.config.servers["remote"]
+    remote.transport = transport
+
+    async def run():
+        async with (
+            asyncio.timeout(5),
+            authority.serve() as client,
+            asyncio.TaskGroup() as tasks,
+        ):
+            bound = await initialize(client)
+            assert "result" in await rpc(client, bound, "tools/list")
+            registry = downstream.get_registry()
+            original = registry.get_tool("effect")
+            gates.hold_list = True
+            assert (
+                await downstream.call_tool("remote", "effect", {"case": "notify"})
+            ).is_ok
+            assert await asyncio.to_thread(gates.held.wait, 3)
+            ((old, refresh),) = downstream._refreshes.items()
+            assert registry.get_tool("effect") is None
+            assert "error" in await effect_call(client, bound, 307, 3)
+            assert (await rpc(client, bound, "tools/list"))["result"]["tools"] == []
+            assert effects == ["notify"]
+            rows = (
+                await client.get("/operator/audit", headers=headers("operator"))
+            ).json()["entries"]
+            assert [row["outcome"] for row in rows] == [AuditOutcome.NOT_SENT]
+            remote.headers["X-Generation"] = "replacement"
+            swap = tasks.create_task(on_config_changed(authority.config))
+            while (fresh := registry.get_tool("effect")) is None:
+                await asyncio.sleep(0.005)
+            assert fresh.target_revision != original.target_revision
+            assert not old.owner.done() and not refresh.done() and not swap.done()
+            gates.deliver.set()
+            assert (await swap).is_ok
+            await refresh
+            assert (
+                old.owner.done() and old.inventory is None and not downstream._refreshes
+            )
+            assert (
+                registry.get_tool("effect") is fresh
+                and registry.get_tool("stale") is None
+            )
+            assert "result" in await rpc(client, bound, "tools/list")
+            reply = await effect_call(client, bound, "next", 4)
+            assert reply["result"]["content"][0]["text"] == "ok"
+        assert len(openings) == 2 and effects == ["notify", "next"]
 
     asyncio.run(run())
 

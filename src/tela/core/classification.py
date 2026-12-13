@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -107,6 +108,7 @@ class AttachmentRegistry(BaseModel):
 
     model_config = {"extra": "forbid"}
 
+    generation: Literal["0.3"] = "0.3"
     attachments: list[ClientAttachment] = Field(default_factory=list)
 
 
@@ -228,6 +230,7 @@ class RuntimeEvent(BaseModel):
 
     model_config = {"extra": "forbid"}
 
+    generation: Literal["0.3"] = "0.3"
     kind: RuntimeEventKind
     client_id: str = Field(..., min_length=1)
     client_kind: str = Field(..., min_length=1)

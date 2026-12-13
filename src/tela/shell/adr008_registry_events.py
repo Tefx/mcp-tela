@@ -72,6 +72,10 @@ def _read_attachment_registry(path: Path) -> Result[AttachmentRegistry, str]:
         return Result(
             error="ATTACHMENT_REGISTRY_PARSE_ERROR: invalid attachment registry"
         )
+    # Model defaults initialize new records; only an explicit marker on disk
+    # identifies this generation. Never import a pre-cutover snapshot.
+    if "generation" not in registry.model_fields_set:
+        return Result(value=AttachmentRegistry())
     if _has_duplicate_attachments(registry):
         return Result(
             error="ATTACHMENT_REGISTRY_PARSE_ERROR: duplicate client identity"
@@ -228,7 +232,9 @@ def read_runtime_events() -> Result[RuntimeEventsRead, str]:
         if not line.strip():
             continue
         try:
-            events.append(RuntimeEvent.model_validate_json(line))
+            event = RuntimeEvent.model_validate_json(line)
+            if "generation" in event.model_fields_set:
+                events.append(event)
         except ValidationError:
             malformed_line_count += 1
     return Result(value=RuntimeEventsRead(events, malformed_line_count))

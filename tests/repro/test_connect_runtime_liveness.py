@@ -15,6 +15,8 @@ from mcp import types
 
 from tela.core.models import LockfileData, VerifiedGrant
 
+ROOT = Path(__file__).resolve().parents[2]
+
 
 async def _rpc(child, identity, method, params=None):
     frame = {"jsonrpc": "2.0", "method": method, "params": params or {}}
@@ -81,8 +83,8 @@ def test_real_concurrent_cold_attach_shares_one_gateway(tmp_path):
         env = {
             "HOME": str(home),
             "PATH": os.defpath,
-            "PYTHONPATH": os.environ["PYTHONPATH"],
-            "MYPYPATH": os.environ["MYPYPATH"],
+            "PYTHONPATH": os.environ.get("PYTHONPATH", str(ROOT / "src")),
+            "MYPYPATH": os.environ.get("MYPYPATH", str(ROOT / "src")),
         }
         python = [sys.executable]
         if sys.flags.optimize:

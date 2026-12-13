@@ -80,7 +80,9 @@ def get_server_instructions() -> dict[str, str]:
     return {
         name: handle.instructions
         for name, provider in _providers.items()
-        if (handle := provider.handle) and handle.instructions is not None
+        if (handle := provider.handle)
+        and handle.inventory is not None
+        and handle.instructions is not None
     }
 
 
@@ -123,6 +125,9 @@ def _handle_event(handle: _ClientHandle) -> None:
     if handle.lost:
         start_recovery(provider)
         return
+    # Revoke both lookup indexes before yielding. Existing leases keep their
+    # pinned facts; only a matching revision can register the provider again.
+    _registry.unregister(handle.name)
     previous = _refreshes.get(handle)
     if previous:
         previous.cancel()
@@ -198,6 +203,8 @@ async def re_enumerate(server_name: str) -> Result[list[ResolvedTool], str]:
         return Result(
             error=f"{DOWNSTREAM_UNAVAILABLE}: '{server_name}' is not connected"
         )
+    if handle.inventory is None:
+        return Result(error=f"{DOWNSTREAM_UNAVAILABLE}: catalog refresh pending")
     handle.request_revision += 1
     return await _refresh(handle, handle.request_revision)
 
@@ -314,7 +321,7 @@ async def connect_all(
                             error=f"{DOWNSTREAM_UNAVAILABLE}: lost provider '{name}'"
                         )
                 active = providers[name].handle
-                if active is not None:
+                if active is not None and active.inventory is not None:
                     try:
                         inventory[name] = _resolve(active, config, active.inventory)
                     except ValueError as exc:

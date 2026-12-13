@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from tela import __version__
 from tela.core.models import Identifier, LockfileData, TelaConfig, VerifiedGrant
 from tela.shell.config_loader import load_config
+from tela.shell.downstream_clients import transport_log_boundary
 from tela.shell.gateway import (
     GatewayStartupConfig,
     apply_reaper_overrides,
@@ -131,6 +132,7 @@ class _GrantSource:
             await asyncio.sleep(_GRANT_POLL_SECONDS)
 
 
+@transport_log_boundary()
 def serve_command(
     config_path: str = "tela.yaml",
     port: int = 0,

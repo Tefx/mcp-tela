@@ -191,17 +191,26 @@ def main(argv: list[str] | None = None) -> int:
     connections = commands.add_parser("connections", help="List live gateway sessions")
     _operator_options(connections, required=True)
 
-    audit = commands.add_parser("audit", help="Query one page of the audit log")
+    audit = commands.add_parser(
+        "audit",
+        help="Query recent audit entries or an explicit forward page",
+        epilog=(
+            "By default --json emits recent matching entries as JSONL in append "
+            "order. With --cursor it emits a JSON page; repeat --since on "
+            "subsequent pages."
+        ),
+    )
     _operator_options(audit, required=True)
     audit.add_argument(
         "--since",
-        help="Filter the returned page by an ISO-8601 timestamp with timezone",
+        help="Include entries at or after an ISO-8601 timestamp with timezone",
     )
+    audit.add_argument("--cursor", help="Forward page cursor (start at offset:0)")
     audit.add_argument(
-        "--cursor", help="Next audit cursor (continue even if a filtered page is empty)"
-    )
-    audit.add_argument(
-        "--limit", type=int, default=100, help="Maximum entries per page (default: 100)"
+        "--limit",
+        type=int,
+        default=100,
+        help="Maximum matching entries (1–100; default: 100)",
     )
 
     for command in (status, doctor, profiles, connections, audit):

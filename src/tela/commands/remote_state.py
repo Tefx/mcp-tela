@@ -263,11 +263,18 @@ def query_operator_audit(
     server: str | None = None,
     cursor: str | None = None,
     limit: int | None = None,
+    since: str | None = None,
+    window: Literal["recent"] | None = None,
 ) -> Result[OperatorAuditPage, OperatorQueryError]:
-    """Read one bounded audit page, preserving the cursor and continuation."""
+    """Read a forward page by default, or the explicit recent window."""
     params = {
         key: str(value)
-        for key, value in {"cursor": cursor, "limit": limit}.items()
+        for key, value in {
+            "cursor": cursor,
+            "limit": limit,
+            "since": since,
+            "window": window,
+        }.items()
         if value is not None
     }
     return _query_operator(

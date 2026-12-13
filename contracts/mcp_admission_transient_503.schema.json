@@ -2,7 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "contracts/mcp_admission_transient_503.schema.json",
   "title": "MCP admission transient 503 contract",
-  "description": "Machine-readable gateway signal for POST /mcp requests rejected while the gateway is still warming and not yet ready for MCP admission.",
+  "description": "JSON body for HTTP 503 when the gateway rejects an authenticated POST /mcp before dispatch while warming. A matching body alone does not authorize replay: bind the signal to the original attempt at the authenticated gateway and revalidate the replay guards.",
+  "$comment": "This schema validates the decoded JSON value. Before validation, enforce the 4096-byte body limit, decode as UTF-8, and reject duplicate object keys.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -15,7 +16,7 @@
   "properties": {
     "error": {
       "type": "string",
-      "description": "Human-readable error string. Must keep the ADMISSION_REJECTED_WARMING prefix for compatibility.",
+      "description": "Human-readable diagnostic with the required prefix. Do not infer retry authority from this string.",
       "pattern": "^ADMISSION_REJECTED_WARMING:"
     },
     "code": {
@@ -23,8 +24,9 @@
       "description": "Stable machine-readable error code for warming-state admission rejection."
     },
     "transient": {
+      "type": "boolean",
       "const": true,
-      "description": "Gateway-authored marker that this response is transient and therefore retryable within a bounded client retry budget."
+      "description": "Gateway-authored transient rejection marker; the client's bounded retry policy and replay guards still apply."
     },
     "retry": {
       "type": "object",
@@ -36,8 +38,9 @@
       ],
       "properties": {
         "authorized": {
+          "type": "boolean",
           "const": true,
-          "description": "Retry is explicitly authorized by the gateway signal."
+          "description": "Explicit gateway retry signal, subject to original-attempt evidence and client replay guards."
         },
         "basis": {
           "const": "gateway_signal",

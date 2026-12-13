@@ -1,108 +1,389 @@
-# Tela error codes
-# All CLI tools return these as exit codes or JSON error.code fields.
-#
-# Ranges:
-#   1-9     Common (all projects)
-#   10-99   Reserved
-#   100-199 larva (PersonaSpec toolkit)
-#   200-299 tela (MCP gateway)
-#   300-399 anima (agent runtime)
-#   400-499 nervus (swarm daemon)
+# Tela-owned symbolic error codes and stable catalog IDs.
+# The numbers are catalog identifiers, not process exit statuses, HTTP statuses,
+# or JSON-RPC error numbers. Keep the original Tela IDs; new IDs start at 500.
+# Retired token IDs (202, 203) and other projects' old ranges are not reused.
+# SDK protocol codes, provider-returned errors, and lifecycle reasons are not
+# Tela symbolic error codes.
 
 errors:
-  # --- Common (all projects) ---
-  INVALID_INPUT:
-    code: 1
-    description: "Malformed input or missing required field"
-  NOT_FOUND:
-    code: 2
-    description: "Requested resource not found"
-  TIMEOUT:
-    code: 3
-    description: "Operation timed out"
-  INTERNAL:
-    code: 10
-    description: "Unexpected internal error"
-
-  # --- larva (PersonaSpec toolkit) ---
-  PERSONA_NOT_FOUND:
-    code: 100
-    description: "Persona id not found in registry"
-  PERSONA_INVALID:
-    code: 101
-    description: "PersonaSpec validation failed"
-  PERSONA_CYCLE:
-    code: 102
-    description: "Circular reference detected (reserved)"
-  VARIABLE_UNRESOLVED:
-    code: 103
-    description: "Unresolved variable in prompt text"
-  COMPONENT_NOT_FOUND:
-    code: 105
-    description: "Component referenced in assembly not found"
-  COMPONENT_CONFLICT:
-    code: 106
-    description: "Multiple components set the same scalar field without explicit override"
-
-  # --- tela (MCP gateway) ---
+  ADMISSION_REJECTED_WARMING:
+    code: 500
+    description: "Authenticated POST /mcp rejected before dispatch while the gateway is warming"
+  ATTACHMENT_REGISTRY_PARSE_ERROR:
+    code: 501
+    description: "Attachment registry data is invalid or contains duplicate client identities"
+  ATTACHMENT_REGISTRY_READ_ERROR:
+    code: 502
+    description: "Could not read the client attachment registry"
+  ATTACHMENT_REGISTRY_WRITE_ERROR:
+    code: 503
+    description: "Could not write a valid client attachment registry"
+  ATTACH_INTERRUPTED:
+    code: 504
+    description: "Local discovery or the stdio bridge was interrupted"
+  AUDIT_ENTRY_ERROR:
+    code: 505
+    description: "Audit entry has invalid attempt identity or unserializable arguments"
+  AUDIT_INIT_ERROR:
+    code: 506
+    description: "Could not prepare audit output"
+  AUDIT_QUERY_ERROR:
+    code: 507
+    description: "Invalid audit query or unavailable recent audit entries"
+  AUDIT_WRITE_ERROR:
+    code: 508
+    description: "Could not persist an audit entry"
   AUTHZ_DENY:
     code: 200
-    description: "Tool call not authorized for current profile"
-  PROFILE_NOT_FOUND:
-    code: 201
-    description: "Named profile does not exist"
-  TOKEN_INVALID:
-    code: 202
-    description: "Capability token invalid or expired"
-  TOKEN_EXPIRED:
-    code: 203
-    description: "Capability token TTL exceeded"
-  TOOL_CONFLICT:
-    code: 204
-    description: "Two downstream servers expose tools with the same name"
-  TOOL_UNCLASSIFIED:
-    code: 205
-    description: "Tool has no posture classification and default_posture is none (deny)"
+    description: "Tool call is not authorized for the current profile"
+  AUTH_INVALID_TOKEN:
+    code: 509
+    description: "Bearer did not resolve to the required active grant, or the session binding is no longer valid"
+  AUTOSTART_FAILED:
+    code: 510
+    description: "Could not launch a local gateway or it exited before publishing discovery"
+  AUTOSTART_SETTLEMENT_ERROR:
+    code: 511
+    description: "An unpublished gateway child did not settle"
+  AUTOSTART_SETTLEMENT_UNKNOWN:
+    code: 512
+    description: "Could not verify discovery ownership; the child was not signalled"
+  BRIDGE_RECOVERY_EXHAUSTED:
+    code: 513
+    description: "Bridge session recovery budget was exhausted"
+  BRIDGE_WRITE_FAILED:
+    code: 514
+    description: "The bridge could not write to its upstream stdio transport"
+  CONFIG_ENV_UNSET:
+    code: 515
+    description: "Configuration references an unset environment variable"
+  CONFIG_FILE_MISSING:
+    code: 516
+    description: "Configuration file does not exist"
+  CONFIG_FILE_READ_ERROR:
+    code: 517
+    description: "Could not read the configuration file"
+  CONFIG_LOAD_ERROR:
+    code: 518
+    description: "Could not load configuration for local recovery"
+  CONFIG_PARSE_ERROR:
+    code: 519
+    description: "Configuration could not be decoded or failed validation"
+  CONFIG_PATH_RESOLVE_ERROR:
+    code: 520
+    description: "Could not resolve a configuration file path"
+  CONFIG_UNKNOWN_PROVIDER:
+    code: 521
+    description: "Profile tool overrides refer to an unconfigured provider"
+  CONNECTION_NOT_FOUND:
+    code: 522
+    description: "The requested gateway connection is unknown"
+  DATA_CREDENTIAL_INVALID:
+    code: 523
+    description: "Could not resolve the supplied data credential file path"
+  DATA_CREDENTIAL_REQUIRED:
+    code: 524
+    description: "Connect requires a private data Bearer file"
+  DOWNSTREAM_CONNECT_FAILED:
+    code: 525
+    description: "Could not connect to, initialize, or enumerate a downstream provider"
   DOWNSTREAM_ERROR:
     code: 210
-    description: "Downstream MCP server returned error"
+    description: "Reserved for gateway-owned downstream protocol failures, not valid MCP business error results"
   DOWNSTREAM_UNAVAILABLE:
     code: 211
-    description: "Downstream MCP server unreachable"
-
-  # --- anima (agent runtime) ---
-  AGENT_NOT_FOUND:
-    code: 300
-    description: "Agent ID not found"
-  AGENT_ALREADY_EXISTS:
-    code: 301
-    description: "Agent with this instance_id already running (idempotent)"
-  BUDGET_EXHAUSTED:
-    code: 310
-    description: "Token budget exceeded"
-  MAX_TURNS_REACHED:
-    code: 311
-    description: "Max turns safety valve triggered"
-  MAX_DEPTH_EXCEEDED:
-    code: 312
-    description: "Sub-agent nesting depth exceeded"
-  AGENT_TERMINATED:
-    code: 313
-    description: "Agent was killed or interrupted"
-  UNSUPPORTED_MODEL:
-    code: 320
-    description: "Model not available via LLM gateway"
-
-  # --- nervus (swarm daemon) ---
-  ROUTE_NOT_MATCHED:
-    code: 400
-    description: "No route matches event type"
-  DISPATCH_FAILED:
-    code: 401
-    description: "Failed to dispatch agent (node unreachable or spawn error)"
-  DUPLICATE_EVENT:
-    code: 402
-    description: "Event idempotency_key already processed"
-  NODE_UNAVAILABLE:
-    code: 410
-    description: "Target node not reachable"
+    description: "The downstream target is unavailable or its call or recovery failed without a valid MCP result"
+  GATEWAY_BACKGROUND_FAILED:
+    code: 526
+    description: "A gateway watcher exited unexpectedly"
+  GATEWAY_NOT_STARTED:
+    code: 527
+    description: "Gateway runtime is not initialized"
+  GATEWAY_VERSION_MISMATCH:
+    code: 528
+    description: "The discovered gateway does not report the expected version"
+  GRANT_SOURCE_INVALID:
+    code: 529
+    description: "Could not read or validate the private grant file"
+  GRANT_SOURCE_REQUIRED:
+    code: 530
+    description: "Launching the gateway requires a private grant file"
+  HEALTH_INVALID:
+    code: 531
+    description: "Gateway health response is incomplete or oversized"
+  HEALTH_OWNER_MISMATCH:
+    code: 532
+    description: "Gateway health response does not identify the discovered process"
+  HEALTH_UNAUTHORIZED:
+    code: 533
+    description: "The gateway health probe was denied"
+  HEALTH_UNAVAILABLE:
+    code: 534
+    description: "Could not obtain gateway health"
+  HTTP_BIND_FAILED:
+    code: 535
+    description: "Could not bind the HTTP listener or plaintext binding was not loopback"
+  HTTP_BIND_TIMEOUT:
+    code: 536
+    description: "Timed out waiting for the HTTP listener"
+  HTTP_CONNECT_ERROR:
+    code: 537
+    description: "Could not connect to the gateway HTTP endpoint"
+  HTTP_CREDENTIAL_ROLE:
+    code: 538
+    description: "The HTTP route does not accept the supplied credential role or credentials are ambiguous"
+  HTTP_INVALID_URL:
+    code: 539
+    description: "Expected a canonical operator route at an HTTPS or loopback HTTP origin"
+  HTTP_RUN_FAILED:
+    code: 540
+    description: "The HTTP server exited early or unexpectedly"
+  INVALID_ARGUMENT:
+    code: 541
+    description: "A command argument has an invalid value or requires another option"
+  INVALID_IDLE_TIMEOUT:
+    code: 542
+    description: "The idle timeout is negative"
+  INVALID_LAST_EVENT_ID:
+    code: 543
+    description: "Expected a single valid SSE event ID"
+  INVALID_MAX_RECOVERY_ATTEMPTS:
+    code: 544
+    description: "The bridge recovery attempt limit is negative"
+  INVALID_MCP_URL:
+    code: 545
+    description: "Expected the canonical /mcp endpoint"
+  INVALID_PARAMETER:
+    code: 546
+    description: "An operator query parameter is invalid"
+  INVALID_PORT:
+    code: 547
+    description: "The port lies outside 0 through 65535"
+  INVALID_REAPER_OVERRIDE:
+    code: 548
+    description: "Connection reaper configuration is invalid"
+  INVALID_SERVER:
+    code: 549
+    description: "Remote selection is not an HTTPS origin, its /mcp endpoint, or a host and port"
+  INVALID_TIMEOUT:
+    code: 550
+    description: "Bridge HTTP timeouts failed validation"
+  LOCAL_DATA_CREDENTIAL_DENIED:
+    code: 551
+    description: "The local data Bearer has no active grant or its profile is not configured"
+  LOCAL_DATA_CREDENTIAL_INVALID:
+    code: 552
+    description: "Could not read a valid private local data Bearer"
+  LOCAL_DATA_CREDENTIAL_REQUIRED:
+    code: 553
+    description: "Local startup requires a private data Bearer file"
+  LOCAL_ENDPOINT_INVALID:
+    code: 554
+    description: "Local discovery did not identify a valid loopback endpoint"
+  LOCAL_LAUNCH_DENIED:
+    code: 555
+    description: "Explicit local launch authority is required"
+  LOCAL_ONLY:
+    code: 556
+    description: "Doctor does not accept an explicit remote server"
+  LOCKFILE_CONFIG_MISMATCH:
+    code: 557
+    description: "The discovery record belongs to another configuration"
+  LOCKFILE_DELETE_ERROR:
+    code: 558
+    description: "Could not remove the discovery record"
+  LOCKFILE_GUARD_ERROR:
+    code: 559
+    description: "Could not obtain or open the discovery guard"
+  LOCKFILE_PARSE_ERROR:
+    code: 560
+    description: "The discovery record is invalid"
+  LOCKFILE_PID_MISMATCH:
+    code: 561
+    description: "The discovery record belongs to another process"
+  LOCKFILE_READ_ERROR:
+    code: 562
+    description: "The discovery record is missing or unreadable"
+  LOCKFILE_STALE:
+    code: 563
+    description: "The discovery record points to a process that is no longer live"
+  LOCKFILE_WAIT_TIMEOUT:
+    code: 564
+    description: "Timed out waiting for local startup or discovery publication"
+  LOCKFILE_WRITE_ERROR:
+    code: 565
+    description: "Could not safely publish the discovery record"
+  MCP_ADMISSION_REJECTED:
+    code: 566
+    description: "The bridge could not complete upstream MCP initialization"
+  MCP_ENDPOINT_INVALID:
+    code: 567
+    description: "Bridge requires a data Bearer and an HTTPS or loopback MCP endpoint"
+  MCP_FORWARD_FAILED:
+    code: 568
+    description: "Bridge could not forward a request or accept its HTTP response"
+  MCP_HANDSHAKE_REQUIRED:
+    code: 569
+    description: "Bridge requires the client to complete the MCP handshake"
+  MCP_INVALID_FRAME:
+    code: 570
+    description: "Bridge expected a JSON-RPC object"
+  MCP_NOT_DISPATCHED:
+    code: 571
+    description: "Bridge can establish that the MCP request was not dispatched"
+  MCP_RECOVERY_FAILED:
+    code: 572
+    description: "Bridge failed to recover an upstream endpoint"
+  MCP_REQUEST_CANCELLED:
+    code: 573
+    description: "The bridge aborted the HTTP request"
+  MCP_REQUEST_TIMEOUT:
+    code: 574
+    description: "The MCP response deadline expired"
+  MCP_RESPONSE_INTERRUPTED:
+    code: 575
+    description: "No matching response was obtained and execution cannot be ruled out"
+  MCP_SESSION_ACTIVE:
+    code: 576
+    description: "The bridge already has an upstream MCP session"
+  MCP_SESSION_REQUIRED:
+    code: 577
+    description: "An upstream MCP session must be initialized first"
+  MUTUALLY_EXCLUSIVE:
+    code: 578
+    description: "Status probe and client attachment options cannot be combined"
+  NO_RUNNING_SERVER:
+    code: 579
+    description: "No usable local discovery record identifies a running gateway"
+  OPERATOR_CREDENTIAL_INVALID:
+    code: 580
+    description: "Could not resolve the private operator Bearer for the endpoint"
+  OPERATOR_CREDENTIAL_REQUIRED:
+    code: 581
+    description: "The online query requires a private operator Bearer file"
+  OPERATOR_ENDPOINT_INVALID:
+    code: 582
+    description: "Operator access requires local loopback or an explicit HTTPS origin"
+  OPERATOR_INVALID_RESPONSE:
+    code: 583
+    description: "Operator response is invalid or oversized"
+  OPERATOR_QUERY_REJECTED:
+    code: 584
+    description: "Gateway rejected the operator query parameters"
+  OPERATOR_UNAUTHORIZED:
+    code: 585
+    description: "Gateway denied operator access"
+  OPERATOR_UNAVAILABLE:
+    code: 586
+    description: "Gateway did not provide the requested operator observation"
+  PROFILE_NOT_FOUND:
+    code: 201
+    description: "The referenced profile is not configured"
+  PROJECTION_UNAVAILABLE:
+    code: 587
+    description: "Could not construct or serialize the authorized tool projection"
+  PROVIDER_NOT_FOUND:
+    code: 588
+    description: "The referenced downstream provider is not configured"
+  RECOVERY_INTERRUPTED:
+    code: 589
+    description: "Local gateway recovery was interrupted"
+  RECOVERY_LAUNCH_AUTHORITY_REQUIRED:
+    code: 590
+    description: "Local recovery requires a private data Bearer and grant file to launch the gateway"
+  RECOVERY_NOT_READY:
+    code: 591
+    description: "No ready or degraded gateway was observed before the recovery deadline"
+  RECOVERY_STARTUP_UNAVAILABLE:
+    code: 592
+    description: "Local recovery could not obtain published gateway discovery"
+  RECOVERY_UNVERIFIED:
+    code: 593
+    description: "The existing gateway lifecycle could not be verified for recovery"
+  REMOTE_CREDENTIAL_INVALID:
+    code: 594
+    description: "Could not resolve a private data Bearer for the explicit HTTPS endpoint"
+  RUNTIME_CWD_UNAVAILABLE:
+    code: 595
+    description: "No usable working directory is available for a local gateway launch"
+  RUNTIME_EVENTS_READ_ERROR:
+    code: 596
+    description: "Could not read local runtime events"
+  RUNTIME_EVENT_SERIALIZE_ERROR:
+    code: 597
+    description: "Could not serialize a runtime diagnostic event"
+  RUNTIME_EVENT_TOO_LARGE:
+    code: 598
+    description: "The serialized diagnostic event exceeds 16 KiB"
+  RUNTIME_EVENT_WRITE_ERROR:
+    code: 599
+    description: "Could not write a runtime diagnostic event"
+  SERVER_AMBIGUOUS_TRANSPORT:
+    code: 600
+    description: "A provider specifies both command and URL transports"
+  SERVER_ARGS_WITH_URL:
+    code: 601
+    description: "Provider arguments require a command transport"
+  SERVER_HEADERS_WITH_STDIO:
+    code: 602
+    description: "Provider HTTP headers require a URL transport"
+  SERVER_INVALID_HEADERS:
+    code: 603
+    description: "Provider HTTP headers are invalid or duplicate"
+  SERVER_INVALID_URL:
+    code: 604
+    description: "Provider URL is not a valid HTTP(S) endpoint without userinfo"
+  SERVER_MISSING_TRANSPORT:
+    code: 605
+    description: "A provider specifies neither command nor URL"
+  SERVER_REMOTE_TRANSPORT_WITH_STDIO:
+    code: 606
+    description: "The provider selected an HTTP or SSE transport with a command instead of a URL"
+  SESSION_ALREADY_BOUND:
+    code: 607
+    description: "Session or connection already has a binding"
+  SESSION_CAPTURE_FAILED:
+    code: 608
+    description: "Session capture requires a valid connection identity and grant binding"
+  SESSION_NOT_FOUND:
+    code: 609
+    description: "No captured session was found for the connection"
+  SESSION_NOT_REGISTERED:
+    code: 610
+    description: "The session has no registered binding"
+  STARTUP_CONVERGENCE_FAILED:
+    code: 611
+    description: "Gateway startup convergence did not succeed"
+  STARTUP_FAILED:
+    code: 612
+    description: "Gateway service exited during startup convergence"
+  STARTUP_LOCK_ERROR:
+    code: 613
+    description: "Could not coordinate local startup through the startup lock"
+  STARTUP_NOT_PREPARED:
+    code: 614
+    description: "No prepared gateway startup is pending convergence"
+  STARTUP_WAIT_INVALID:
+    code: 615
+    description: "Startup wait requires a finite nonnegative timeout"
+  STOP_OWNER_MISMATCH:
+    code: 616
+    description: "Current gateway process ownership could not be confirmed before stopping"
+  STOP_PERMISSION_DENIED:
+    code: 617
+    description: "Process permissions did not allow signalling the gateway"
+  STOP_SIGNAL_ERROR:
+    code: 618
+    description: "Could not signal the gateway process"
+  STOP_TIMEOUT:
+    code: 619
+    description: "The gateway process did not exit before the stop deadline"
+  TOOL_CONFLICT:
+    code: 204
+    description: "Downstream definitions cannot be published under a unique valid tool namespace"
+  TOOL_UNCLASSIFIED:
+    code: 205
+    description: "Tool has no posture classification and no effective default"
+  UNCLASSIFIED_FAILURE:
+    code: 620
+    description: "Audit replaced an unrecognized error code with a safe classification"

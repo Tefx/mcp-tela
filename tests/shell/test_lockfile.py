@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -53,6 +54,49 @@ def test_write_and_read_secret_free_discovery_with_private_modes(path: Path) -> 
     }
     # The projected record contains neither credentials nor any readiness facts.
     assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "file_link",
+        "dir_link",
+        "file_mode",
+        "dir_mode",
+        "dir_owner",
+        "file_owner",
+        "fifo",
+    ],
+)
+def test_rejects_untrusted_discovery_without_mutation(path, case, monkeypatch):
+    data = _record()
+    assert lockfile.write_lockfile(data).is_ok
+    if case.endswith("link"):
+        target = path if case == "file_link" else path.parent
+        moved = target.rename(target.with_suffix(".real"))
+        target.symlink_to(moved)
+    elif case == "fifo":
+        path.unlink()
+        os.mkfifo(path, mode=0o600)
+    elif case.endswith("owner"):
+        target = (path if case == "file_owner" else path.parent).stat()
+        fstat = os.fstat
+
+        def observed(fd):
+            info = fstat(fd)
+            if os.path.samestat(target, info):
+                fields = list(info)
+                fields[stat.ST_UID] = os.getuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        monkeypatch.setattr(os, "fstat", observed)
+    else:
+        (path if case == "file_mode" else path.parent).chmod(0o750)
+    before = path.lstat(), path.parent.lstat()
+    assert lockfile.read_lockfile().is_err
+    assert lockfile.delete_lockfile_if_owned(data.pid).is_err
+    assert (path.lstat(), path.parent.lstat()) == before
 
 
 def test_publication_and_cleanup_share_the_discovery_guard(path: Path) -> None:
@@ -129,7 +173,7 @@ def test_unreaped_zombie_is_stale(path: Path) -> None:
     ],
 )
 def test_rejects_invalid_discovery_fields(path: Path, field: str, value: Any) -> None:
-    path.parent.mkdir()
+    assert lockfile.write_lockfile(_record()).is_ok
     payload = _record().model_dump()
     payload[field] = value
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -142,7 +186,7 @@ def test_rejects_invalid_discovery_fields(path: Path, field: str, value: Any) ->
 
 @pytest.mark.parametrize("field", list(LockfileData.model_fields))
 def test_rejects_missing_discovery_fields(path: Path, field: str) -> None:
-    path.parent.mkdir()
+    assert lockfile.write_lockfile(_record()).is_ok
     payload = _record().model_dump()
     del payload[field]
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -158,8 +202,8 @@ def test_rejects_missing_discovery_fields(path: Path, field: str) -> None:
 def test_rejects_extensions_without_echoing_keys_or_bearers(
     path: Path, extra_key: str
 ) -> None:
-    path.parent.mkdir()
     data = _record()
+    assert lockfile.write_lockfile(data).is_ok
     payload = data.model_dump() | {extra_key: "private-bearer-as-value"}
     original = json.dumps(payload).encode()
     path.write_bytes(original)
@@ -176,7 +220,7 @@ def test_rejects_extensions_without_echoing_keys_or_bearers(
 
 @pytest.mark.parametrize("raw", [b'{"pid": 12345, "host":', b"\xff"])
 def test_rejects_malformed_discovery(path: Path, raw: bytes) -> None:
-    path.parent.mkdir()
+    assert lockfile.write_lockfile(_record()).is_ok
     path.write_bytes(raw)
     assert (
         lockfile.read_lockfile().error

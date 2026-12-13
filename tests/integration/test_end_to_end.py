@@ -25,6 +25,8 @@ from tela.shell import gateway_runtime, lockfile
 from tela.shell.connection_reaper import ConnectionReaper
 from tela.shell.reload import on_config_changed
 
+ROOT = Path(__file__).resolve().parents[2]
+
 
 class Runtime:
     def __init__(self, root: Path):
@@ -38,8 +40,8 @@ class Runtime:
         self.env = {
             "HOME": str(self.home),
             "PATH": os.defpath,
-            "PYTHONPATH": os.environ["PYTHONPATH"],
-            "MYPYPATH": os.environ["MYPYPATH"],
+            "PYTHONPATH": os.environ.get("PYTHONPATH", str(ROOT / "src")),
+            "MYPYPATH": os.environ.get("MYPYPATH", str(ROOT / "src")),
         }
         self.config_data = {
             "version": "0.3.0",

@@ -5,10 +5,10 @@ from itertools import product
 import pytest
 from hypothesis import given, strategies as st
 
-from tela.core.enforcement import check_posture, decide_tool, enforce, posture_le
+from tela.core.enforcement import check_posture, decide_tool, posture_le
 from tela.core.family import resolve_tools
 from tela.core.models import (
-    EnforcementResult, EnforcementVerdict, Posture, ProfileConfig,
+    EnforcementVerdict, Posture, ProfileConfig,
     ProfileToolOverrides, ServerConfig, ToolOverride,
 )
 
@@ -62,13 +62,12 @@ def test_posture_order_is_reflexive_antisymmetric_transitive(a, b, c) -> None:
         assert posture_le(a, c)
 
 
-def test_call_adapter_cannot_substitute_routing_name_or_override_transport_denial() -> None:
+def test_decision_uses_raw_identity_not_exposed_name() -> None:
     cfg = ServerConfig(name="fs", command="cmd", tool_prefix="disk_")
     fact, = resolve_tools("fs", cfg, [{"name": "read", "inputSchema": {}}], target_revision="h1")
     profile = ProfileConfig(name="dev", capabilities={"fs": Posture.READ_ONLY})
-    admission = EnforcementResult(verdict=_ALLOW)
-    assert enforce("read", fact, profile, admission, Posture.READ_ONLY).verdict is _ALLOW
-    assert enforce(fact.name, fact, profile, admission, Posture.READ_ONLY).verdict is _DENY
-    assert enforce("", fact, profile, admission, Posture.READ_ONLY).verdict is _DENY
-    denial = EnforcementResult(verdict=_DENY, denied_by="transport")
-    assert enforce("read", fact, profile, denial, Posture.READ_ONLY) is denial
+    rules = ProfileToolOverrides(overrides={"disk_read": _DENY})
+    profile.tool_overrides["fs"] = rules
+    assert decide_tool(fact, profile, Posture.READ_ONLY).verdict is _ALLOW
+    rules.overrides["read"] = _DENY
+    assert decide_tool(fact, profile, Posture.READ_ONLY).verdict is _DENY

@@ -296,6 +296,15 @@ def test_parser_forwards_flags(handler, args, expected):
         command.assert_called_once_with(**expected)
 
 
+@pytest.mark.parametrize("limit", ["0", "101"])
+def test_audit_rejects_out_of_range_limit_before_query(limit, capsys):
+    assert main(["audit", "--credential-file", "operator", "--limit", limit]) == 1
+    assert (
+        "AUDIT_QUERY_ERROR: --limit must be between 1 and 100"
+        in capsys.readouterr().err
+    )
+
+
 def test_version_and_passive_local_profiles(tmp_path):
     config = tmp_path / "profiles.yaml"
     original = b'version: "0.3.0"\nprofiles:\n  alpha: {}\n  beta: {}\n'
@@ -553,10 +562,19 @@ server.run(transport="stdio")
                 human = _run(tmp_path, "connections", *operator)
                 assert human.returncode == 0 and " calls=1 " in human.stdout
                 audit = ("audit", *operator, "--limit", "1")
-                first = run_json(*audit)
-                assert first["has_more"] and first["next_cursor"]
-                filtered = run_json(*audit, "--since", "2099-01-01T00:00:00Z")
-                assert filtered == {**first, "entries": []}
+                first = run_json(*audit, "--cursor", "offset:0")
+                assert first["has_more"] and first["next_cursor"] == "offset:1"
+                assert first["entries"][0]["attempt"]["hop"] == "client_gateway"
+                latest = run_json(*audit)
+                assert latest["attempt"]["hop"] == "gateway_provider"
+                future = ("--since", "2099-01-01T00:00:00Z")
+                filtered = _run(tmp_path, *audit, *future, "--json")
+                assert (filtered.returncode, filtered.stdout) == (0, "")
+                assert run_json(*audit, *future, "--cursor", "offset:0") == {
+                    "entries": [],
+                    "next_cursor": None,
+                    "has_more": False,
+                }
                 history = first["entries"][:]
                 page = first
                 for _ in range(8):
@@ -565,6 +583,18 @@ server.run(transport="stdio")
                     page = run_json(*audit, "--cursor", page["next_cursor"])
                     history.extend(page["entries"])
                 assert page["next_cursor"] is None and not page["has_more"]
+                assert latest == history[-1]
+                recent = _run(
+                    tmp_path, *audit, "--json", "--since", history[-1]["timestamp"]
+                )
+                assert recent.returncode == 0, recent.stderr
+                assert [
+                    json.loads(line) for line in recent.stdout.splitlines()
+                ] == history[-1:]
+                all_rows = _run(tmp_path, "audit", *operator, "--json")
+                assert [
+                    json.loads(line) for line in all_rows.stdout.splitlines()
+                ] == history
                 assert all(
                     entry["call_id"] == history[0]["call_id"] for entry in history
                 )

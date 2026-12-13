@@ -16,7 +16,10 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+from starlette.testclient import TestClient
 
+from tela.core.enforcement import decide_tool
+from tela.core.family import resolve_tools
 from tela.core.models import (
     AuditEntry,
     AuditLevel,
@@ -43,6 +46,7 @@ from tela.shell.adr008_registry_events import (
     write_attachment_registry,
 )
 from tela.shell.audit import audit_write, clear_audit_entries
+from tela.shell.gateway import GatewayStartupConfig, create_gateway_app
 from tela.shell.http_auth import (
     AUTH_ERROR,
     BearerAuthMiddleware,
@@ -88,8 +92,27 @@ def test_operator_handlers_reject_missing_and_data_grants(role):
         assert (await routes.handle_operator_clients(grant=grant)).error == AUTH_ERROR
         assert (await routes.handle_operator_audit(grant=grant)).error == AUTH_ERROR
         assert routes.handle_operator_projection(grant=grant).error == AUTH_ERROR
+        assert (
+            routes.handle_operator_authorization_explain(grant=grant).error
+            == AUTH_ERROR
+        )
 
     asyncio.run(run())
+
+
+def test_authorization_explain_rejects_revoked_grant_and_blank_profile():
+    operator = grant_for(CredentialRole.OPERATOR)
+    revoked = operator.model_copy(update={"revoked": True})
+    assert (
+        routes.handle_operator_authorization_explain(grant=revoked).error == AUTH_ERROR
+    )
+    invalid = routes.handle_operator_authorization_explain(
+        grant=operator, profile_id=" \t"
+    )
+    assert invalid.error == "INVALID_PARAMETER: profile_id must be a non-empty string"
+    runtime.set_runtime_running(True)
+    unavailable = routes.handle_operator_authorization_explain(grant=operator)
+    assert unavailable.error.startswith("GATEWAY_NOT_STARTED:")
 
 
 def test_status_probe_and_clients_do_not_mask_absence_or_corruption():
@@ -190,7 +213,10 @@ def test_status_and_probe_publish_live_mcp_connections_without_credentials():
     assert status.total_tool_calls == 5
     assert status.connections == probe.connections
     assert status.connections[0].tool_call_count == 1
-    assert routes.OperatorStatusResponse.model_validate_json(status.model_dump_json()) == status
+    assert (
+        routes.OperatorStatusResponse.model_validate_json(status.model_dump_json())
+        == status
+    )
     assert status.uptime_seconds >= 0
     assert status.server_count == 0 and status.connected_servers == []
     assert not status.audit_entries
@@ -206,10 +232,11 @@ def test_operator_audit_pagination_and_invalid_cursor():
     grant = grant_for(CredentialRole.OPERATOR)
 
     async def run():
-        for tool_name in ("a", "b"):
+        names = [*"abcdef", *(f"extra_{i}" for i in range(95))]
+        for tool_name, day in zip(names, [1, 5, 1, 4, 2, 1] + [1] * 95, strict=True):
             await audit_write(
                 AuditEntry(
-                    timestamp="2026-01-01T00:00:00Z",
+                    timestamp=f"2026-01-0{day}T00:00:00Z",
                     level=AuditLevel.L1,
                     connection_id="conn_a",
                     profile_id="dev",
@@ -218,25 +245,161 @@ def test_operator_audit_pagination_and_invalid_cursor():
                     verdict=EnforcementVerdict.ALLOW,
                 )
             )
-        first = routes.operator_audit_payload(
-            (await routes.handle_operator_audit(grant=grant, limit=1)).value
+        data = grant_for(CredentialRole.DATA)
+        verifier = GrantVerifier(
+            audience="gateway",
+            lookup={g.grant_digest: g for g in (grant, data)}.get,
+            is_revoked=lambda _: False,
         )
-        second = routes.operator_audit_payload(
-            (
-                await routes.handle_operator_audit(
-                    grant=grant,
-                    cursor=first["next_cursor"],
-                    limit=1,
+        app = BearerAuthMiddleware(
+            create_gateway_app(GatewayStartupConfig(), verifier), verifier=verifier
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            path = "/operator/audit"
+            for headers in ({}, {"Authorization": "Bearer data"}):
+                assert (await client.get(path, headers=headers)).status_code == 401
+            client.headers["Authorization"] = "Bearer operator"
+            oldest = (await client.get(path, params={"limit": 1})).json()
+            assert [e["tool_name"] for e in oldest["entries"]] == ["a"]
+            assert oldest["has_more"] and oldest["next_cursor"] == "offset:1"
+            for params in ({}, {"limit": -1}, {"limit": 0}, {"limit": 101}):
+                page = (await client.get(path, params=params)).json()
+                assert [e["tool_name"] for e in page["entries"]] == names[:100]
+                assert page["has_more"] and page["next_cursor"] == "offset:100"
+            for params in (
+                {"limit": "1.5"},
+                {"window": "unknown"},
+                {"window": "recent", "cursor": "offset:0"},
+            ):
+                invalid = await client.get(path, params=params)
+                assert invalid.status_code == 400
+                assert invalid.json()["error"].startswith("INVALID_PARAMETER:")
+            for params in (
+                {"since": "bad"},
+                {"since": "bad", "window": "recent"},
+                {"since": "2026-01-01", "cursor": "offset:0"},
+            ):
+                assert (await client.get(path, params=params)).status_code == 400
+            filters = {"limit": 2, "since": "2026-01-02T01:00:00+01:00"}
+            recent = (
+                await client.get(path, params={**filters, "window": "recent"})
+            ).json()
+            assert [e["tool_name"] for e in recent["entries"]] == ["d", "e"]
+            assert recent["next_cursor"] is None and not recent["has_more"]
+            first = (
+                await client.get(path, params={**filters, "cursor": "offset:0"})
+            ).json()
+            assert first["has_more"] and first["next_cursor"] == "offset:2"
+            assert [e["tool_name"] for e in first["entries"]] == ["b", "d"]
+            second = (
+                await client.get(
+                    path, params={**filters, "cursor": first["next_cursor"]}
                 )
-            ).value
-        )
-        assert first["has_more"] and first["entries"][0]["tool_name"] == "a"
-        assert not second["has_more"] and second["entries"][0]["tool_name"] == "b"
+            ).json()
+            assert not second["has_more"] and second["next_cursor"] is None
+            assert [e["tool_name"] for e in second["entries"]] == ["e"]
         assert (
             await routes.handle_operator_audit(grant=grant, cursor="invalid")
         ).error.startswith("AUDIT_QUERY_ERROR:")
 
     asyncio.run(run())
+
+
+def test_http_authorization_explain_uses_current_decisions_without_mutation():
+    operator = grant_for(CredentialRole.OPERATOR)
+    data = grant_for(CredentialRole.DATA)
+    revoked: set[str] = set()
+    verifier = GrantVerifier(
+        audience="gateway",
+        lookup={g.grant_digest: g for g in (operator, data)}.get,
+        is_revoked=revoked.__contains__,
+    )
+    app = BearerAuthMiddleware(
+        create_gateway_app(GatewayStartupConfig(), verifier), verifier=verifier
+    )
+    provider = ServerConfig(
+        name="fs", command="unused", default_posture=Posture.READ_ONLY
+    )
+    profiles = {
+        "dev": ProfileConfig(name="dev", capabilities={"fs": Posture.READ_ONLY}),
+        "blocked": ProfileConfig(name="blocked"),
+    }
+    [fact] = resolve_tools(
+        "fs", provider, [{"name": "read", "inputSchema": {}}], target_revision="handle"
+    )
+    registry = downstream.get_registry()
+    saved = registry.snapshot()
+    registry.replace({"fs": [fact]})
+    runtime.set_runtime_config(TelaConfig(servers={"fs": provider}, profiles=profiles))
+    try:
+        path = "/operator/authorization/explain"
+        headers = {"Authorization": "Bearer operator"}
+        with TestClient(app) as client:
+            for rejected_headers in ({}, {"Authorization": "Bearer data"}):
+                rejected = client.get(
+                    path, headers=rejected_headers, params={"profile_id": ""}
+                )
+                assert rejected.status_code == 401
+                assert rejected.json() == {"error": AUTH_ERROR}
+            stopped = client.get(path, headers=headers)
+            assert stopped.status_code == 503
+            assert stopped.json()["error"].startswith("GATEWAY_NOT_STARTED:")
+
+            runtime.set_runtime_running(True)
+            state_before = runtime.get_runtime_status_snapshot()
+            inventory_before = registry.snapshot()
+            views_before = {pid: runtime.get_authorized_view(pid) for pid in profiles}
+
+            response = client.get(path, headers=headers)
+            assert response.status_code == 200
+            rows = response.json()["profiles"]
+            assert [row["profile_id"] for row in rows] == ["blocked", "dev"]
+            for row in rows:
+                [tool] = row["tools"]
+                decision = decide_tool(
+                    fact, profiles[row["profile_id"]], provider.default_posture
+                )
+                allowed = decision.verdict is EnforcementVerdict.ALLOW
+                assert tool["name"] == fact.name and tool["raw_name"] == fact.raw_name
+                assert tool["visible"] is tool["allowed"] is allowed
+                assert tool["hidden"] is tool["denied"] is not allowed
+                assert tool["stage"] == ("allowed" if allowed else decision.denied_by)
+                assert tool.get("error_code") == decision.error_code
+
+            single = client.get(path, headers=headers, params={"profile_id": "dev"})
+            assert single.status_code == 200 and single.json() == {
+                "profiles": [rows[1]]
+            }
+            unknown = client.get(
+                path, headers=headers, params={"profile_id": "unknown"}
+            )
+            assert unknown.status_code == 404
+            assert unknown.json()["error"].startswith("PROFILE_NOT_FOUND:")
+            projection = client.get(
+                "/operator/projection",
+                headers=headers,
+                params={"profile_id": "unknown"},
+            )
+            assert projection.status_code == 404
+            for blank in ("", " \t"):
+                invalid = client.get(
+                    path, headers=headers, params={"profile_id": blank}
+                )
+                assert invalid.status_code == 400
+                assert invalid.json() == {
+                    "error": "INVALID_PARAMETER: profile_id must be a non-empty string"
+                }
+            revoked.add(operator.grant_id)
+            assert client.get(path, headers=headers).status_code == 401
+
+            assert runtime.get_runtime_status_snapshot() == state_before
+            assert registry.snapshot() == inventory_before
+            views_after = {pid: runtime.get_authorized_view(pid) for pid in profiles}
+            assert views_after == views_before
+    finally:
+        registry.restore(saved)
 
 
 _STDIO_SERVER = """

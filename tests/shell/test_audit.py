@@ -13,7 +13,6 @@ from tela.core.models import (
     ConnectionContext,
     EnforcementResult,
     EnforcementVerdict,
-    MetaField,
 )
 from tela.shell.audit import (
     AuditOutcome,
@@ -136,18 +135,17 @@ def test_build_l3_has_all_fields() -> None:
 # --- Meta ---
 
 
-def test_legacy_argument_meta_cannot_supply_audit_identity() -> None:
+def test_argument_meta_cannot_supply_audit_identity() -> None:
     entry = build_audit_entry(
         AuditLevel.L1,
         _conn(),
         "t",
         "s",
         _allow(),
-        meta=MetaField(trace_id="argument-trace"),
         arguments={"_meta": {"trace_id": "argument-trace"}},
     ).value
     assert entry is not None
-    assert entry.meta is None and entry.untrusted_trace_hash is None
+    assert "meta" not in entry.model_dump() and entry.untrusted_trace_hash is None
     assert "argument-trace" not in entry.model_dump_json()
 
 
@@ -325,14 +323,3 @@ def test_audit_level_values() -> None:
         and AuditLevel.L2.value == "L2"
         and AuditLevel.L3.value == "L3"
     )
-
-
-def test_meta_field_all_optional_fields() -> None:
-    meta = MetaField(
-        trace_id="tr-1",
-        event_id="ev-1",
-        idempotency_key="ik-1",
-        instance_id="inst-1",
-        persona_id="persona-1",
-    )
-    assert meta.idempotency_key == "ik-1"

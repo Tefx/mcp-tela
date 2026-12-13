@@ -1,0 +1,11 @@
+{
+  "name": "@mcp-tela/pi",
+  "version": "0.3.0",
+  "type": "module",
+  "engines": { "node": ">=22.18.0" },
+  "pi": { "extensions": ["./index.ts"] },
+  "scripts": {
+    "test": "node --test test/core/*.test.js test/extension/*.test.js",
+    "typecheck": "tsc --noEmit"
+  }
+}

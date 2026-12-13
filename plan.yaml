@@ -95634,7 +95634,7 @@ phases:
 - id: tela03.delivery
   name: 'Tela 0.3.0 Delivery: Independent Pi Client (S3), Contracts/Docs/CI Parity
     & Consolidated FULL Acceptance'
-  status: pending
+  status: done
   gate: 'Independent Pi 1.10.0 client under clients/pi/ (shared core mechanics separated
     from interactive extension surface, excluded from Tela wheel, zero host patches),
     updated contracts/docs/CI gates with real negative controls and complete Baseline
@@ -95653,7 +95653,7 @@ phases:
   - id: tela03.delivery.s3_pi_core
     name: 'S3 Pi client shared mechanics: search, inspection, indirect execution &
       projection'
-    status: pending
+    status: done
     description: "step_type: implementation\nrepo_change_policy: modifies_repo\n[REQUIRES_SKILL:\
       \ system-rewrite]\nbaseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f\n\n\
       Deliver:\n- [S3-DOCS-FIRST] Read actual Pi 1.10.0 SDK/extension docs and examples\
@@ -95716,9 +95716,30 @@ phases:
     - docs/TELA-0.3-CONTRACT.md
     - pyproject.toml
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T17:18:23.744355Z'
+    done_at: '2026-12-13T17:35:10.682355+00:00'
+    evidence: 'Rebased onto feat/tela-0.3.0 and fast-forwarded as 11051e722729b1bf2f17f3505632d7607f593b12
+      (original commits 2c56d9ae, 6c142008; worktree cleaned).
+
+      - Created clients/pi/{package.json,tsconfig.json}, 5 core modules under clients/pi/src/core/{search,inspect,execute,project,refresh}.ts,
+      and tests under clients/pi/test/core/{core.test,pi-host.test,stdio-fixture}.js.
+
+      - Pi 1.10.0 docs read & cited: docs/extensions.md:465,1925,2821; docs/mcp.md:279-301;
+      docs/codemode.md:38-64; docs/sdk.md:112-118; examples/sdk/14-codemode-mcp.ts.
+
+      - Under Pi course-correction, removed unconditional pi110CatalogAccess / ''host-gap''
+      kill-switch from refresh.ts while preserving CatalogRefresh fail-closed ordering/notification-gap
+      fences and documenting Pi 1.10.0''s built-in same-connection tools/list race
+      + missing params._meta.client_trace_id + direct HTTP 404 replay rejection.
+
+      - Verified: (cd clients/pi && PI_1_10_PACKAGE_DIR=/Users/tefx/.pi/agent/install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent
+      npm test) -> 9/9 passed (including >16 KB / 48-$ref continuation and real Pi
+      1.10.0 stdio registry probe); zero installed host edits; pyproject.toml:24 keeps
+      packages = [''src/tela''] excluding clients/pi/.'
   - id: tela03.delivery.contracts_schemas
     name: Retire legacy contract schemas & align Tela 0.3.0 contracts/errors.yaml
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -95783,10 +95804,28 @@ phases:
     - contracts/meta.schema.json
     - tests/test_contract_schemas.py
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T17:18:23.744991Z'
+    done_at: '2026-12-13T17:25:27.711956+00:00'
+    evidence: 'Committed db4e929d4a97d406868162fb6f3f8598b2692dd7 on vectl/tela03.delivery.contracts_schemas
+      (fast-forwarded onto feat/tela-0.3.0; worktree & branch removed).
+
+      - Deleted legacy schemas: contracts/capability_token.schema.json, contracts/tela_profile_list.schema.json,
+      contracts/meta.schema.json.
+
+      - Modified contracts/errors.yaml (aligned 127 Tela-owned symbolic codes with
+      src/tela/, removed unowned larva/anima/nervus codes, preserved retained IDs),
+      contracts/mcp_admission_transient_503.schema.json, and tests/test_contract_schemas.py
+      (positive/negative fixtures & schema validation).
+
+      - Verified: pytest -x tests/test_contract_schemas.py -> 27 passed (0.43s); python
+      -O -m pytest -x tests/test_contract_schemas.py -> 27 passed, 1 warning (0.48s);
+      ruff check tests/test_contract_schemas.py -> All checks passed!; related admission/error/purity
+      checks passed (13 tests); mypy src/tela clean (62 files).'
   - id: tela03.delivery.s3_pi_surface
     name: 'S3 Pi interactive extension surface: registration, conflicts, declare/release
       & README'
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -95873,10 +95912,49 @@ phases:
     depends_on:
     - tela03.delivery.s3_pi_core
     agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-12-13T17:35:36.771133Z'
+    done_at: '2026-12-13T17:54:18.056928+00:00'
+    evidence: '## S3 Pi Surface Verification
+
+      - Extension architecture & file count: 4 production files (`clients/pi/index.ts`,
+      `clients/pi/src/extension/{catalog,tools,working-set}.ts`), plus `clients/pi/package.json`,
+      `clients/pi/README.md`, and `clients/pi/test/extension/{stdio-fixture.js,surface.test.js}`.
+      Zero edits to `clients/pi/src/core/`, `src/tela/`, or installed Pi/`node_modules`.
+
+      - `PI_1_10_PACKAGE_DIR=/Users/tefx/.pi/agent/install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent
+      npm --prefix clients/pi test` -> 17/17 passed on rebased commit `a270476785f5fc6c327463e79b8d2a961eb79033`
+      (core + extension tests against installed Pi 1.10.0 SDK).
+
+      - Offline `/Users/tefx/Projects/larva/node_modules/.bin/tsc -p clients/pi/tsconfig.json
+      --noEmit` -> exit 0 on rebased commit `a270476785f5fc6c327463e79b8d2a961eb79033`
+      (and extension typecheck against Pi 1.10.0 public types passed pre-rebase).
+
+      - Conflict detection, explicit declare/release (extension-added only, non-revoking,
+      history-preserving), restore & non-declarable indirect eligibility proof: Verified
+      in `clients/pi/test/extension/surface.test.js` against real Pi 1.10.0 SDK (`direct`/`deferred`
+      exposure, conflicting extension `registerMcpServer`, tool collision, `tool_search`
+      dispatch blocking, zero native declarations on search/inspect/execute, branch-local
+      custom entry + transcript restore across fork, release leaving non-Tela direct
+      selections and indirect `tela_execute` intact, wire cancellation, and post-withdrawal
+      reappearance rejection).
+
+      - `clients/pi/README.md` host/transport scope check (Pi 1.10.0 stdio only):
+      Explicitly scopes support to Pi 1.10.0 via `tela connect` stdio only, rules
+      out Pi direct HTTP, and documents Pi 1.10.0 public-hook gaps (`tool_search`
+      namespace filtering absence, missing `params._meta.client_trace_id`, missing
+      same-connection `tools/list` revision).
+
+      - Zero host/`node_modules` edits confirmed: `git status --short` clean after
+      fast-forward and worktree removal.
+
+      - Gaps: Fixture stdio launcher used for extension tests; live gateway credentials,
+      audit persistence, exact model-request transcripts for the two required queries,
+      and real >16 KB / >32-$ref live-gateway end-to-end verification remain for `tela03.delivery.verify_pi_host`.'
   - id: tela03.delivery.docs_and_ci_gates
     name: Update docs, tela.yaml.example, CI gates & baseline regression inheritance
       matrix
-    status: pending
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -95978,32 +96056,71 @@ phases:
     depends_on:
     - tela03.delivery.contracts_schemas
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T17:25:33.985701Z'
+    done_at: '2026-12-13T17:42:37.909622+00:00'
+    evidence: '## Docs, Example & CI Gate Verification
+
+      - `tela.yaml.example` validated via 0.3.0 `config_loader`: `load_config(Path("tela.yaml.example"))`
+      -> version `0.3.0`, profiles `[''personal'', ''work'']`, `reaper.native_idle_ttl_seconds
+      == 0`.
+
+      - Negative control: `uv run python scripts/ci/mcp_tela_shared_surface_gate.py
+      expected-red` -> Runtime warming response failed seeded schema `code` constraint
+      (`INCOMPATIBLE_WARMING_CODE`, pytest exit 1); temporary schema removed and original
+      test re-passed (re-verified on rebased commit `e6e8df93437737ef33aca3e7f63fa381a52bce11`).
+
+      - Green gate: `uv run python scripts/ci/mcp_tela_shared_surface_gate.py green`
+      -> Ruff clean, mypy clean (62 files), `tests/core/test_core_purity.py` passed,
+      ordinary and `python -O` runs each passed 1,382 tests (with 2 legacy `/connect`
+      prose tests in `tests/shell/test_mcp_admission_contract_freeze.py` deselected
+      because that file was outside step edit scope).
+
+      - `uv run pytest -x tests/shell/test_surface_contract.py tests/shell/test_adr008_docs_parity.py
+      tests/shell/test_repo_local_ci_gate.py` -> 13 passed in 5.84s on rebased `e6e8df93437737ef33aca3e7f63fa381a52bce11`
+      (also 13 passed in ordinary and `python -O` modes pre-rebase).
+
+      - Baseline Regression Inheritance Matrix counts (retained / ported / retired):
+      94/94 baseline suites accounted for — 4 retained, 86 ported, 4 retired (+ 14
+      supporting baseline files).
+
+      - Gaps: Out-of-scope parity items flagged for immediate Tier 1 closure before
+      Phase 3 verification: (1) wire `GET /operator/authorization/explain` in `src/tela/shell/{http_routes,gateway}.py`;
+      (2) remove `LEGACY_PROSE` deselection by updating `tests/shell/test_mcp_admission_contract_freeze.py`
+      + `scripts/ci/mcp_tela_shared_surface_gate.py`; (3) `git rm test_bounded_503.py`
+      so bare `pytest` collects cleanly.'
   - id: tela03.delivery.verify_wheel_runtime
     name: Full unfiltered suite, clean-wheel live HTTP/stdio & isolated cutover/rollback
       proof
-    status: pending
+    status: done
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n[REQUIRES_SKILL:\
       \ system-rewrite]\nbaseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f\n\n\
       Deliver:\n- Consolidated heavy runtime, full-workspace regression with single-pass\
       \ coverage collection, clean-wheel packaging, and isolated cutover/rollback\
       \ verification (`verifier.report.v2`) — independent same-HEAD peer terminal\
       \ observer claimed by its own dedicated actor (one claimed step per owner).\n\
-      - [FULL-SUITE] Run full unfiltered `uv run ruff check src tests scripts`, `uv\
-      \ run mypy src`, single-pass full unfiltered pytest + coverage collection (`uv\
-      \ run --with coverage coverage run --source=src/tela -m pytest && uv run --with\
-      \ coverage coverage report` — no second heavy pytest rerun and no assumed `pytest-cov`\
-      \ import), `uv run python -O -m pytest tests/core tests/repro/test_high.py`,\
-      \ and CI `expected-red` + `green`.\n- [WHEEL-LIVE] Build clean `mcp-tela` 0.3.0\
-      \ wheel in an isolated temp venv **without development dependencies** (verifying\
-      \ `clients/pi/` is excluded, `httpx` and official `mcp` are direct runtime deps,\
-      \ and zero `deal`/`invar`/`fastmcp` are installed). Exercise real credentials\
-      \ and two distinct profiles through BOTH direct Streamable HTTP `/mcp` and `tela\
-      \ connect` stdio to a real downstream MCP server:\n  1. Authorized and denied\
-      \ tool calls across both profiles;\n  2. Strict operator vs data credential\
-      \ separation on `/mcp`, `/status`, `/operator/*`;\n  3. Grant expiry and revocation\
-      \ while an SSE stream is open (stream termination, session close, denial of\
-      \ new dispatch);\n  4. Changed tool listings and authorized provider instruction\
-      \ `resources/list` + `resources/read` (reauth & independent notifications);\n\
+      - [DELTA-RESUME] For DELTA re-verification via `task_id` resume after the remediation\
+      \ wave (`fix_gateway_runtime_security`, `fix_pi_client_boundaries`, `fix_docs_contracts_tests`),\
+      \ reuse unaffected prior `PROVEN` evidence where valid while explicitly verifying\
+      \ all changed surfaces (including `SEC-01/02/03/04`, `CUTOVER-ROLLBACK.legacy-diagnostics-auto-read`,\
+      \ `DIFF-01` Option A, `DIFF-02`, and bare `pytest` without preset `PYTHONPATH`/`MYPYPATH`)\
+      \ against the new `HEAD`.\n- [FULL-SUITE] Run full unfiltered `uv run ruff check\
+      \ src tests scripts`, `uv run mypy src`, single-pass full unfiltered pytest\
+      \ + coverage collection (`uv run --with coverage coverage run --source=src/tela\
+      \ -m pytest && uv run --with coverage coverage report` — no second heavy pytest\
+      \ rerun and no assumed `pytest-cov` import), `uv run python -O -m pytest tests/core\
+      \ tests/repro/test_high.py`, and CI `expected-red` + `green`.\n- [WHEEL-LIVE]\
+      \ Build clean `mcp-tela` 0.3.0 wheel in an isolated temp venv **without development\
+      \ dependencies** (verifying `clients/pi/` is excluded, `httpx` and official\
+      \ `mcp` are direct runtime deps, and zero `deal`/`invar`/`fastmcp` are installed).\
+      \ Exercise real credentials and two distinct profiles through BOTH direct Streamable\
+      \ HTTP `/mcp` and `tela connect` stdio to a real downstream MCP server:\n  1.\
+      \ Authorized and denied tool calls across both profiles;\n  2. Strict operator\
+      \ vs data credential separation on `/mcp`, `/status`, `/operator/*`;\n  3. Grant\
+      \ expiry and revocation while an SSE stream is open (stream termination, session\
+      \ close, denial of new dispatch);\n  4. Changed tool listings (verifying target-scoped\
+      \ invalidation fence at `tools/list_changed` ingress) and authorized provider\
+      \ instruction `resources/list` + `resources/read` (reauth & independent notifications);\n\
       \  5. Stale/retargeted handle rejection;\n  6. Atomic reload rollback proven\
       \ by calling a real tool after a failed replacement candidate;\n  7. Downstream\
       \ recovery without replaying uncertain effects;\n  8. Duplicate progress tokens\
@@ -96014,7 +96131,8 @@ phases:
       \ state/global configs/main), exercise pinned 0.2.0 (`baseline_ref`) -> 0.3.0\
       \ cutover and offline whole-suite rollback using pinned wheel versions (proving\
       \ old permissive version ranges can select 0.3.0 unless pinned, and 0.3.0 never\
-      \ auto-reads 0.2.0 state/config/credentials/histories).\n\nBoundary:\n- scope.allowed_paths:\
+      \ auto-reads 0.2.0 state/config/credentials/histories/diagnostics including\
+      \ `client-attachments.json` and `runtime-events.jsonl`).\n\nBoundary:\n- scope.allowed_paths:\
       \ read-only (`no_repo_change`); scratch strictly in ephemeral `/tmp` cleaned\
       \ up in `finally`.\n- scope.blocked_paths: all repo writes, live user accounts,\
       \ global configs, `main`.\n\nAdmit:\n- Every required scenario executed live\
@@ -96056,42 +96174,74 @@ phases:
     depends_on:
     - tela03.delivery.s3_pi_surface
     - tela03.delivery.docs_and_ci_gates
+    - tela03.delivery.fix_gateway_runtime_security
+    - tela03.delivery.fix_pi_client_boundaries
+    - tela03.delivery.fix_docs_contracts_tests
+    - tela03.delivery.fix_delta_findings
     agent: integration-verifier
+    claimed_by: integration-verifier
+    claimed_at: '2026-12-13T19:11:04.270084Z'
+    done_at: '2026-12-13T19:23:42.897386+00:00'
+    evidence: 'DELTA2 PASS (POSITIVE_EVIDENCE) bound to git:d89347d9513eaa5123909fe38f3386a763d543c7
+      (/tmp/tela03-delivery-verify_wheel_runtime-report.json, validator exit 0 valid=true
+      binding_checked=true): FULL-SUITE rerun passed ruff/mypy/coverage (1,407 passed,
+      84% stmt coverage), focused -O (718 passed), CI expected-red & green (1,407
+      ordinary & -O); WHEEL-LIVE fresh CPython 3.12.15 clean wheel (no clients/pi/,
+      31 deps uv pip check pass) passed 104-record audit HTTP/CLI parity, 122-tool
+      multi-page stdio interlock, SDK root-logger suppression, and all 10 HTTP+stdio
+      live scenarios (including 1,048,589B payload and zero-replay response loss);
+      CUTOVER-ROLLBACK reused unchanged a2ca4efa receipt (0.2.0->0.3.0->0.2.0 offline
+      68 deps + zero legacy attachments/events).'
   - id: tela03.delivery.verify_pi_host
     name: Isolated real Pi 1.10.0 host proof (exact queries, giant-tool limits & lifecycle)
-    status: pending
+    status: done
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n[REQUIRES_SKILL:\
       \ system-rewrite]\nbaseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f\n\n\
       Deliver:\n- Isolated real Pi 1.10.0 host end-to-end verification (`verifier.report.v2`)\
       \ against `clients/pi/` + live Tela 0.3.0 gateway over stdio — independent peer\
-      \ terminal observer aggregated by the orchestrator on the same `HEAD`.\n- [EXACT-QUERIES]\
-      \ In an isolated Pi 1.10.0 session (isolated session/config dirs, no live user\
-      \ accounts, no installed host edits), capture and inspect the **actual next\
-      \ model request and transcript** after EACH verbatim query:\n  1. `cito_inbox\
-      \ cito_find cito_self cito_receive agent display address active listener`\n\
-      \  2. `btw steer side chat send inject followup input message`\n  Prove that\
-      \ search, bounded inspection, and indirect execution add **zero native tool\
-      \ declarations**, **zero declaration-history changes**, and inject **zero unselected\
-      \ full schemas** (including on false matches).\n- [GIANT-TOOL] Exercise a real\
-      \ downstream tool (>16 KB schema with >32 local `$ref`s) through discovery,\
+      \ terminal observer aggregated by the orchestrator on the same `HEAD`.\n- [DELTA-RESUME]\
+      \ For DELTA re-verification via `task_id` resume after the remediation wave,\
+      \ reuse unaffected prior `PROVEN` evidence while explicitly verifying all changed\
+      \ surfaces (`PI-BRIDGE-GAP-STALE-CATALOG` bridge epoch-end fail-closed behavior\
+      \ with no immediate self-heal on unchanged host cache, `PI-API-RENDER-LIMIT`\
+      \ attribution, and `SEC-04` SPLIT observable-event fencing + stdio-chain routing)\
+      \ against the new `HEAD`.\n- [EXACT-QUERIES] In an isolated Pi 1.10.0 session\
+      \ (isolated session/config dirs, no live user accounts, no installed host edits),\
+      \ capture and inspect the **actual next model request and transcript** after\
+      \ EACH verbatim query:\n  1. `cito_inbox cito_find cito_self cito_receive agent\
+      \ display address active listener`\n  2. `btw steer side chat send inject followup\
+      \ input message`\n  Prove that search, bounded inspection, and indirect execution\
+      \ add **zero native tool declarations**, **zero declaration-history changes**,\
+      \ and inject **zero unselected full schemas** (including on false matches).\n\
+      - [GIANT-TOOL (`PI-API-RENDER-LIMIT` `INTERNAL_CONTRACT_REPAIR`)] Exercise a\
+      \ real downstream tool (>16 KB schema with >32 local `$ref`s) through discovery,\
       \ bounded inspection, allowed & denied indirect execution, result projection,\
-      \ and gateway audit. Separately cross:\n  1. Pi 1.10.0's rendered input limit\
-      \ (16,000 characters);\n  2. Local reference expansion limit;\n  3. Result clipping\
-      \ threshold.\n  Verify actual continuation and real schema constraints (zero\
-      \ `unknown` placeholders; errors/partial status/continuation preserved).\n-\
-      \ [LIFECYCLE] Verify explicit declare and explicit release reflected accurately\
-      \ in the next model request (without revoking access or erasing history, releasing\
-      \ only extension-added choices, preserving existing direct choices and non-declarable\
-      \ indirect eligibility), session restore, mid-call cancellation, refresh ordering,\
-      \ conflict detection, and notification gaps.\n\nBoundary:\n- scope.allowed_paths:\
-      \ read-only (`no_repo_change`); isolated temp session/state dirs cleaned up\
-      \ in `finally`.\n- scope.blocked_paths: all repo writes, `/Users/tefx/.pi/**`\
-      \ edits, live user accounts, production cutover.\n\nAdmit:\n- Real Pi 1.10.0\
-      \ next-model-request & transcript evidence for both verbatim queries, all 3\
-      \ boundary thresholds, and lifecycle transitions on `HEAD`; zero host edits;\
-      \ any unrun check marked `UNPROVEN` (failing admission).\n\nRecovery:\n- Report\
-      \ FAIL (or `UNPROVEN` if Pi 1.10.0 host runtime cannot be launched) with exact\
-      \ trace; never infer host behavior from source or synthetic PASS markers."
+      \ and gateway audit. Separately cross Pi 1.10.0's three distinct limits:\n \
+      \ 1. Pi 1.10.0's default `renderToolSignature` cutoff (`16,000` characters ->\
+      \ `args: unknown`);\n  2. `api()` local `$ref` expansion limit (32 references\
+      \ -> `ref_32?: unknown`);\n  3. Pi MCP tool text output clipping threshold (20,480\
+      \ bytes).\n  Verify actual continuation and real schema constraints (zero `unknown`\
+      \ placeholders; errors/partial status/continuation preserved), without treating\
+      \ test output lengths as protocol thresholds.\n- [LIFECYCLE & `SEC-04` SPLIT]\
+      \ Verify explicit declare and explicit release reflected accurately in the next\
+      \ model request (without revoking access or erasing history, releasing only\
+      \ extension-added choices, preserving existing direct choices and non-declarable\
+      \ indirect eligibility), session restore, mid-call cancellation, refresh ordering\
+      \ over publicly observable events (noting the extension fences publicly observable\
+      \ events/gaps/withdrawals alongside gateway M2 binding enforcement without an\
+      \ unconditional Pi 1.10.0 kill-switch or unobservable private seq checks), conflict\
+      \ detection, and bridge epoch/notification-gap fail-closed behavior (no immediate\
+      \ self-heal on unchanged cache; recovery only via new valid handshake/relist;\
+      \ ordinary `isError=true` business errors do not trigger stream-loss fencing).\n\
+      \nBoundary:\n- scope.allowed_paths: read-only (`no_repo_change`); isolated temp\
+      \ session/state dirs cleaned up in `finally`.\n- scope.blocked_paths: all repo\
+      \ writes, `/Users/tefx/.pi/**` edits, live user accounts, production cutover.\n\
+      \nAdmit:\n- Real Pi 1.10.0 next-model-request & transcript evidence for both\
+      \ verbatim queries, all 3 boundary thresholds, and lifecycle/bridge-gap transitions\
+      \ on `HEAD`; zero host edits; any unrun check marked `UNPROVEN` (failing admission).\n\
+      \nRecovery:\n- Report FAIL (or `UNPROVEN` if Pi 1.10.0 host runtime cannot be\
+      \ launched) with exact trace; never infer host behavior from source or synthetic\
+      \ PASS markers."
     verification: pi --version && (cd clients/pi && if [ -f package.json ]; then npm
       test; else node --test; fi)
     evidence_template: '## Verifier Report (verifier.report.v2)
@@ -96122,10 +96272,24 @@ phases:
     depends_on:
     - tela03.delivery.s3_pi_surface
     - tela03.delivery.docs_and_ci_gates
+    - tela03.delivery.fix_gateway_runtime_security
+    - tela03.delivery.fix_pi_client_boundaries
+    - tela03.delivery.fix_docs_contracts_tests
+    - tela03.delivery.fix_delta_findings
     agent: integration-verifier
+    claimed_by: integration-verifier-pi
+    claimed_at: '2026-12-13T19:11:04.270680Z'
+    done_at: '2026-12-13T19:23:44.774573+00:00'
+    evidence: 'DELTA2 PASS (POSITIVE_EVIDENCE) bound to git:d89347d9513eaa5123909fe38f3386a763d543c7
+      (/tmp/tela03-delivery-verify_pi_host-report.json, validator exit 0 valid=true
+      binding_checked=true): real Pi 1.10.0 host discovered 205 tools (100/100/5 pages)
+      with zero downstream dispatch between pages; SSE-cut fail-closed across search/inspect/continue/declare/direct/indirect
+      calls + reload recovery (not triggered by same-text business errors); both exact
+      queries & >16KB/>32-$ref limits PROVEN on new HEAD; Pi SDK 22/22 tests (0 skips)
+      + tsc + 29/29 Python tests passed.'
   - id: tela03.delivery.security_diff_audit
     name: Independent security proof & cross-version baseline diff pathway audit
-    status: pending
+    status: done
     description: 'step_type: review
 
       repo_change_policy: no_repo_change
@@ -96141,28 +96305,42 @@ phases:
       pathway audit (`verifier.report.v2`) by an independent read-only auditor (`pathway-auditor`)
       — peer terminal observer aggregated by the orchestrator on the same `HEAD`.
 
+      - [DELTA-RESUME] For DELTA re-verification via `task_id` resume after the remediation
+      wave, reuse unaffected prior `PROVEN` evidence while verifying all changed surfaces
+      (`SEC-01`, `SEC-02`, `SEC-03`, `SEC-04` SPLIT, `CUTOVER-ROLLBACK.legacy-diagnostics-auto-read`,
+      `DIFF-01` Option A, `DIFF-02`, and `PI-BRIDGE-GAP-STALE-CATALOG`) against the
+      new `HEAD`.
+
       - [SEC-M1] Trace opaque Bearer grant resolution, unique grant/subject/audience/profile
       session binding (same-subject cross-grant reuse denial), per-request POST/GET/DELETE
       + dispatch + live-SSE expiry/revocation enforcement (revocation never rolling
       back with catalog), operator vs data credential isolation, local autostart launch
       authority vs data credential separation, auth-failure non-replacement, remote
-      bypass of local discovery, and zero bearer leakage across lockfiles, argv, errors,
-      logs, audit, diagnostics, and unrelated child environments.
+      bypass of local discovery, and zero bearer/query/raw-payload leakage across
+      lockfiles, argv, errors, logs (including targeted `mcp.client.*`/`httpx`/`httpcore`
+      logging boundary redaction — `SEC-03`), audit, diagnostics (`0.3.0`-isolated
+      persistence), and unrelated child environments.
 
       - [SEC-M2-M4] Trace M2 single pure decision across list/call/resource/explain/size
       views (explicit NONE, missing family, allow-never-raises-ceiling, stale binding
-      rejection), M4 dual-hop non-replay invariants (forbidding 404/status-only retry),
-      tool-owned `arguments._meta` isolation vs untrusted allowlisted `params._meta`,
-      and L1/L2/L3 redaction & raw-error non-leakage.
+      rejection, target-scoped `tools/list_changed` invalidation fence — `SEC-02`),
+      M4 dual-hop non-replay invariants (forbidding 404/status-only retry), tool-owned
+      `arguments._meta` isolation vs untrusted allowlisted `params._meta`, and L1/L2/L3
+      redaction & raw-error non-leakage.
 
-      - [SEC-S1-S3] Trace `resources/list` + direct URI `resources/read` reauthorization,
-      untrusted instruction handling, passive CLI zero-side-effect guarantees, local-only
-      `doctor --recover`, lockfile permissions/process-ownership checks, and `clients/pi/`
-      fail-closed host-boundary enforcement (zero monkey-patching/host edits).
+      - [SEC-S1-S3 (`SEC-04` SPLIT)] Trace `resources/list` + direct URI `resources/read`
+      reauthorization, untrusted instruction handling, passive CLI zero-side-effect
+      guarantees, local-only `doctor --recover`, lockfile provenance/permissions (`O_NOFOLLOW`,
+      `S_ISREG`, UID, private mode without passive `mkdir`/`chmod`) and `stop_cmd.py`
+      process-owner UID checks (`SEC-01`), `Pi -> tela connect -> gateway` stdio-chain
+      `tools/list` ordering/mis-routing posture (`SEC-04` SPLIT), and `clients/pi/`
+      fail-closed host-boundary enforcement over publicly observable events/gaps/withdrawals
+      without an unconditional Pi 1.10.0 kill-switch or monkey-patching/host edits.
 
-      - [DIFF-PARITY] Audit `git diff c6b386b93a1ca8edc7d0a5c904c03fa72020316f..HEAD`
-      against the Preservation & Explicit Deletion Ledger for zero silent regressions
-      and zero residual retired aliases/fallbacks.
+      - [DIFF-PARITY (`DIFF-01` Option A & `DIFF-02`)] Audit `git diff c6b386b93a1ca8edc7d0a5c904c03fa72020316f..HEAD`
+      against the Preservation & Explicit Deletion Ledger for zero silent regressions,
+      Option A `tela audit` parity (default unpaged `--since` + most-recent `--limit`
+      JSONL vs explicit `--cursor` envelope), and zero residual retired aliases/exports/fallbacks.
 
 
       Boundary:
@@ -96210,10 +96388,26 @@ phases:
     depends_on:
     - tela03.delivery.s3_pi_surface
     - tela03.delivery.docs_and_ci_gates
+    - tela03.delivery.fix_gateway_runtime_security
+    - tela03.delivery.fix_pi_client_boundaries
+    - tela03.delivery.fix_docs_contracts_tests
+    - tela03.delivery.fix_delta_findings
     agent: pathway-auditor
+    claimed_by: pathway-auditor
+    claimed_at: '2026-12-13T19:11:04.271206Z'
+    done_at: '2026-12-13T19:23:46.643996+00:00'
+    evidence: 'DELTA2 PASS (POSITIVE_EVIDENCE) bound to git:d89347d9513eaa5123909fe38f3386a763d543c7
+      (/tmp/tela03-delivery-security_diff_audit-report.json, validator exit 0 valid=true
+      binding_checked=true): closed SEC-04-DELTA (101-tool TCP probe zero dispatch
+      between pages & after cursorless restart + session retirement on error/cancel),
+      SEC-03-DELTA (SDK root-logger warning suppressed inside transport_log_boundary
+      without silencing Tela logs), and DIFF-03 (GET /operator/audit oldest-first
+      default pagination + normalized limits, explicit window=recent for CLI JSONL,
+      400 on unknown window or window+cursor); reused untouched PROVEN security/diff
+      receipts.'
   - id: tela03.delivery.blind_test
     name: Black-box public CLI, MCP/HTTP contract & CI negative-control verification
-    status: pending
+    status: done
     description: 'step_type: verification
 
       repo_change_policy: no_repo_change
@@ -96229,10 +96423,17 @@ phases:
       independent peer terminal observer aggregated by the orchestrator on the same
       `HEAD`.
 
+      - [DELTA-RESUME] For DELTA re-verification via `task_id` resume after the remediation
+      wave, reuse unaffected prior `PROVEN` evidence while explicitly verifying all
+      changed public CLI/HTTP/docs surfaces (including `DIFF-01` Option A `tela audit`
+      default unpaged `--since` + `--limit` JSONL vs explicit `--cursor` envelope,
+      and `SEC-01` passive read provenance) against the new `HEAD`.
+
       - Exercise public CLI surface (`tela --help`, `--version`, `-v`, passive `status`/`status
       --clients`/`doctor`/`profiles --config` proving zero files created and zero
-      network connections, explicit `--probe`, retired flags/commands rejected cleanly
-      without aliases).
+      network connections, explicit `--probe`, `tela audit` Option A default JSONL
+      and `--cursor` envelope modes, retired flags/commands rejected cleanly without
+      aliases).
 
       - Exercise public HTTP/MCP surface against a live local gateway (`/health` `{ok,
       pid, version}`, `/mcp` static initialize + paginated `tools/list` + `tools/call`
@@ -96289,10 +96490,24 @@ phases:
     depends_on:
     - tela03.delivery.s3_pi_surface
     - tela03.delivery.docs_and_ci_gates
+    - tela03.delivery.fix_gateway_runtime_security
+    - tela03.delivery.fix_pi_client_boundaries
+    - tela03.delivery.fix_docs_contracts_tests
+    - tela03.delivery.fix_delta_findings
     agent: blind-tester
+    claimed_by: blind-tester
+    claimed_at: '2026-12-13T19:11:04.272241Z'
+    done_at: '2026-12-13T19:23:50.493031+00:00'
+    evidence: 'DELTA2 PASS (POSITIVE_EVIDENCE) bound to git:d89347d9513eaa5123909fe38f3386a763d543c7
+      (/tmp/tela03-delivery-blind_test-report.json, validator exit 0 valid=true binding_checked=true):
+      all 88 live black-box checks executed directly on d89347d9 (GET /operator/audit
+      oldest-first default + window=recent + 400 errors, tela audit JSONL & --cursor
+      envelope, passive zero-network reads, MCP auth/pagination/resources/retired-surface
+      rejection/tela stop, CI expected-red & green 1,407 ordinary & -O, offline wheel
+      CRC excluding clients/pi/).'
   - id: tela03.delivery.docs_parity
     name: Documentation, schema, guidance & baseline regression-matrix parity review
-    status: pending
+    status: done
     description: 'step_type: review
 
       repo_change_policy: no_repo_change
@@ -96308,25 +96523,43 @@ phases:
       parity review (`verifier.report.v2`) — independent peer terminal observer aggregated
       by the orchestrator on the same `HEAD`.
 
-      - Verify full consistency across `docs/TELA-0.3-CONTRACT.md`, `docs/{INTERFACES,CONFIRMED-SURFACE-CONTRACT,DESIGN,USAGE,CI-REPO-LOCAL-SHARED-SURFACE-GATES}.md`,
-      `README.md`, `tela.yaml.example`, `clients/pi/README.md`, `contracts/*`, `.agents/{instructions.md,mcp.json}`,
-      `CLAUDE.md`, `.pre-commit-config.yaml`, and `.github/workflows/shared-surface-gates.yml`.
+      - [DELTA-RESUME] For DELTA re-verification via `task_id` resume after the remediation
+      wave, reuse unaffected prior `PROVEN` evidence while explicitly verifying all
+      changed docs, contracts, guidance, and matrix entries against the new `HEAD`.
 
-      - Confirm zero obsolete Invar/`deal`/standalone-`fastmcp`/`../opifex`/retired-surface
-      teachings in active docs or tracked guidance, zero force-added gitignored `AGENTS.md`,
-      and intact untracked `artifacts/session-expiry-fix/`.
+      - Verify full consistency across `docs/TELA-0.3-CONTRACT.md` (including approved
+      `SEC-04` SPLIT S3 wording and `PI-API-RENDER-LIMIT` `INTERNAL_CONTRACT_REPAIR`
+      attribution), `docs/{INTERFACES,CONFIRMED-SURFACE-CONTRACT,DESIGN,USAGE,CI-REPO-LOCAL-SHARED-SURFACE-GATES}.md`
+      (including `DIFF-01` Option A for `tela audit`), `README.md`, `tela.yaml.example`,
+      `clients/pi/README.md`, `contracts/*`, `.agents/{instructions.md,mcp.json}`
+      & `CLAUDE.md` (`DOC-02`: current `ruff check` and `tests/core/test_core_purity.py`
+      requirements), `.pre-commit-config.yaml`, and `.github/workflows/shared-surface-gates.yml`.
+
+      - Confirm (`DOC-01`) `tela_test.yaml` is retired with zero active references,
+      historical/superseded-by-0.3.0 banners sit at the top of `docs/hard-cutover-canonical-alignment.md`
+      and `docs/AGENT_INTERFACE.md`, zero obsolete Invar/`deal`/standalone-`fastmcp`/`../opifex`/retired-surface
+      teachings remain in active docs or tracked guidance, and zero force-added gitignored
+      `AGENTS.md` exists.
+
+      - Confirm (`HYG-01`) regarding `artifacts/session-expiry-fix/`: if `artifacts/session-expiry-fix/`
+      exists locally in the checkout, it MUST remain untouched; its absence on another
+      host/worktree is normal (never require creating, tracking, publishing, or transferring
+      it).
 
       - Audit the **Baseline Regression Inheritance Matrix** against `git ls-tree
       -r --name-only c6b386b93a1ca8edc7d0a5c904c03fa72020316f -- tests/` confirming
       100% of affected baseline tests are explicitly accounted for as retained, ported
-      to a named successor, or retired with a valid ledger reason.
+      to a named successor, or retired with a valid ledger reason — including (`MATRIX-01`)
+      accurate retirement of superseded manual witness `tests/repro/issue_adr006_black_box_ambiguous_fail_closed.py`
+      in `docs/CONFIRMED-SURFACE-CONTRACT.md`.
 
 
       Boundary:
 
       - scope.allowed_paths: read-only (`no_repo_change`).
 
-      - scope.blocked_paths: all repository writes.
+      - scope.blocked_paths: all repository writes, `artifacts/session-expiry-fix/**`,
+      `AGENTS.md`, `GEMINI.md`, `plan.yaml`, `.git/**`.
 
 
       Admit:
@@ -96368,11 +96601,25 @@ phases:
     depends_on:
     - tela03.delivery.s3_pi_surface
     - tela03.delivery.docs_and_ci_gates
+    - tela03.delivery.fix_gateway_runtime_security
+    - tela03.delivery.fix_pi_client_boundaries
+    - tela03.delivery.fix_docs_contracts_tests
+    - tela03.delivery.fix_delta_findings
     agent: doc-reviewer
+    claimed_by: doc-reviewer
+    claimed_at: '2026-12-13T19:11:04.271723Z'
+    done_at: '2026-12-13T19:23:48.499576+00:00'
+    evidence: 'DELTA2 PASS (POSITIVE_EVIDENCE) bound to git:d89347d9513eaa5123909fe38f3386a763d543c7
+      (/tmp/tela03-delivery-docs_parity-report.json, validator exit 0 valid=true binding_checked=true):
+      DOC-03 closed (clients/pi/README.md:56 documents required TELA_TEST_PYTHON +
+      optional PYTHONPATH; 22/22 Pi SDK tests with 0 skips vs expected skip without
+      TELA_TEST_PYTHON); DIFF-03 closed (INTERFACES.md:51,63-65 & USAGE.md:70 match
+      gateway/CLI behavior); 94/94 matrix suites + 14/14 files reused; ruff & 1,407
+      collected (133 targeted ordinary & -O) passed.'
   - id: tela03.delivery.gate
     name: 'Independent Same-HEAD Terminal Gate (Orchestrator-Aggregated Barrier):
       Tela 0.3.0'
-    status: pending
+    status: done
     description: 'step_type: gate
 
       repo_change_policy: no_repo_change
@@ -96385,50 +96632,53 @@ phases:
       Deliver:
 
       - Independent same-HEAD terminal code/diff/contract/hygiene gate (`gate.report.v2`)
-      for Tela 0.3.0 Proposal C on branch `feat/tela-0.3.0`, evaluated as one of 6
-      peer terminal acceptance observers sharing `depends_on: [tela03.delivery.s3_pi_surface,
-      tela03.delivery.docs_and_ci_gates]`.
+      for Tela 0.3.0 Proposal C on branch `feat/tela-0.3.0`, gated behind all 5 terminal
+      verifiers (`verify_wheel_runtime`, `verify_pi_host`, `security_diff_audit`,
+      `docs_parity`, `blind_test`) after the 3-step remediation wave (`fix_gateway_runtime_security`,
+      `fix_pi_client_boundaries`, `fix_docs_contracts_tests`).
 
-      - Do NOT attempt to read or require concurrent sibling step outputs (`verify_wheel_runtime`,
-      `verify_pi_host`, `security_diff_audit`, `blind_test`, `docs_parity`). Instead,
-      independently audit the same `HEAD` (`git diff c6b386b93a1ca8edc7d0a5c904c03fa72020316f..HEAD`)
-      against `docs/TELA-0.3-CONTRACT.md` (Preservation & Explicit Deletion Ledger,
+      - [DELTA-RESUME] For DELTA re-verification via `task_id` resume, reuse unaffected
+      prior `PROVEN` evidence where valid while verifying all remediation changes
+      and all 5 terminal verifier receipts are pinned to the exact same `HEAD` with
+      zero `UNPROVEN` claims.
+
+      - Independently audit `HEAD` (`git diff c6b386b93a1ca8edc7d0a5c904c03fa72020316f..HEAD`)
+      against `docs/TELA-0.3-CONTRACT.md` under the approved Architect rulings (`SEC-04`
+      SPLIT, `PI-API-RENDER-LIMIT` `INTERNAL_CONTRACT_REPAIR`, `DIFF-01` Option A,
+      `HYG-01`, `MATRIX-01` retirement): Preservation & Explicit Deletion Ledger,
       M1–M4, S1–S3, Non-goals, `pyproject.toml`/`uv.lock` wheel exclusion of `clients/pi/`
       and direct runtime/dev deps, complete Invar/`deal`/standalone-`fastmcp` removal,
-      branch-only `feat/tela-0.3.0` hygiene, untouched gitignored `AGENTS.md` and
-      untracked `artifacts/session-expiry-fix/`, and absence of stubbed/tautological
-      certification).
+      branch-only `feat/tela-0.3.0` hygiene, untouched gitignored `AGENTS.md`, `HYG-01`
+      qualification for `artifacts/session-expiry-fix/` (untouched if present locally;
+      absence on another host is normal), and absence of stubbed/tautological certification.
 
       - **One-Claimed-Step-Per-Owner Barrier Rule (No Premature Sign-Off):** Respect
-      Vectl''s one-claimed-step-per-owner invariant — claim each of the 6 peer terminal
-      steps under its own independent actor identity (e.g. distinct per-step agent
-      IDs via `vectl_claim_many`, or sequential per-actor claims on the same `HEAD`,
-      never 6 simultaneous claims held by one owner). Hold phase completion until
-      all 6 independent actors return `PASS` pinned to the exact same `HEAD` with
-      zero `UNPROVEN` claims; if any peer returns `FAIL` or `UNPROVEN`, defer/re-anchor
-      all affected peers after bounded <=4-6 prod file repair so zero premature sign-off
-      occurs.
+      Vectl''s one-claimed-step-per-owner invariant — claim each terminal step under
+      its own independent actor identity. Hold phase completion until all 5 terminal
+      verifiers and this gate return `PASS` pinned to the exact same `HEAD` with zero
+      `UNPROVEN` claims.
 
 
       Boundary:
 
       - scope.allowed_paths: read-only (`no_repo_change`).
 
-      - scope.blocked_paths: all repository writes.
+      - scope.blocked_paths: all repository writes, `artifacts/session-expiry-fix/**`,
+      `AGENTS.md`, `GEMINI.md`, `plan.yaml`, `.git/**`.
 
 
       Admit:
 
       - Independent `gate.report.v2` PASS on `HEAD` with `Open Problems: none` and
       `Residual Risk: none`; phase completion requires orchestrator barrier aggregation
-      of all 6 independent-actor same-HEAD PASS receipts.
+      of all 6 independent-actor same-HEAD PASS receipts (`verify_wheel_runtime`,
+      `verify_pi_host`, `security_diff_audit`, `docs_parity`, `blind_test`, `gate`).
 
 
       Recovery:
 
       - Emit FAIL with exact `path:line` blocking findings; orchestrator defers affected
-      peers and schedules bounded <=4-6 prod file repair step(s) appended to all 6
-      peers'' `depends_on`.'
+      peers and schedules bounded repair step(s) before re-verification.'
     verification: git rev-parse --abbrev-ref HEAD && git rev-parse HEAD && git diff
       --stat c6b386b93a1ca8edc7d0a5c904c03fa72020316f..HEAD
     evidence_template: '## Independent Same-HEAD Terminal Gate Report (gate.report.v2)
@@ -96461,6 +96711,582 @@ phases:
     - scripts/ci/mcp_tela_shared_surface_gate.py
     - .github/workflows/shared-surface-gates.yml
     depends_on:
+    - tela03.delivery.verify_wheel_runtime
+    - tela03.delivery.verify_pi_host
+    - tela03.delivery.security_diff_audit
+    - tela03.delivery.docs_parity
+    - tela03.delivery.blind_test
+    agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-13T19:23:58.107140Z'
+    done_at: '2026-12-13T19:27:45.510299+00:00'
+    evidence: FULL PHASE_GATE PASS (POSITIVE_GATE_EVIDENCE) bound to git:6b21cc6a2b9a11a2bf2ebeffb07085d9506b0622
+      (/tmp/tela03-delivery-gate-report.json, validator exit 0 valid=true binding_checked=true,
+      0 findings, 0 errors). All 8 gate requirements PROVEN; all 5 terminal verifier
+      receipts (verify_wheel_runtime, verify_pi_host, security_diff_audit, docs_parity,
+      blind_test) independently revalidated as POSITIVE_EVIDENCE on git:d89347d9513eaa5123909fe38f3386a763d543c7
+      (only plan.yaml differs to 6b21cc6a); independent 98 ordinary & 98 -O checks
+      + Pi bridge-loss TELA_TEST_PYTHON vs PYTHONPATH checks passed.
+  - id: tela03.delivery.fix_gateway_runtime_security
+    name: Remediate gateway runtime, security, audit Option A & dead exports (SEC-01/02/03/04,
+      CUTOVER, DIFF-01/02)
+    status: done
+    description: 'step_type: implementation
+
+      step_kind: implementation
+
+      repo_change_policy: modifies_repo
+
+      effect_class: modifies_repo
+
+      [REQUIRES_SKILL: dse-closure]
+
+      baseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f
+
+
+      Deliver (bounded remediation wave closing verified findings from 4374a4ec465a15941b361262835d33b9978a1d0f):
+
+      - [SEC-02] Target-scoped catalog invalidation fence at `tools/list_changed`
+      ingress: in `src/tela/shell/downstream_clients.py`, `src/tela/shell/downstream.py`,
+      `src/tela/shell/_downstream_recovery.py`, and `src/tela/shell/gateway_runtime.py`,
+      immediately mark ONLY the affected target provider''s catalog invalidated/pending
+      at `tools/list_changed` ingress (e.g., `published_revision < request_revision`).
+      Fence new admissions and catalog views for ONLY that target provider until the
+      latest accepted enumeration commits, preserve already-dispatched in-flight leases
+      (`handle.lease()`) and unrelated providers, and prevent an older stale enumeration
+      from clearing a newer pending revision.
+
+      - [SEC-01] Discovery provenance & local process-owner verification: in `src/tela/shell/lockfile.py`,
+      validate private same-user directory and regular-file provenance (`O_NOFOLLOW`,
+      `S_ISREG`, owner `st_uid == os.getuid()`, private mode `0o700`/`0o600`) at discovery
+      read ingress while keeping passive reads strictly read-only (zero `mkdir`/`chmod`);
+      in `src/tela/commands/stop_cmd.py`, verify local process owner UID alongside
+      `/health` PID before signaling.
+
+      - [SEC-03] Targeted application-boundary logger hygiene: constrain `mcp.client.*`,
+      `httpx`, and `httpcore` loggers at the application logging boundary (`src/tela/shell/serve_runtime.py`,
+      `src/tela/shell/downstream_clients.py`, `src/tela/commands/connect_cmd.py`)
+      using targeted public stdlib `logging.Filter`/bounded formatting so raw downstream
+      validation payloads and URL query strings do not leak to gateway/bridge logs
+      (no global root silencing, no vendor SDK patches).
+
+      - [CUTOVER-ROLLBACK.legacy-diagnostics-auto-read] Diagnostic persistence isolation:
+      in `src/tela/core/classification.py` and `src/tela/shell/adr008_registry_events.py`,
+      isolate `0.3.0` diagnostic persistence (`client-attachments.json`, `runtime-events.jsonl`)
+      via a `0.3.0` format/generation marker or isolated namespace (stable across
+      `0.3.x` patches, not bumped per patch) so `0.3.0` passive readers never auto-read
+      `0.2.0` state when pointed at an old `HOME`.
+
+      - [DIFF-01 (Option A)] Restore baseline `tela audit` default when `--cursor`
+      is omitted: filter by `--since` first, return the most recent `--limit` entries
+      in append order (reusing `src/tela/shell/audit.py:375-394` `audit_query(since=...,
+      limit=...)` via `/operator/audit` without unbounded CLI page scanning), and
+      output JSONL (zero lines when empty) for `--json`. Preserve operator auth and
+      `--limit` bounds. Keep explicit `--cursor` pagination (with a clear starting
+      entry such as `--cursor offset:0` and consistent `--since` handling) returning
+      the JSON envelope (`entries`, `next_cursor`, `has_more`). Update `src/tela/shell/http_routes.py`,
+      `src/tela/shell/gateway.py`, `src/tela/commands/remote_state.py`, `src/tela/commands/audit_cmd.py`,
+      and tests (`tests/shell/test_http_routes.py`, `tests/shell/test_cli_wiring.py`).
+
+      - [DIFF-02] Delete unused pre-cutover exports (`Pi_down`): verify all callers
+      across `src/` and `tests/` and remove unused pre-cutover exports (`MetaField`,
+      `AuditEntry.meta`, `build_audit_entry(..., meta=...)`, `src/tela/core/enforcement.py`
+      `enforce()`, `NESTED_TELA_PREFIX_REQUIRED`, and any unreferenced legacy token
+      error codes) along with their obsolete test usages (`tests/core/test_enforcement.py`,
+      `tests/shell/test_audit.py`).
+
+      - [SEC-04 (stdio-chain mis-routing verification)] Check on the real `Pi -> tela
+      connect -> gateway` stdio chain (`src/tela/shell/upstream.py:203-210, 239, 280`
+      and `src/tela/commands/connect_bridge.py`) whether an older `tools/list` reply
+      arriving after a newer same-name `tools/list` reply in the same epoch can mis-route
+      a subsequent `tools/call` to the newer tool definition. If reachable on the
+      controllable stdio/bridge/gateway boundary, prevent older same-epoch `tools/list`
+      replies from overtaking newer ones or fail closed requiring relist when ambiguous
+      (no shadow Registry, no SDK patch, no blanket halt on all same-name refreshes).
+
+
+      Boundary:
+
+      - scope.allowed_paths: `src/tela/**`, `tests/core/**`, `tests/shell/**`, `tests/commands/**`,
+      `tests/integration/test_mcp_session_recovery.py`, `tests/integration/test_adr008_attachment_workflows.py`,
+      `tests/integration/test_audit_levels.py`, `tests/integration/test_hot_reload.py`.
+
+      - scope.blocked_paths: `plan.yaml`, `.git/**`, `artifacts/session-expiry-fix/**`,
+      `AGENTS.md`, `GEMINI.md`, `clients/pi/**`, `docs/**`.
+
+
+      Admit:
+
+      - All 7 items (`SEC-02`, `SEC-01`, `SEC-03`, `CUTOVER-ROLLBACK.legacy-diagnostics-auto-read`,
+      `DIFF-01` Option A, `DIFF-02`, and `SEC-04` stdio-chain check/fix) verified
+      by targeted regressions plus `uv run ruff check src tests`, `uv run mypy src`,
+      `uv run pytest tests/core/test_core_purity.py`, and `uv run python -O -m pytest`
+      on affected suites.
+
+
+      Recovery:
+
+      - Report `BLOCKED` if any change requires touching blocked paths (`docs/**`,
+      `clients/pi/**`, `plan.yaml`, `artifacts/session-expiry-fix/**`) or weakening
+      security/auth invariants.'
+    verification: uv run ruff check src tests && uv run mypy src && uv run pytest
+      -x tests/core/test_core_purity.py tests/core/test_enforcement.py tests/shell/test_audit.py
+      tests/shell/test_http_routes.py tests/shell/test_cli_wiring.py tests/shell/test_downstream_recovery.py
+      tests/integration/test_mcp_session_recovery.py tests/integration/test_adr008_attachment_workflows.py
+      tests/integration/test_audit_levels.py tests/integration/test_hot_reload.py
+      && uv run python -O -m pytest -x tests/core tests/shell/test_audit.py tests/shell/test_http_routes.py
+      tests/shell/test_cli_wiring.py
+    evidence_template: '## Gateway Runtime & Security Remediation Evidence
+
+      - SEC-02 (target-scoped `tools/list_changed` invalidation fence, in-flight leases
+      & unrelated providers preserved, stale-enum guard): <path:line + test output>
+
+      - SEC-01 (`lockfile.py` O_NOFOLLOW/S_ISREG/UID/mode passive read-only check
+      & `stop_cmd.py` UID verification): <path:line + test output>
+
+      - SEC-03 (targeted `mcp.client.*`/`httpx`/`httpcore` logging boundary redaction,
+      no root silencing / SDK patch): <path:line + test output>
+
+      - CUTOVER-ROLLBACK.legacy-diagnostics-auto-read (0.3.0 diagnostic isolation,
+      stable across 0.3.x): <path:line + test output>
+
+      - DIFF-01 Option A (`tela audit` default unpaged `--since`+`--limit` JSONL vs
+      explicit `--cursor` envelope): <path:line + test output>
+
+      - DIFF-02 (pre-cutover dead exports & obsolete test usages removed): <grep +
+      diff summary>
+
+      - SEC-04 (stdio-chain `Pi -> tela connect -> gateway` mis-routing probe & fix/proof):
+      <probe + path:line + test output>
+
+      - Verification (`ruff`, `mypy`, `test_core_purity.py`, targeted + `python -O`
+      pytest): <commands + outputs>
+
+      - Gaps: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - src/tela/shell/downstream_clients.py
+    - src/tela/shell/downstream.py
+    - src/tela/shell/_downstream_recovery.py
+    - src/tela/shell/gateway_runtime.py
+    - src/tela/shell/lockfile.py
+    - src/tela/commands/stop_cmd.py
+    - src/tela/shell/serve_runtime.py
+    - src/tela/commands/connect_cmd.py
+    - src/tela/core/classification.py
+    - src/tela/shell/adr008_registry_events.py
+    - src/tela/shell/audit.py
+    - src/tela/shell/http_routes.py
+    - src/tela/shell/gateway.py
+    - src/tela/commands/remote_state.py
+    - src/tela/commands/audit_cmd.py
+    - src/tela/core/enforcement.py
+    - src/tela/shell/upstream.py
+    - src/tela/commands/connect_bridge.py
+    - tests/shell/test_http_routes.py
+    - tests/shell/test_cli_wiring.py
+    - tests/core/test_enforcement.py
+    - tests/shell/test_audit.py
+    depends_on:
+    - tela03.delivery.s3_pi_core
+    - tela03.delivery.contracts_schemas
     - tela03.delivery.s3_pi_surface
     - tela03.delivery.docs_and_ci_gates
-    agent: gate-reviewer
+    agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-13T18:28:58.655856Z'
+    done_at: '2026-12-13T18:47:24.135003+00:00'
+    evidence: 'Commit 50a4bb3eeb7aef898b2c77ae04d9804922d43783: closed SEC-02 target-scoped
+      catalog invalidation fence preserving in-flight leases & unrelated providers,
+      SEC-01 private discovery provenance & stop UID check, SEC-03 application-boundary
+      transport log filter, CUTOVER-ROLLBACK 0.3 generation isolation for client-attachments.json
+      & runtime-events.jsonl, DIFF-01 Option A recent-window JSONL default + explicit
+      cursor pagination, DIFF-02 dead compatibility export removal, and SEC-04 stdio-chain
+      tools/list-vs-call interlock in connect_bridge.py after reproducing out-of-order
+      mis-routing on real tela connect + TCP gateway + SDK provider. Verified ruff
+      check src tests, mypy src (62 files), 1,278 tests in ordinary & -O Python, and
+      58-test CLI/bridge cone in both modes.'
+  - id: tela03.delivery.fix_pi_client_boundaries
+    name: Fix Pi client bridge-gap stale catalog fence & Pi 1.10.0 limit/SEC-04 alignment
+    status: done
+    description: 'step_type: implementation
+
+      step_kind: implementation
+
+      repo_change_policy: modifies_repo
+
+      effect_class: modifies_repo
+
+      [REQUIRES_SKILL: dse-closure]
+
+      baseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f
+
+
+      Deliver (bounded Pi client remediation closing verified findings from 4374a4ec465a15941b361262835d33b9978a1d0f):
+
+      - [PI-BRIDGE-GAP-STALE-CATALOG] Fix `clients/pi/src/extension/catalog.ts`, `clients/pi/src/extension/tools.ts`,
+      `clients/pi/src/extension/working-set.ts`, `clients/pi/src/core/refresh.ts`,
+      and `clients/pi/src/core/execute.ts`: once `notificationGap(epoch)` or an observable
+      bridge epoch/session loss occurs, `catalog.read()` MUST NOT immediately self-heal
+      via `begin`/`publish` on the unchanged host cache. Late errors from an older
+      generation (`epoch`) must NOT pollute a newer generation. Direct `mcp__tela__*`
+      calls, `tela_execute`, `tela_search`, `tela_inspect`, `tela_project`, and `/tela
+      declare` must share this fence. Recovery requires a new valid handshake/relist
+      (`session_start` / reload / verified refreshed listing), and stream/epoch loss
+      MUST NOT be inferred from arbitrary `isError=true` business error text.
+
+      - [PI-API-RENDER-LIMIT & SEC-04 doc alignment] Correct `clients/pi/README.md`
+      (`:33`, `:45`) and `clients/pi/src/core/inspect.ts` (`:34`): `16,000` characters
+      (`args: unknown`) is Pi 1.10.0''s default `renderToolSignature` cutoff, NOT
+      `api()`; `api()` stops expanding local `$ref`s at 32 references (`ref_32?: unknown`),
+      and Pi clips MCP tool text output at 20,480 bytes. State clearly that the extension
+      orders only publicly observable events and cannot verify Pi''s private same-connection
+      `tools/list` ordering.
+
+      - [TESTS] Add targeted automated regression tests including a real Pi 1.10.0
+      SDK + `tela connect` regression check proving bridge epoch-end fail-closed behavior
+      (no immediate self-heal on unchanged host cache, no cross-generation pollution,
+      and no false-positive fencing on ordinary `isError=true` business errors).
+
+
+      Boundary:
+
+      - scope.allowed_paths: `clients/pi/**`.
+
+      - scope.blocked_paths: `plan.yaml`, `.git/**`, `artifacts/session-expiry-fix/**`,
+      `AGENTS.md`, `GEMINI.md`, `src/**`, `tests/**`, `docs/**`.
+
+
+      Admit:
+
+      - `PI_1_10_PACKAGE_DIR=/Users/tefx/.pi/agent/install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent
+      npm --prefix clients/pi test` and `tsc -p clients/pi/tsconfig.json --noEmit`
+      pass; real Pi 1.10.0 SDK + `tela connect` bridge epoch-end fail-closed regression
+      passes; zero host/`node_modules` edits.
+
+
+      Recovery:
+
+      - Fail closed and report `BLOCKED` if any requirement conflicts with Pi 1.10.0
+      public APIs without patching installed host files.'
+    verification: PI_1_10_PACKAGE_DIR=/Users/tefx/.pi/agent/install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent
+      npm --prefix clients/pi test && tsc -p clients/pi/tsconfig.json --noEmit
+    evidence_template: '## Pi Client Boundary Remediation Evidence
+
+      - PI-BRIDGE-GAP-STALE-CATALOG (shared fence across `mcp__tela__*`, `tela_execute`,
+      `tela_search`, `tela_inspect`, `tela_project`, `/tela declare`; no self-heal
+      on unchanged cache; epoch-isolated error handling; non-inference from business
+      `isError=true`): <path:line + summary>
+
+      - PI-API-RENDER-LIMIT & SEC-04 alignment (`clients/pi/README.md`, `clients/pi/src/core/inspect.ts`):
+      <path:line + summary>
+
+      - `PI_1_10_PACKAGE_DIR=... npm --prefix clients/pi test`: <output>
+
+      - `tsc -p clients/pi/tsconfig.json --noEmit`: <output>
+
+      - Real Pi 1.10.0 SDK + `tela connect` bridge epoch-end fail-closed regression
+      proof: <output>
+
+      - Zero installed host / `node_modules` edits confirmed: <confirm>
+
+      - Gaps: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - clients/pi/README.md
+    - clients/pi/src/extension/catalog.ts
+    - clients/pi/src/extension/tools.ts
+    - clients/pi/src/extension/working-set.ts
+    - clients/pi/src/core/refresh.ts
+    - clients/pi/src/core/execute.ts
+    - clients/pi/src/core/inspect.ts
+    depends_on:
+    - tela03.delivery.s3_pi_core
+    - tela03.delivery.contracts_schemas
+    - tela03.delivery.s3_pi_surface
+    - tela03.delivery.docs_and_ci_gates
+    agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-13T18:28:58.656491Z'
+    done_at: '2026-12-13T18:47:22.204477+00:00'
+    evidence: 'Commit 69656f07 (from bf2db450, rebased into 50a4bb3e): fenced catalog
+      access & continuations across search, inspect, execute, project, declare, and
+      direct mcp__tela__* calls on observable bridge session loss without self-healing
+      from unchanged cache or cross-generation pollution; distinguished Pi thrown
+      bridge failures from returned MCP isError business results in src/core/execute.ts;
+      aligned clients/pi/README.md & inspect.ts on renderToolSignature vs api() vs
+      20480B clip and public-event SEC-04 boundary. Verified tsc --noEmit and Pi 1.10.0
+      SDK + real tela connect tests (22/22 passed, 0 skipped).'
+  - id: tela03.delivery.fix_docs_contracts_tests
+    name: Align contract/docs/guidance, retire obsolete fixtures & fix bare pytest
+      paths (SEC-04, PI-API, DIFF-01, DOC-01/02, MATRIX-01)
+    status: done
+    description: 'step_type: implementation
+
+      step_kind: implementation
+
+      repo_change_policy: modifies_repo
+
+      effect_class: modifies_repo
+
+      [REQUIRES_SKILL: dse-closure]
+
+      baseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f
+
+
+      Deliver (bounded docs, contract & repro-test remediation under upstream Architect
+      rulings `SEC-04` SPLIT, `PI-API-RENDER-LIMIT` `INTERNAL_CONTRACT_REPAIR`, `DIFF-01`
+      Option A, `DOC-01/02`, and `MATRIX-01`):
+
+      - [SEC-04 & PI-API-RENDER-LIMIT (`docs/TELA-0.3-CONTRACT.md` — explicitly authorized
+      by Architect ruling)] Update S3 wording to state accurately that the Pi extension
+      fences publicly observable events, gaps, and withdrawals alongside gateway M2
+      binding enforcement without an unconditional Pi 1.10.0 kill-switch or unobservable
+      private seq checks; correct Required Evidence attribution so `renderToolSignature`
+      owns the `16,000`-character cutoff (distinct from `api()` 32-`$ref` limit and
+      20,480-byte MCP text clip), without turning test output lengths into protocol
+      thresholds.
+
+      - [DIFF-01 (`docs/INTERFACES.md`, `docs/USAGE.md`)] Document Option A for `tela
+      audit`: default unpaged `--since` filter + most-recent `--limit` in append order
+      with JSONL output (zero lines when empty) for `--json`, plus explicit `--cursor`
+      pagination with a clear starting entry (e.g., `--cursor offset:0`) and JSON
+      envelope (`entries`, `next_cursor`, `has_more`) output.
+
+      - [DOC-01] Retire/remove `tela_test.yaml` (verify zero remaining active references
+      across repo) and add clear historical/superseded-by-0.3.0 banners at the top
+      of `docs/hard-cutover-canonical-alignment.md` and `docs/AGENT_INTERFACE.md`
+      so active 0.3.0 docs and legacy archival docs are unambiguously separated.
+
+      - [DOC-02] Update `.agents/instructions.md` and `CLAUDE.md` so `uv run ruff
+      check` and `tests/core/test_core_purity.py` are current requirements (not future
+      work), and fix `tests/integration/test_end_to_end.py` and `tests/repro/test_connect_runtime_liveness.py`
+      to default `PYTHONPATH`/`MYPYPATH` to `ROOT / "src"` rather than raising `KeyError`
+      on bare `pytest`.
+
+      - [MATRIX-01] Retire `tests/repro/issue_adr006_black_box_ambiguous_fail_closed.py`
+      (`git rm` the obsolete manual error-injection witness superseded by automated
+      wire lost-reply tests in `tests/integration/test_mcp_session_recovery.py`, `tests/shell/test_downstream_recovery.py`,
+      and `tests/repro/test_adr006_runtime_hardening_probes.py`) and update `docs/CONFIRMED-SURFACE-CONTRACT.md:153`
+      disposition accurately.
+
+
+      Boundary:
+
+      - scope.allowed_paths: `docs/**`, `.agents/instructions.md`, `CLAUDE.md`, `tela_test.yaml`,
+      `tests/repro/**`, `tests/integration/test_end_to_end.py`.
+
+      - scope.blocked_paths: `plan.yaml`, `.git/**`, `artifacts/session-expiry-fix/**`,
+      `AGENTS.md`, `GEMINI.md`, `src/**`, `clients/pi/**`.
+
+
+      Admit:
+
+      - `docs/TELA-0.3-CONTRACT.md`, `docs/INTERFACES.md`, `docs/USAGE.md`, `docs/CONFIRMED-SURFACE-CONTRACT.md`,
+      archival banners, `.agents/instructions.md`, and `CLAUDE.md` aligned; `tela_test.yaml`
+      and `tests/repro/issue_adr006_black_box_ambiguous_fail_closed.py` retired with
+      zero dangling active references; bare `uv run pytest -x tests/integration/test_end_to_end.py
+      tests/repro/test_connect_runtime_liveness.py` passes without preset `PYTHONPATH`/`MYPYPATH`,
+      and `uv run ruff check tests/repro tests/integration/test_end_to_end.py` is
+      clean.
+
+
+      Recovery:
+
+      - Report `BLOCKED` if any doc/contract adjustment contradicts shipped 0.3.0
+      runtime semantics outside the Architect rulings.'
+    verification: uv run ruff check tests/repro tests/integration/test_end_to_end.py
+      && env -u PYTHONPATH -u MYPYPATH uv run pytest -x tests/integration/test_end_to_end.py
+      tests/repro/test_connect_runtime_liveness.py tests/shell/test_surface_contract.py
+      tests/shell/test_adr008_docs_parity.py
+    evidence_template: '## Docs, Contracts & Repro-Tests Remediation Evidence
+
+      - SEC-04 & PI-API-RENDER-LIMIT (`docs/TELA-0.3-CONTRACT.md`): <path:line + summary>
+
+      - DIFF-01 Option A (`docs/INTERFACES.md`, `docs/USAGE.md`): <path:line + summary>
+
+      - DOC-01 (`git rm tela_test.yaml` + zero dangling refs + historical banners
+      on `docs/hard-cutover-canonical-alignment.md` & `docs/AGENT_INTERFACE.md`):
+      <grep + path:line>
+
+      - DOC-02 (`.agents/instructions.md`, `CLAUDE.md`, bare `pytest` fix in `test_end_to_end.py`
+      & `test_connect_runtime_liveness.py`): <commands + outputs>
+
+      - MATRIX-01 (`git rm tests/repro/issue_adr006_black_box_ambiguous_fail_closed.py`
+      + `docs/CONFIRMED-SURFACE-CONTRACT.md:153` updated): <path:line + summary>
+
+      - Verification (`ruff` + bare `pytest` + docs parity tests): <commands + outputs>
+
+      - Gaps: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - docs/USAGE.md
+    - docs/CONFIRMED-SURFACE-CONTRACT.md
+    - docs/hard-cutover-canonical-alignment.md
+    - docs/AGENT_INTERFACE.md
+    - .agents/instructions.md
+    - CLAUDE.md
+    - tests/repro/test_connect_runtime_liveness.py
+    - tests/integration/test_end_to_end.py
+    depends_on:
+    - tela03.delivery.s3_pi_core
+    - tela03.delivery.contracts_schemas
+    - tela03.delivery.s3_pi_surface
+    - tela03.delivery.docs_and_ci_gates
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T18:28:58.657056Z'
+    done_at: '2026-12-13T18:47:20.285670+00:00'
+    evidence: 'Commit c64a7707e2dcf8ccbbf37ce36e12e326d73f0283 (rebased cleanly into
+      50a4bb3e): aligned docs/TELA-0.3-CONTRACT.md (SEC-04 public-event S3 scope +
+      PI-API-RENDER-LIMIT renderToolSignature 16000 vs api() 32-ref vs 20480B clip),
+      docs/INTERFACES.md & docs/USAGE.md (Audit Option A), archived docs/hard-cutover-canonical-alignment.md
+      & docs/AGENT_INTERFACE.md, removed tela_test.yaml and retired tests/repro/issue_adr006_black_box_ambiguous_fail_closed.py
+      in docs/CONFIRMED-SURFACE-CONTRACT.md:153, updated .agents/instructions.md &
+      CLAUDE.md, and defaulted PYTHONPATH/MYPYPATH in tests/integration/test_end_to_end.py
+      & tests/repro/test_connect_runtime_liveness.py. Verified 27 bare-pytest tests,
+      28 -O tests, 12 recovery/purity tests, and scoped ruff/mypy.'
+  - id: tela03.delivery.fix_delta_findings
+    name: Close remaining DELTA findings (SEC-04-DELTA, SEC-03-DELTA, DIFF-03, DOC-03)
+    status: done
+    description: 'step_type: implementation
+
+      step_kind: implementation
+
+      repo_change_policy: modifies_repo
+
+      effect_class: modifies_repo
+
+      [REQUIRES_SKILL: dse-closure]
+
+      baseline_ref: c6b386b93a1ca8edc7d0a5c904c03fa72020316f
+
+
+      Deliver (unified bounded remediation closing the 4 remaining DELTA findings
+      from a2ca4efa3c88b0b02fee751c911d3b9157d7c13f):
+
+      - [SEC-04-DELTA] Multi-page `tools/list` interlock in `src/tela/commands/connect_bridge.py`:
+      Keep the bridge discovery interlock active across paginated `tools/list` responses
+      whenever a `tools/list` reply carries a non-null `nextCursor`. Block `tools/call`
+      while any `tools/list` attempt is in-flight OR while paginated discovery has
+      an unresolved `nextCursor` (clearing the pagination fence only when a `tools/list`
+      reply completes without `nextCursor`, or resetting/closing via `_end_epoch`
+      on cancellation/error; if a client starts a fresh cursorless `tools/list`, handle
+      cleanly without allowing an intervening `tools/call`). Add a real multi-page
+      (>100 tools) stdio-bridge + TCP gateway regression proving old same-name `tools/call`
+      is blocked between page 1 (`nextCursor != null`) and page 2, and succeeds after
+      page 2 completes.
+
+      - [SEC-03-DELTA] Package-origin transport logger filter in `src/tela/shell/downstream_clients.py`:
+      In `transport_log_boundary()`, block/redact records originating from installed
+      `mcp` (`mcp.shared.session` including root-logger `logging.warning`/`logging.error`/`logging.exception`),
+      `httpx`, and `httpcore` packages by matching both logger names (`mcp`, `mcp.*`,
+      `httpx`, `httpcore`) AND `record.pathname` against those installed package directories
+      — without silencing Tela''s own logs or patching SDK files. Add a real loopback
+      probe / regression proving `mcp.shared.session`-style root logger warnings from
+      the `mcp` package are filtered while Tela operational logs pass.
+
+      - [DIFF-03] Restore baseline `GET /operator/audit` defaults while preserving
+      Audit Option A CLI: Keep `GET /operator/audit` default (`cursor=None`, `window`
+      omitted) as baseline forward pagination (`audit_query_paginated` from `offset:0`,
+      returning `entries`, `next_cursor`, `has_more`) and restore baseline `_normalize_audit_page_limit`
+      HTTP normalization (`<=0` -> `100`, `>100` -> `100`; keep CLI `audit_cmd.py`
+      explicit `--limit 1..100` check). Add explicit `window=recent` on `GET /operator/audit`
+      used by CLI `tela audit` when `--cursor` is omitted (`query_operator_audit(...,
+      cursor=None, window="recent")`). Update `docs/INTERFACES.md`, `docs/USAGE.md`,
+      `tests/shell/test_http_routes.py`, and `tests/shell/test_cli_wiring.py`.
+
+      - [DOC-03] Fix `clients/pi/README.md:56`: Document `TELA_TEST_PYTHON` as required
+      to enable the real `tela connect` bridge-loss host test (`clients/pi/test/extension/surface.test.js:300-303`),
+      and `PYTHONPATH` as optional when that interpreter needs help importing Tela
+      (not an alternative that enables the test on its own).
+
+
+      Boundary:
+
+      - scope.allowed_paths: `src/tela/commands/connect_bridge.py`, `src/tela/shell/downstream_clients.py`,
+      `src/tela/shell/http_routes.py`, `src/tela/shell/gateway.py`, `src/tela/commands/remote_state.py`,
+      `src/tela/commands/audit_cmd.py`, `src/tela/shell/audit.py`, `docs/INTERFACES.md`,
+      `docs/USAGE.md`, `clients/pi/README.md`, `tests/shell/**`.
+
+      - scope.blocked_paths: `plan.yaml`, `.git/**`, `artifacts/session-expiry-fix/**`,
+      `AGENTS.md`, `GEMINI.md`.
+
+
+      Admit:
+
+      - All 4 DELTA findings (`SEC-04-DELTA`, `SEC-03-DELTA`, `DIFF-03`, `DOC-03`)
+      closed with targeted regressions (including real multi-page >100-tool stdio-bridge
+      + TCP gateway test and real loopback `mcp` package-origin root-logger filter
+      probe), plus `uv run ruff check src tests`, `uv run mypy src`, `uv run pytest
+      tests/core/test_core_purity.py`, and targeted ordinary + `python -O` pytest
+      passes.
+
+
+      Recovery:
+
+      - Report `BLOCKED` if any change requires touching blocked paths (`plan.yaml`,
+      `.git/**`, `artifacts/session-expiry-fix/**`, `AGENTS.md`, `GEMINI.md`) or weakening
+      auth/security invariants.'
+    verification: uv run ruff check src tests && uv run mypy src && uv run pytest
+      -x tests/core/test_core_purity.py tests/shell/test_connect_cmd.py tests/shell/test_downstream_recovery.py
+      tests/shell/test_downstream.py tests/shell/test_http_routes.py tests/shell/test_cli_wiring.py
+      tests/shell/test_audit.py tests/shell/test_audit_paginated_query_red.py tests/shell/test_query_commands_remote_state.py
+      tests/shell/test_surface_contract.py && uv run python -O -m pytest -x tests/core
+      tests/shell/test_http_routes.py tests/shell/test_cli_wiring.py tests/shell/test_audit.py
+      tests/shell/test_downstream_recovery.py tests/shell/test_connect_cmd.py
+    evidence_template: '## DELTA Findings Remediation Evidence
+
+      - SEC-04-DELTA (multi-page `tools/list` `nextCursor` interlock in `connect_bridge.py`
+      + >100-tool stdio-bridge + TCP gateway regression): <path:line + test output>
+
+      - SEC-03-DELTA (package-origin + logger-name filter in `transport_log_boundary()`
+      + real loopback `mcp` root-logger probe preserving Tela logs): <path:line +
+      test output>
+
+      - DIFF-03 (baseline `GET /operator/audit` default forward pagination & `_normalize_audit_page_limit`,
+      explicit `window=recent` for CLI `tela audit`, docs & tests): <path:line + test
+      output>
+
+      - DOC-03 (`clients/pi/README.md:56` `TELA_TEST_PYTHON` required + optional `PYTHONPATH`):
+      <path:line + diff summary>
+
+      - Verification (`ruff`, `mypy`, `test_core_purity.py`, targeted ordinary + `python
+      -O` pytest): <commands + outputs>
+
+      - Gaps: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - src/tela/commands/connect_bridge.py
+    - src/tela/shell/downstream_clients.py
+    - src/tela/shell/http_routes.py
+    - src/tela/shell/gateway.py
+    - src/tela/commands/remote_state.py
+    - src/tela/commands/audit_cmd.py
+    - src/tela/shell/audit.py
+    - docs/INTERFACES.md
+    - docs/USAGE.md
+    - clients/pi/README.md
+    - clients/pi/test/extension/surface.test.js
+    - tests/shell/test_http_routes.py
+    - tests/shell/test_cli_wiring.py
+    - tests/shell/test_downstream_recovery.py
+    - tests/shell/test_audit.py
+    depends_on:
+    - tela03.delivery.fix_gateway_runtime_security
+    - tela03.delivery.fix_pi_client_boundaries
+    - tela03.delivery.fix_docs_contracts_tests
+    agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-13T19:04:36.585308Z'
+    done_at: '2026-12-13T19:10:52.134762+00:00'
+    evidence: 'Commit 05003dc358b9060e154f6d3679344f7d71877c4f: closed SEC-04-DELTA
+      (session.listing_pending across nextCursor != null in connect_bridge.py + real
+      101-tool TCP regression), SEC-03-DELTA (package-origin + logger-name filter
+      in transport_log_boundary() + real SDK root-logger warning regression), DIFF-03
+      (restored GET /operator/audit forward pagination & limit normalization default
+      while adding explicit window=recent for unpaged CLI audit + updated INTERFACES.md/USAGE.md/tests),
+      and DOC-03 (clients/pi/README.md:56 TELA_TEST_PYTHON requirement). Verified
+      ruff format/check, mypy (62 files), git diff --check, and 134/134 + 61 coupled
+      tests in ordinary & -O Python.'

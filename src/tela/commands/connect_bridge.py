@@ -85,13 +85,16 @@ class _Session:
     phase: _Phase = _Phase.INITIALIZING
     session_id: str | None = None
     protocol_version: str | None = None
+    listing_pending: bool = False
     deferred: list[BridgeMessage] = field(default_factory=list)
 
 
 @dataclass(eq=False)
 class _Attempt:
     session: _Session
-    kind: Literal["initialize", "initialized", "post", "get"]
+    kind: Literal[
+        "initialize", "initialized", "post", "get", "tools/list", "tools/call"
+    ]
     frame: BridgeMessage | None = None
     identity: RequestId | None = None
     progress: RequestId | None = None
@@ -357,11 +360,15 @@ class _Bridge:
             if (
                 cancelled_id is not None
                 and target is not None
-                and target.kind == "post"
+                and target.kind in {"post", "tools/list", "tools/call"}
                 and target.session is session
             ):
                 del self.pending[cancelled_id]
                 target.cancel.cancel()
+                if target.kind == "tools/list":
+                    # The gateway may have updated discovery before cancellation.
+                    self._end_epoch(recover=True)
+                    return
                 self._launch(_Attempt(session, "post", frame))
                 return
             if session.phase is not _Phase.ACKNOWLEDGING:
@@ -398,7 +405,25 @@ class _Bridge:
                 if isinstance(meta, dict)
                 else None
             )
-            self._launch(_Attempt(session, "post", frame, identity, progress))
+            attempt = _Attempt(session, "post", frame, identity, progress)
+            if method in ("tools/list", "tools/call"):
+                # The gateway rebinds each page before stdout delivery, but the
+                # host replaces its catalog only after the last page. Between
+                # pages allow continuation or restart, never a by-name call.
+                if (method == "tools/call" and session.listing_pending) or any(
+                    pending.kind == "tools/list"
+                    or (method == "tools/list" and pending.kind == "tools/call")
+                    for pending in self.pending.values()
+                ):
+                    self._reject(
+                        frame,
+                        identity,
+                        "MCP_NOT_DISPATCHED",
+                        "Tool discovery overlaps another request",
+                    )
+                    return
+                attempt.kind = "tools/list" if method == "tools/list" else "tools/call"
+            self._launch(attempt)
         else:
             # Includes responses to server-initiated requests. Their IDs are
             # in the opposite JSON-RPC namespace from client request IDs.
@@ -427,6 +452,13 @@ class _Bridge:
             if attempt.kind == "initialize":
                 return  # The HTTP completion also carries the assigned session ID.
             del self.pending[identity]
+            if attempt.kind == "tools/list":
+                result = message.get("result")
+                if isinstance(result, dict):
+                    session.listing_pending = result.get("nextCursor") is not None
+                else:
+                    # Forward the original error, but retire any partial bindings.
+                    self._end_epoch(recover=True)
         elif session.phase is not _Phase.ACTIVE or not isinstance(method, str):
             return
         elif method == "notifications/progress":
@@ -548,6 +580,12 @@ class _Bridge:
             else:
                 code, text = "MCP_RESPONSE_INTERRUPTED", error.message
             self._reject(attempt.frame, attempt.identity, code, text)
+            if attempt.kind == "tools/list":
+                # No matching reply means the client's binding is now unknown.
+                self._end_epoch(
+                    recover=error is None or error.status_code not in {401, 403}
+                )
+                return None
             if error is not None and attempt.identity is None:
                 _diagnostic(f"notification delivery failed: {text}")
         if error is not None and (

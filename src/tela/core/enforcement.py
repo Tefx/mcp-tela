@@ -72,25 +72,6 @@ def decide_tool(
     return check_posture(tool.posture, ceiling, default_posture)
 
 
-def enforce(
-    tool_name: str,
-    tool: ResolvedTool,
-    profile: ProfileConfig,
-    token_result: EnforcementResult,
-    default_posture: Posture,
-) -> EnforcementResult:
-    """Adapt the pre-cutover Shell call interface to the pure profile decision.
-
-    Transport authentication is upstream and cannot be granted by this decision.
-    The legacy routing argument may only repeat the stored raw identity.
-    """
-    if token_result.verdict is EnforcementVerdict.DENY:
-        return token_result
-    if not tool_name or tool_name != tool.raw_name:
-        return _deny("tool_identity", "Routing name does not match the admitted raw tool identity")
-    return decide_tool(tool, profile, default_posture)
-
-
 def explain_authorization(
     tool: ResolvedTool, profile: ProfileConfig, default_posture: Posture,
 ) -> dict[str, object]:

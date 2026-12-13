@@ -20,8 +20,6 @@ from tela.shell.mcp_admission_contract import is_warming_admission_body
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-INTERFACES_DOC = PROJECT_ROOT / "docs" / "INTERFACES.md"
-SURFACE_CONTRACT_DOC = PROJECT_ROOT / "docs" / "CONFIRMED-SURFACE-CONTRACT.md"
 TRANSIENT_SCHEMA = (
     PROJECT_ROOT / "contracts" / "mcp_admission_transient_503.schema.json"
 )
@@ -59,42 +57,6 @@ def test_transient_schema_freezes_required_machine_readable_fields() -> None:
     assert retry_properties["authorized"]["const"] is True
     assert retry_properties["basis"]["const"] == "gateway_signal"
     assert retry_properties["expectation"]["const"] == "bounded"
-
-
-def test_interface_contract_explicitly_rejects_client_guesswork() -> None:
-    """Interface spec must bind retry authorization to gateway-authored signal."""
-    interface_text = _read(INTERFACES_DOC)
-    assert "must reject ordinary MCP admission with HTTP\n`503`" in interface_text
-    assert (
-        "gateway-authored fields `code`, `transient`, and `retry.authorized`"
-        in interface_text
-    )
-    assert (
-        "must not** authorize retry from bare\n  client inference over HTTP `503`, connection timing, or prior `/connect`\n  success"
-        in interface_text
-    )
-    assert "`POST /connect` remains registration plumbing only" in interface_text
-    assert "`gateway_state` remains `warming`" in interface_text
-
-
-def test_confirmed_surface_contract_preserves_boundary_and_vocabulary_freeze() -> None:
-    """Surface contract must preserve /connect and lifecycle-vocabulary boundaries."""
-    surface_text = _read(SURFACE_CONTRACT_DOC)
-    assert (
-        "`POST /connect` remains connection registration and lifecycle plumbing only."
-        in surface_text
-    )
-    assert (
-        "gateway runtime lifecycle plus `GET /status` is the sole readiness authority."
-        in surface_text
-    )
-    assert (
-        "Retry authorization must not be inferred from bare client guesswork,"
-        in surface_text
-    )
-    assert (
-        "does not add any new public lifecycle label beyond `warming`." in surface_text
-    )
 
 
 def test_authenticated_gateway_warming_producer_matches_schema_and_consumer() -> None:

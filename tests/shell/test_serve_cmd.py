@@ -1,14 +1,19 @@
 """Serve admission, watcher overrides and ownership-checked rollback."""
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 
+import anyio
+from mcp import ClientSession, types
+from mcp.shared.message import SessionMessage
 import pytest
 
 from tela.commands import serve_cmd
 from tela.core.models import LockfileData
 from tela.shell import lockfile
+from tela.shell.downstream_clients import transport_log_boundary
 from tela.shell.gateway_runtime import is_runtime_running
 from tela.shell.lockfile import read_lockfile
 from tela.shell.result import Result
@@ -54,6 +59,59 @@ def test_invalid_grant_source_fails_before_publication(files, source) -> None:
         else "GRANT_SOURCE_INVALID: cannot read a valid private grant file"
     )
     assert not lockfile.LOCKFILE_PATH.parent.exists()
+
+
+def test_serve_logs_operational_events_without_vendor_payloads(
+    files, monkeypatch, caplog
+):
+    config, grants = files
+
+    async def observe_logging():
+        for name in (
+            "mcp",
+            "mcp.server.streamable_http",
+            "mcp.client.streamable_http",
+            "mcp.client.sse",
+            "httpx",
+            "httpcore.http11",
+        ):
+            logging.getLogger(name).error(
+                "Validation failed at https://id.example.com/?token=query-secret: %s",
+                '{"error":"private-json"}',
+            )
+        logging.getLogger("tela.gateway").warning("provider unavailable")
+        return Result(error="stop after observing logging")
+
+    monkeypatch.setattr(serve_cmd, "gateway_converge_startup", observe_logging)
+    assert (
+        serve_cmd.serve_command(str(config), grant_file=grants).error
+        == "stop after observing logging"
+    )
+    assert "provider unavailable" in caplog.text
+    assert "query-secret" not in caplog.text and "private-json" not in caplog.text
+
+
+def test_transport_boundary_filters_sdk_root_warnings_only_during_use(caplog):
+    async def invalid_request():
+        peer, incoming = anyio.create_memory_object_stream()
+        outgoing, replies = anyio.create_memory_object_stream()
+        async with asyncio.timeout(2), peer, replies, ClientSession(incoming, outgoing):
+            request = types.JSONRPCRequest(jsonrpc="2.0", id=1, method="private-method")
+            await peer.send(SessionMessage(types.JSONRPCMessage(request)))
+            assert (
+                await replies.receive()
+            ).message.root.error.code == types.INVALID_PARAMS
+
+    with transport_log_boundary():
+        asyncio.run(invalid_request())
+        logging.warning("Gateway unavailable")
+    assert "Gateway unavailable" in caplog.messages
+    assert "private-method" not in caplog.text
+    asyncio.run(invalid_request())
+    assert any(
+        record.name == "root" and "private-method" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("replace_owner", [False, True])

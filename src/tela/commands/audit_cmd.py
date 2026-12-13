@@ -26,32 +26,39 @@ def audit_command(
     limit: int = 100,
     json_output: bool = False,
 ) -> Result[int, str]:
-    """Apply the time filter to the returned page without consuming its cursor."""
-    if limit <= 0:
-        return Result(error="AUDIT_QUERY_ERROR: --limit must be positive")
+    """Request a recent window or an explicit forward page, filtered at source."""
+    if not 1 <= limit <= 100:
+        return Result(error="AUDIT_QUERY_ERROR: --limit must be between 1 and 100")
     try:
-        threshold = _parse_timestamp(since) if since is not None else None
+        if since is not None:
+            _parse_timestamp(since)
     except ValueError:
         return Result(
             error="AUDIT_QUERY_ERROR: --since requires an ISO-8601 timestamp with timezone"
         )
 
     queried = query_operator_audit(
-        credential_file=credential_file, server=server, cursor=cursor, limit=limit
+        credential_file=credential_file,
+        server=server,
+        cursor=cursor,
+        window="recent" if cursor is None else None,
+        limit=limit,
+        since=since,
     )
     page = queried.value
     if page is None:
         return Result(error=queried.error)
     try:
-        entries = [
-            entry
-            for entry in page.entries
-            if threshold is None or _parse_timestamp(entry.timestamp) >= threshold
-        ]
+        for entry in page.entries:
+            _parse_timestamp(entry.timestamp)
     except ValueError:
         return Result(error="OPERATOR_INVALID_RESPONSE: invalid audit entry timestamp")
 
-    if json_output:
+    entries = page.entries
+    if json_output and cursor is None:
+        for entry in entries:
+            print(entry.model_dump_json())
+    elif json_output:
         print(
             json.dumps(
                 {

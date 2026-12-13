@@ -1,53 +1,19 @@
-# Repo-Local Tela Contract Gates
+# Tela repo-local shared-surface gates
 
-## Authority basis
+The [target contract](TELA-0.3-CONTRACT.md) and [released interfaces](INTERFACES.md) describe the surface; [checked-in schemas and IDs](../contracts/) are verified against running code. CI runs on PRs and pushes to `main` with Python 3.12 and the frozen development environment. The green job depends on the negative control.
 
-Tela owns its contracts. The gate requires only this checkout and the project's
-development dependencies:
-
-- `contracts/capability_token.schema.json`
-- `contracts/tela_profile_list.schema.json`
-- `contracts/errors.yaml`
-- `docs/INTERFACES.md`
-- `docs/CONFIRMED-SURFACE-CONTRACT.md`
-
-No sibling checkout, external Git pin, or authority environment variable is
-required. Historical Opifex references in archived evidence are provenance only.
-
-## Required green checks
-
-The workflow `.github/workflows/shared-surface-gates.yml` exposes:
-
-- `mcp-tela / shared-surface expected-red`
-- `mcp-tela / shared-surface green`
-
-The expected-red job succeeds only when seeded forbidden-vocabulary drift fails
-the documentation check. It restores the original README in a `finally` block.
-The green job runs the contract and runtime groups declared by
-`scripts/ci/mcp_tela_shared_surface_gate.py`.
-
-If branch protection still requires the retired workflow's Opifex-prefixed job
-names, replace those required checks with the names above in repository settings.
-
-## Local commands
-
-Run expected-red separately from other tests: it temporarily edits README.
-
-```bash
+```sh
 uv sync --frozen --group dev
-uv run python scripts/ci/mcp_tela_shared_surface_gate.py expected-red
-uv run python scripts/ci/mcp_tela_shared_surface_gate.py green
-uv run pytest -q
-uv run invar guard --all
+uv run --frozen python scripts/ci/mcp_tela_shared_surface_gate.py expected-red
+uv run --frozen python scripts/ci/mcp_tela_shared_surface_gate.py green
 ```
 
-## Coverage
+An existing development virtualenv can run the same script with its `python`. Child checks use that interpreter from the repository root, with `PYTHONPATH` and `MYPYPATH` set to this checkout's `src`. The gate does not need another repo, network credentials or an installed Pi host.
 
-- JSON schema validity and representative agreement with token and profile-list
-  runtime validation, including missing fields, extra keys, types and enums
-- fail-closed admission and profile-list handling across runtime paths
-- MCP tool naming, token binding and audit semantics
-- documentation/runtime surface parity
+**Expected-red.** Run the same gateway producer/schema test with the checked-in schema, then change the warming `code` constraint in a temporary copy. A genuine authenticated warming response must fail validation at that field and pytest must exit `1`. A passed test, collection failure, or unrelated failure fails the gate. Discard the temporary candidate, then rerun against the original. Success of the whole demonstration exits `0`; no tracked file is written, even during the red run.
 
-Profile-list runtime validation additionally rejects multiple default entries;
-that cross-entry constraint remains a runtime check.
+**Green.** Run Ruff, mypy, focused pure-Core import direction, and the schema/configuration/behavioral suites in `tests/` both normally and under `python -O`. This covers role separation, admission and revalidation, observable non-replay and reload, resource and projection contracts, and the shipped YAML through `config_loader`. Pytest rewrites tests in both modes; testing production with optimization checks that production preconditions do not depend on `assert`.
+
+Both modes run all of `tests/` without deselections. The obsolete `/connect` prose checks were removed from `tests/shell/test_mcp_admission_contract_freeze.py`; its schema and real producer/consumer checks still run. The stale root `test_bounded_503.py` was removed, so bare `python -m pytest` from the repository root collects without exclusions as well. The manual `tests/repro/soak_cold_start.sh` is not part of this gate. See the [regression matrix](CONFIRMED-SURFACE-CONTRACT.md#baseline-regression-inheritance-matrix) for replacements.
+
+This is a source-checkout gate, not evidence of clean-wheel cutover or rollback, real Pi host/model-request validation, or operation against live provider accounts.

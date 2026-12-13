@@ -27,6 +27,10 @@ def test_error_to_http_status_connection_not_found() -> None:
     assert errors.error_to_http_status("CONNECTION_NOT_FOUND: id=abc123") == 404
 
 
+def test_error_to_http_status_profile_not_found() -> None:
+    assert errors.error_to_http_status("PROFILE_NOT_FOUND: profile not configured") == 404
+
+
 def test_error_to_http_status_gateway_not_started() -> None:
     """GATEWAY_NOT_STARTED errors map to HTTP 503."""
     assert errors.error_to_http_status("GATEWAY_NOT_STARTED: gateway not ready") == 503
@@ -51,10 +55,10 @@ def test_error_to_http_status_empty_error() -> None:
 
 
 def test_error_to_http_status_mapping_table_complete() -> None:
-    """All error prefixes in mapping table have classification helpers."""
-    # Verify that every error prefix in ERROR_TO_HTTP_STATUS has a matching is_*_error helper
+    """The mapping table includes the gateway's classified errors."""
     assert errors.AUTH_INVALID_TOKEN in errors.ERROR_TO_HTTP_STATUS
     assert errors.CONNECTION_NOT_FOUND in errors.ERROR_TO_HTTP_STATUS
+    assert errors.PROFILE_NOT_FOUND in errors.ERROR_TO_HTTP_STATUS
     assert errors.GATEWAY_NOT_STARTED in errors.ERROR_TO_HTTP_STATUS
     assert errors.ADMISSION_REJECTED_WARMING in errors.ERROR_TO_HTTP_STATUS
     # Verify expected HTTP status codes

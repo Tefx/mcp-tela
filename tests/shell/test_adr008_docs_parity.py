@@ -1,74 +1,47 @@
-"""ADR-008 documentation parity checks."""
+"""Exercise the shipped passive CLI examples instead of matching prose."""
 
-from __future__ import annotations
-
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DOCS = {
-    "USAGE": PROJECT_ROOT / "docs" / "USAGE.md",
-    "INTERFACES": PROJECT_ROOT / "docs" / "INTERFACES.md",
-    "DESIGN": PROJECT_ROOT / "docs" / "DESIGN.md",
-}
-
-REQUIRED_CLIENT_NEUTRAL_TERMS = (
-    "client attachment",
-    "client-neutral",
-    "shared runtime",
-    "status --clients",
-    "doctor --recover",
-)
-
-FORBIDDEN_ATTACHMENT_TERMS = (
-    "opencode session",
-    "opencode sessions",
-    "opencode-only",
-    "opencode attachment",
-)
+ROOT = Path(__file__).resolve().parents[2]
 
 
-def _doc_text(name: str) -> str:
-    """Read a documentation file by logical name.
-
-    Args:
-        name: One of ``USAGE``, ``INTERFACES``, or ``DESIGN``.
-
-    Returns:
-        Markdown contents for the requested document.
-    """
-
-    return DOCS[name].read_text(encoding="utf-8")
+def _cli(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, *("-O" for _ in range(sys.flags.optimize)), "-m", "tela", *args],
+        cwd=home,
+        env={**os.environ, "HOME": str(home), "PYTHONPATH": str(ROOT / "src")},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
 
 
-def test_usage_interfaces_design_document_client_neutral_attachments() -> None:
-    """Core docs must describe ADR-008 as client-neutral attachments."""
-
-    for name in DOCS:
-        lowered = _doc_text(name).lower()
-        missing = [term for term in REQUIRED_CLIENT_NEUTRAL_TERMS if term not in lowered]
-        assert missing == [], f"{name} missing ADR-008 terms: {missing}"
-
-
-def test_docs_do_not_describe_adr008_as_opencode_specific_sessions() -> None:
-    """ADR-008 docs must not regress to opencode-specific attachment wording."""
-
-    for name in DOCS:
-        lowered = _doc_text(name).lower()
-        forbidden = [term for term in FORBIDDEN_ATTACHMENT_TERMS if term in lowered]
-        assert forbidden == [], f"{name} contains forbidden attachment wording: {forbidden}"
+@pytest.mark.parametrize("args", [("status",), ("status", "--clients"), ("doctor",)])
+def test_passive_examples_never_create_state(tmp_path: Path, args: tuple[str, ...]) -> None:
+    result = _cli(tmp_path, *args, "--json")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["shared_runtime"]["state"] == "absent"
+    assert payload["observation"] == "not_probed"
+    assert payload["probe_performed"] is False
+    assert not (tmp_path / ".tela").exists()
 
 
-def test_docs_parity_lists_required_operator_behaviors() -> None:
-    """Docs must carry the workflow promises covered by ADR-008 tests."""
+def test_profiles_example_is_passive_and_uses_explicit_profiles(tmp_path: Path) -> None:
+    result = _cli(tmp_path, "profiles", "--config", str(ROOT / "tela.yaml.example"), "--json")
+    assert result.returncode == 0, result.stderr
+    assert set(json.loads(result.stdout)) == {"personal", "work"}
+    assert not (tmp_path / ".tela").exists()
 
-    combined = "\n".join(_doc_text(name).lower() for name in DOCS)
-    required_phrases = {
-        "lockfile presence does not imply readiness": "lockfile readiness boundary",
-        "does not cold-start": "status probe is non-mutating",
-        "without --recover": "doctor passive mode is non-mutating",
-        "host_transport_closed": "host EOF diagnostic event",
-        "recovery budgets are per event": "per-event recovery budget",
-    }
-    missing = [label for phrase, label in required_phrases.items() if phrase not in combined]
-    assert missing == []
+
+def test_recovery_is_local_only(tmp_path: Path) -> None:
+    result = _cli(tmp_path, "doctor", "--recover", "--server", "https://mcp.example.com")
+    assert result.returncode == 1
+    assert "LOCAL_ONLY:" in result.stderr
+    assert not (tmp_path / ".tela").exists()

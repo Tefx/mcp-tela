@@ -27,9 +27,7 @@ class ConfigContractError(Exception):
 
 
 AUTHZ_DENY: str = "AUTHZ_DENY"
-PROFILE_NOT_FOUND: str = "PROFILE_NOT_FOUND"
-TOKEN_INVALID: str = "TOKEN_INVALID"
-TOKEN_EXPIRED: str = "TOKEN_EXPIRED"
+PROFILE_NOT_FOUND: Literal["PROFILE_NOT_FOUND"] = "PROFILE_NOT_FOUND"
 TOOL_CONFLICT: str = "TOOL_CONFLICT"
 TOOL_UNCLASSIFIED: str = "TOOL_UNCLASSIFIED"
 CONFIG_PARSE_ERROR: str = "CONFIG_PARSE_ERROR"
@@ -63,18 +61,6 @@ DOWNSTREAM_CONNECT_FAILED: Literal["DOWNSTREAM_CONNECT_FAILED"] = (
 # Retained for gateway-owned downstream protocol failures. A valid
 # CallToolResult(isError=true) must never be converted to this code.
 DOWNSTREAM_ERROR: Literal["DOWNSTREAM_ERROR"] = "DOWNSTREAM_ERROR"
-NESTED_TELA_PREFIX_REQUIRED: Literal["NESTED_TELA_PREFIX_REQUIRED"] = (
-    "NESTED_TELA_PREFIX_REQUIRED"
-)
-
-
-
-# --------------------------------------------------------------------
-# Shared prefix / classification helpers
-# Canonical home: core/errors.py
-# Used by shell/core consumers to check error-code classification without
-# duplicating string-literal prefix patterns.
-# --------------------------------------------------------------------
 
 
 # --------------------------------------------------------------------
@@ -86,6 +72,7 @@ NESTED_TELA_PREFIX_REQUIRED: Literal["NESTED_TELA_PREFIX_REQUIRED"] = (
 ErrorPrefix = Literal[
     "AUTH_INVALID_TOKEN",
     "CONNECTION_NOT_FOUND",
+    "PROFILE_NOT_FOUND",
     "GATEWAY_NOT_STARTED",
     "ADMISSION_REJECTED_WARMING",
 ]
@@ -95,6 +82,7 @@ ErrorPrefix = Literal[
 ERROR_TO_HTTP_STATUS: dict[ErrorPrefix, int] = {
     AUTH_INVALID_TOKEN: 401,
     CONNECTION_NOT_FOUND: 404,
+    PROFILE_NOT_FOUND: 404,
     GATEWAY_NOT_STARTED: 503,
     ADMISSION_REJECTED_WARMING: 503,
 }
@@ -154,10 +142,10 @@ def is_admission_rejected_warming_error(error: str) -> bool:
 def error_to_http_status(error: str) -> int:
     """Return HTTP status code for an error message using shared classification.
 
-    Preserves the same HTTP status outcomes as the previous ad-hoc mapping
-    in shell/gateway._as_error_response:
+    Shared outcomes for gateway error responses:
         - AUTH_INVALID_TOKEN → 401
         - CONNECTION_NOT_FOUND → 404
+        - PROFILE_NOT_FOUND → 404
         - GATEWAY_NOT_STARTED → 503
         - ADMISSION_REJECTED_WARMING → 503
         - <unclassified> → 400 (default)
@@ -175,11 +163,12 @@ def error_to_http_status(error: str) -> int:
         400
     """
     # Use classification helpers for data-driven mapping
-    # Order matches original gateway._as_error_response for exact equivalence
     if is_auth_error(error):
         return ERROR_TO_HTTP_STATUS[AUTH_INVALID_TOKEN]
     if is_connection_not_found_error(error):
         return ERROR_TO_HTTP_STATUS[CONNECTION_NOT_FOUND]
+    if error.startswith(f"{PROFILE_NOT_FOUND}:"):
+        return ERROR_TO_HTTP_STATUS[PROFILE_NOT_FOUND]
     if is_gateway_not_started_error(error):
         return ERROR_TO_HTTP_STATUS[GATEWAY_NOT_STARTED]
     if is_admission_rejected_warming_error(error):

@@ -1,298 +1,38 @@
-# tela
+# Tela
 
-tela is an MCP aggregation gateway. It connects multiple downstream MCP servers
-and exposes them as one upstream MCP endpoint with profile-based tool filtering,
-policy enforcement, and audit logging.
+Tela 0.3.0 is an MCP capability gateway. It combines real downstream MCP tools behind one endpoint and uses explicit grants and profiles to control what each session can see and call. Clients decide what to discover or declare to a model; Tela does not manage model context or budgets.
 
-## What tela does
+## Get started
 
-- Aggregates multiple MCP servers behind one endpoint
-- Applies family-based posture ceilings and per-tool overrides
-- Supports open mode or token-based authentication
-- Emits structured audit logs at `L1`, `L2`, or `L3`
-- Auto-discovers and auto-starts a shared gateway (`tela connect`)
-- Supports Streamable HTTP (default) and legacy SSE transports
-- Ships with a built-in profile catalog for common access patterns
+1. Install the pinned gateway, for example `uv tool install 'mcp-tela==0.3.0'` when that release is available.
+2. Copy [`tela.yaml.example`](tela.yaml.example) to `tela.yaml` and adapt the downstream command and profiles. Start with `tela profiles --config tela.yaml --json` to validate and inspect the file without starting anything.
+3. Provision a private grant file and a matching private data Bearer file as described in [Usage](docs/USAGE.md#provision-grants-and-credentials). The gateway does not issue credentials.
+4. Start a loopback gateway and configure the client's stdio command:
 
-## Canonical contract note
+   ```sh
+   tela serve --config tela.yaml --grant-file /private/tela/grants.json
+   tela connect --config tela.yaml --credential-file /private/tela/data.bearer
+   ```
 
-Tela is independently maintained. This repository owns the CapabilityToken,
-profile-list, `_meta`, and error contracts. Schemas live in `contracts/`;
-`docs/INTERFACES.md` defines admission and forwarding semantics.
+   `serve` stays running; run `connect` as the MCP client's subprocess, not as an interactive shell. For local cold start, add `--allow-local-launch --grant-file /private/tela/grants.json` to `connect`. For a remote gateway, use `connect --server https://mcp.example.com --credential-file /private/tela/remote.bearer`; it never discovers or launches locally. Standard clients can also connect directly to the authenticated Streamable HTTP `/mcp` endpoint.
 
-- shared token binding identity is `profile_id`
-- legacy token alias fields are not canonical shared vocabulary
-- shared/profile-binding docs use `profile_id` only
-- `_meta.trace_id` and related canonical `_meta` fields are audit carriers;
-  tela records them and strips `_meta` before forwarding downstream
+## Public surfaces
 
-## Quick start
+- `tools/list` and `tools/call` operate on authorized downstream tools only. `initialize` is independent of inventory size. Provider instructions, if allowed by the grant and current profile, are untrusted documents accessed via `resources/list` and `resources/read`.
+- `status`, `status --clients`, `doctor` and `profiles --config` are passive by default. Use `status --probe`, `profiles --projection`, `connections`, or `audit` with a separate operator credential for online observations. `doctor --recover` and `stop` are local-only operations. See [Usage](docs/USAGE.md) for exact invocations.
+- `/health` reports `{ok, pid, version}`; `--version` and `-v` report the same version. Health and a discovery record are not MCP admission. `/status` and `/operator/*` are operator-only. Projection sizes are serialized UTF-8 bytes, not tokens.
+- Session recovery does not mean replay. Neither a lost response nor HTTP 404 proves non-execution. Configure downstream HTTP URLs at their canonical final endpoints; Tela rejects POST redirects. Audit separates authorization, dispatch evidence and returned business/protocol outcomes.
 
-```bash
-pip install -e .
-cp tela.yaml.example tela.yaml
-```
+## Upgrading and Pi
 
-Wire your MCP host to launch tela:
+0.3.0 is a hard cut from 0.2.0: pin versions and isolate old state, credentials and configuration. There is no automatic migration or compatibility mode. Set `version: "0.3.0"` and use explicit profiles and grants. The session idle setting is `reaper.native_idle_ttl_seconds` (default `0`, disabled); `bridge_idle_ttl_seconds` is rejected. See the [retirement ledger](docs/CONFIRMED-SURFACE-CONTRACT.md#retirement-ledger).
 
-```json
-{
-  "mcpServers": {
-    "tela": {
-      "command": "tela",
-      "args": ["connect", "--config", "tela.yaml"]
-    }
-  }
-}
-```
+The separately delivered `clients/pi/` integration targets Pi **1.10.0** over stdio (`tela connect`), not direct Pi HTTP. It is not included in the Python wheel. See [Pi client usage and scope](docs/USAGE.md#pi-1100-stdio) before treating the independent extension as installed.
 
-That's it. `tela connect` auto-starts a shared gateway on a random port and
-bridges stdio to it. Multiple clients share one gateway — downstream servers
-are only spawned once.
+## Reference
 
-## Two commands
+- [Usage](docs/USAGE.md) · [Interfaces](docs/INTERFACES.md) · [Design](docs/DESIGN.md)
+- [Confirmed surfaces and baseline regression matrix](docs/CONFIRMED-SURFACE-CONTRACT.md)
+- [Tela 0.3.0 target contract](docs/TELA-0.3-CONTRACT.md) · [Local and CI verification](docs/CI-REPO-LOCAL-SHARED-SURFACE-GATES.md)
 
-| Command | Role | When to use |
-|---------|------|-------------|
-| `tela connect` | Client entry point (stdio bridge) | MCP host config, local development |
-| `tela serve` | Server entry point (HTTP gateway) | LAN deployment, manual server management |
-
-### `tela connect` (most common)
-
-```bash
-tela connect --config tela.yaml
-```
-
-What it does:
-1. Checks if a shared gateway is already running (via `~/.tela/gateway.lock`)
-2. If not, auto-starts one in the background
-3. Bridges stdio ↔ HTTP so your MCP host sees a normal stdio server
-
-Readiness boundary:
-- the lockfile is discovery-only, not readiness truth
-- gateway runtime lifecycle plus `GET /status` is the sole readiness authority
-- `tela connect` must not create or own readiness state, cached readiness truth, or local lifecycle labels
-- readiness waiting must consult `GET /status` with bounded polling (not fixed sleep delays)
-- retry is allowed only when the gateway emits a transient non-ready contract signal
-- `ready` and `degraded` are admission-eligible bridge states; degraded mode uses the partial registry and surfaces `degraded_reason`
-- persistent `warming` or another non-admission state must end in a clean bounded exit
-- discovery-before-readiness: lockfile may exist before downstream convergence completes
-
-### `tela serve` (explicit server)
-
-```bash
-tela serve --config tela.yaml --port 8080                    # fixed port
-tela serve --config tela.yaml --host 0.0.0.0 --port 8080     # LAN deployment
-```
-
-Use `tela serve` when you need explicit control over host/port, or for shared
-LAN deployments.
-
-## Architecture
-
-```text
-Claude Code A ──stdio──→ tela connect ──┐
-Claude Code B ──stdio──→ tela connect ──┤── HTTP ──→ tela serve (shared)
-OpenCode C   ──stdio──→ tela connect ──┘              ├──stdio──→ fs (1 copy)
-                                                        ├──stdio──→ git (1 copy)
-                                                        └──stdio──→ larva (1 copy)
-```
-
-Multiple clients share one gateway. Downstream servers are spawned once, not
-per-client. The gateway auto-starts on first `tela connect` and auto-shuts down
-when all connections close (5-minute idle timeout).
-
-## Configuration at a glance
-
-tela reads a single YAML config file. The top-level sections are:
-
-- `servers`: downstream MCP servers to connect to
-- `profiles`: access control rules for clients
-- `auth`: `open` or `token` mode
-- `audit`: log verbosity and output path
-
-Downstream server entries may also use `tool_prefix` for namespacing (for example `prod_`, `work_`, or `host_`), `exclude_tools` for raw-name filtering, and explicit `nested_gateway: true` when the downstream server is another Tela gateway.
-
-Minimal example:
-
-```yaml
-servers:
-  fs:
-    command: "mcp-filesystem"
-    args: ["--root", "/workspace"]
-    family: "filesystem"
-
-profiles:
-  developer:
-    capabilities:
-      filesystem: "read_write"
-    default: true
-
-auth:
-  mode: "open"
-
-audit:
-  level: "L2"
-  output: "~/.tela/audit.jsonl"
-```
-
-See `tela.yaml.example` for the full commented reference.
-
-## Connecting MCP clients
-
-### stdio (via `tela connect`)
-
-```json
-{
-  "mcpServers": {
-    "tela": {
-      "command": "tela",
-      "args": ["connect", "--config", "tela.yaml"]
-    }
-  }
-}
-```
-
-### HTTP (direct to `tela serve`)
-
-```json
-{
-  "mcpServers": {
-    "tela": {
-      "type": "http",
-      "url": "http://localhost:8080/mcp"
-    }
-  }
-}
-```
-
-## Built-in Surfaces
-
-### MCP Tools
-
-- `tela_list_providers` — returns configured servers and their runtime status
-- `tela_list_profiles` — returns configured profiles with `profile_id`, `capabilities`, and `default` flags
-
-### Operator Surfaces
-
-The following are operator-only CLI surfaces:
-
-- `tela status` — uptime, server count, connection count
-- `tela status --probe` — observation-only endpoint probe
-- `tela status --clients` — read-only attachment registry view
-- `tela profiles` — configured profile listing
-- `tela connections` — active upstream connections
-- `tela audit` — query audit log
-- `tela doctor` — observation-only diagnostic
-- `tela doctor --recover` — explicit operator recovery
-- `tela stop` — local process control via lockfile discovery and SIGTERM
-
-The following are operator-only HTTP surfaces:
-
-- `GET /status` — runtime status endpoint
-- `GET /operator/probe` — observation-only current-endpoint snapshot
-- `GET /operator/clients` — read-only attachment registry view
-- `GET /operator/audit` — paginated audit endpoint
-- `GET /operator/authorization/explain` — diagnostic authorization explanation
-
-**Note:** These are not MCP built-in tools. Do not call via `tools/call`.
-
-## Features
-
-- **Tool metadata passthrough**: Preserves `annotations`, `title`, and `outputSchema` from downstream servers
-- **Tool namespacing and filtering**: `tool_prefix` namespaces downstream tools; `exclude_tools` removes raw downstream tool names before exposure
-- **Nested Tela gateways**: explicit `nested_gateway: true` marks a downstream Tela gateway, requires a non-empty prefix such as `host_`, and hides child Tela built-ins while preserving the parent built-ins; omitted `nested_gateway` with a valid prefix preserves prefixed child built-ins unless raw-name `exclude_tools` is configured
-- **Instructions merging**: Configurable per-server instructions (`passthrough`, `suppress`, or `override`)
-- **Notification forwarding**: Forwards `notifications/tools/list_changed` from downstream to upstream clients
-
-## CLI
-
-Common CLI shape (abbreviated). See `docs/INTERFACES.md` for authoritative
-surface semantics and option contracts.
-
-```text
-tela connect [--config path] [--default-profile name] [--server host:port] [--token tok]
-tela serve   [--config path] [--port N] [--host addr] [--default-profile name] [--idle-timeout sec] [--token tok]
-tela status  [--json] [--probe] [--clients]
-tela profiles [--config path] [--json]
-tela connections [--json]
-tela audit   [--json] [--since ISO-8601] [--limit N]
-tela doctor  [--json] [--recover]
-tela stop
-```
-
-## Core FAQ
-
-### Why two commands?
-
-`tela connect` and `tela serve` separate concerns:
-- `tela connect` is the client bridge — it auto-discovers or auto-starts a shared gateway
-- `tela serve` is the actual gateway — it runs downstream servers and handles HTTP
-
-Multiple `tela connect` instances share one `tela serve`, avoiding duplicate
-downstream processes and centralized configuration.
-
-### Can multiple agents share one gateway?
-
-Yes. That's the default behavior. Each `tela connect` bridges to the same shared
-`tela serve` instance.
-
-### How does auto-shutdown work?
-
-When all clients disconnect, the server waits 5 minutes (configurable via
-`--idle-timeout`) then shuts down. This applies to both auto-started and
-manually started servers. Use `--idle-timeout 0` to keep a server running
-indefinitely.
-
-### How is the gateway protected?
-
-Every `tela serve` instance auto-generates a bearer token and stores it in the
-lockfile (`~/.tela/gateway.lock`). When started manually, the token is also
-printed to stderr. When auto-started by `tela connect`, stderr is not visible —
-the token is only available in the lockfile. All HTTP endpoints require this
-token. `tela connect` reads it automatically from the lockfile. Remote clients
-pass it via `--token` or `TELA_BEARER_TOKEN`. Use `--token` on `tela serve` to
-set a fixed token for automation/CI. This is independent of config `auth.mode`
-(which controls MCP-level profile binding).
-
-### What about LAN deployment?
-
-```bash
-tela serve --host 0.0.0.0 --port 8080
-# prints: tela: bearer token: tela_tok_a1b2c3d4...
-```
-
-Copy the printed token and give it to remote clients:
-
-```bash
-tela connect --server 192.168.1.10:8080 --token "tela_tok_a1b2c3d4..."
-# or
-TELA_BEARER_TOKEN="tela_tok_a1b2c3d4..." tela connect --server 192.168.1.10:8080
-```
-
-## Testing
-
-```bash
-uv run pytest -q
-uv run pytest --doctest-modules src/tela/
-uv run invar guard --all
-uv sync --frozen --group dev
-uv run python scripts/ci/mcp_tela_shared_surface_gate.py expected-red
-uv run python scripts/ci/mcp_tela_shared_surface_gate.py green
-```
-
-See `docs/CI-REPO-LOCAL-SHARED-SURFACE-GATES.md` for the exact branch-protection
-job names and the Tela-owned repo-local gate scope.
-
-## Documentation
-
-- `README.md`: project overview and quickstart
-- `docs/USAGE.md`: operator guide and deployment patterns
-- `docs/ARCHITECTURE-REFACTOR-ASSESSMENT.md`: completed refactor record, architecture simplification results
-- `tela.yaml.example`: commented configuration template
-- `docs/INTERFACES.md`: CLI and config contract surface
-- `docs/DESIGN.md`: architecture and implementation detail
-
-## License
-
-MIT
+MIT — see [LICENSE](LICENSE).

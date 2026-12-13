@@ -23,6 +23,8 @@ from tela.core.models import LockfileData
 from tela.shell import lockfile
 from tela.shell.adr008_registry_events import (
     attachment_registry_path,
+    read_attachment_registry,
+    read_runtime_events,
     write_attachment_registry,
 )
 
@@ -80,7 +82,6 @@ def test_passive_cli_is_read_only(home, monkeypatch, capsys, command, seeded, ma
             AttachmentRegistry(attachments=[_attachment()])
         ).is_ok
         # Make a would-be chmod observable as well as writes or creation.
-        lockfile.LOCKFILE_PATH.parent.chmod(0o750)
         attachment_registry_path().chmod(0o640)
     before = _tree(home)
 
@@ -149,6 +150,47 @@ def test_passive_cli_is_read_only(home, monkeypatch, capsys, command, seeded, ma
         assert f"state: {expected_runtime}" in output
         if "--clients" in command:
             assert ("stale_candidate" if seeded else "empty") in output
+
+
+def test_passive_cli_does_not_repair_or_trust_public_discovery(home, capsys):
+    _publish()
+    lockfile.LOCKFILE_PATH.parent.chmod(0o750)
+    before = _tree(home)
+    for command in (["status"], ["status", "--clients"], ["doctor"]):
+        assert main([*command, "--json"]) == 0
+        runtime = json.loads(capsys.readouterr().out)["shared_runtime"]
+        assert runtime["lockfile"] == "unavailable"
+        assert runtime["pid"] is runtime["endpoint"] is None
+        assert _tree(home) == before
+
+
+def test_legacy_diagnostics_are_not_current_history(home, capsys):
+    state = home / ".tela"
+    state.mkdir(mode=0o700)
+    # 0.2.0 persisted bare model dumps, including these still-valid enum values.
+    attachment = _attachment().model_dump(mode="json")
+    (state / "client-attachments.json").write_text(
+        json.dumps({"attachments": [attachment]})
+    )
+    event = {
+        "kind": "provider_tools_list_completed",
+        "client_id": "provider:legacy",
+        "client_kind": "downstream_provider",
+        "timestamp": "2026-04-25T12:01:00Z",
+        "details": {"provider_name": "legacy", "phase": "tools_list", "tool_count": 1},
+    }
+    (state / "runtime-events.jsonl").write_text(json.dumps(event) + "\n")
+    before = _tree(home)
+    assert main(["status", "--clients", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert not status["client_attachments"]
+    assert main(["doctor", "--json"]) == 0
+    doctor = json.loads(capsys.readouterr().out)
+    assert not doctor["client_attachments"]["count"]
+    assert doctor["runtime_events"]["last_provider_startup_event"] is None
+    assert not read_attachment_registry().value.attachments
+    assert not read_runtime_events().value.events
+    assert _tree(home) == before
 
 
 def test_status_probe_and_clients_are_mutually_exclusive(capsys):

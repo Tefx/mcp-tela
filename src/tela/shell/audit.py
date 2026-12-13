@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -30,7 +30,6 @@ from tela.core.models import (
     ConnectionContext,
     EnforcementResult,
     EnforcementVerdict,
-    MetaField,
 )
 from tela.shell.result import Result
 
@@ -41,8 +40,6 @@ _ERROR_CODES = frozenset(
     {
         errors.AUTHZ_DENY,
         errors.AUTH_INVALID_TOKEN,
-        errors.TOKEN_INVALID,
-        errors.TOKEN_EXPIRED,
         errors.PROFILE_NOT_FOUND,
         errors.TOOL_CONFLICT,
         errors.TOOL_UNCLASSIFIED,
@@ -143,7 +140,6 @@ def build_audit_entry(
     arguments: Mapping[str, object] | None = None,
     request_content: Mapping[str, object] | None = None,
     response_content: Mapping[str, object] | None = None,
-    meta: MetaField | None = None,
     *,
     call: AuditCall | None = None,
     attempt: AuditAttempt | None = None,
@@ -158,7 +154,6 @@ def build_audit_entry(
     identities. Use the original M2 binding to supply these and ``raw_name``.
     Unavailable attempt facts remain unobserved, not implied by ALLOW.
     """
-    del meta  # Legacy callers supplied arguments._meta; it is never correlation.
     if attempt is not None and (call is None or attempt.number < 1):
         return Result(
             error="AUDIT_ENTRY_ERROR: attempt requires its original call and positive number"
@@ -333,7 +328,6 @@ async def audit_write(entry: AuditEntry) -> Result[None, str]:
         # Legacy in-process facts have no trusted proof of payload provenance.
         entry = entry.model_copy(
             update={
-                "meta": None,
                 "request_content": None,
                 "response_content": None,
                 "param_hash": None,
@@ -372,22 +366,27 @@ async def audit_close() -> Result[None, str]:
     return Result(value=None)
 
 
+def _matching(entries: Iterable[AuditEntry], since: str | None) -> Iterable[AuditEntry]:
+    if since is None:
+        return entries
+    threshold = datetime.fromisoformat(since)
+    if threshold.tzinfo is None:
+        raise ValueError("expected timezone")
+    return (
+        entry
+        for entry in entries
+        if datetime.fromisoformat(entry.timestamp) >= threshold
+    )
+
+
 async def audit_query(
-    since: str | None = None, limit: int = 100
+    since: str | None = None, limit: int | None = None
 ) -> Result[list[AuditEntry], str]:
     """Return up to one page of the most recent facts matching an optional time."""
     if since is None:
         return get_recent_audit_entries(limit)
     try:
-        threshold = datetime.fromisoformat(since.replace("Z", "+00:00"))
-        if threshold.tzinfo is None:
-            raise ValueError("expected timezone")
-        matching = (
-            entry
-            for entry in reversed(_audit_entries)
-            if datetime.fromisoformat(entry.timestamp.replace("Z", "+00:00"))
-            >= threshold
-        )
+        matching = _matching(reversed(_audit_entries), since)
         entries = list(islice(matching, _normalize_audit_page_limit(limit)))
     except (ValueError, TypeError):
         return Result(error="AUDIT_QUERY_ERROR: invalid timestamp")
@@ -395,20 +394,26 @@ async def audit_query(
 
 
 async def audit_query_paginated(
-    cursor: str | None = None, limit: int | None = None
+    cursor: str | None = None, limit: int | None = None, *, since: str | None = None
 ) -> Result[AuditPage, str]:
-    """Page through a stable retained history, oldest entry first."""
+    """Offsets count matching entries in append order; repeat since on each page."""
     try:
         offset = _decode_audit_cursor(cursor)
     except ValueError:
         return Result(error="AUDIT_QUERY_ERROR: invalid cursor")
     start = min(offset, len(_audit_entries))
-    end = min(start + _normalize_audit_page_limit(limit), len(_audit_entries))
-    has_more = end < len(_audit_entries)
+    size = _normalize_audit_page_limit(limit)
+    try:
+        entries = list(
+            islice(_matching(_audit_entries, since), start, start + size + 1)
+        )
+    except (ValueError, TypeError):
+        return Result(error="AUDIT_QUERY_ERROR: invalid timestamp")
+    has_more = len(entries) > size
     return Result(
         value=AuditPage(
-            entries=list(islice(_audit_entries, start, end)),
-            next_cursor=f"offset:{end}" if has_more else None,
+            entries=entries[:size],
+            next_cursor=f"offset:{start + size}" if has_more else None,
             has_more=has_more,
         )
     )

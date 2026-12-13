@@ -9,6 +9,7 @@ import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from importlib.util import find_spec
 from typing import Literal, TypeVar
 from uuid import uuid4
 
@@ -28,6 +29,46 @@ from tela.shell.startup_coordinator import resolve_stable_runtime_cwd
 
 
 _Response = TypeVar("_Response", bound=BaseModel)
+
+
+@contextmanager
+def transport_log_boundary() -> Iterator[None]:
+    """Reject raw SDK validation, URL and wire diagnostics before formatting.
+
+    Parent logger filters don't see propagated child records. Filter the
+    application's output handlers instead, leaving Tela operational logs intact.
+    """
+    packages = ("mcp", "httpx", "httpcore")
+    sources = tuple(logging.Filter(name) for name in packages)
+    # SDK session validation also logs directly to root. Match directories
+    # including the separator so sibling packages keep their own diagnostics.
+    directories = tuple(
+        os.path.join(path, "")
+        for name in packages
+        if (spec := find_spec(name)) is not None
+        for path in spec.submodule_search_locations or ()
+    )
+
+    def safe(record: logging.LogRecord) -> bool:
+        return not record.pathname.startswith(directories) and not any(
+            source.filter(record) for source in sources
+        )
+
+    root = logging.getLogger()
+    fallback = logging.StreamHandler() if not root.handlers else None
+    if fallback is not None:
+        root.addHandler(fallback)
+    handlers = tuple(root.handlers)
+    for handler in handlers:
+        handler.addFilter(safe)
+    try:
+        yield
+    finally:
+        for handler in handlers:
+            handler.removeFilter(safe)
+        if fallback is not None:
+            root.removeHandler(fallback)
+            fallback.close()
 
 
 @dataclass
@@ -230,7 +271,8 @@ class _ClientHandle:
         self._attempts: dict[types.RequestId, _Attempt] = {}
         self.target_revision = uuid4().hex
         self.instructions: str | None = None
-        self.inventory: list[dict] = []
+        # None means unpublished or invalidated, not a confirmed empty inventory.
+        self.inventory: list[dict] | None = None
         self.request_revision = 0
         self.lost = False
         self._on_event = on_event
@@ -322,6 +364,7 @@ class _ClientHandle:
             message.root, types.ToolListChangedNotification
         ):
             self.request_revision += 1
+            self.inventory = None
             self._on_event(self)
 
     async def _run(self, config: ServerConfig) -> None:

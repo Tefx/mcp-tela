@@ -2,6 +2,7 @@
 
 import os
 import signal
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ def discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LockfileData:
         config_path="/tmp/tela.yaml",
         version=__version__,
     )
-    path.write_text(data.model_dump_json())
+    assert lockfile.write_lockfile(data).is_ok
     return data
 
 
@@ -53,6 +54,31 @@ def test_changed_owner_cannot_be_signalled(discovery, monkeypatch) -> None:
     )
     assert result.error and result.error.startswith("STOP_OWNER_MISMATCH:")
     assert lockfile.LOCKFILE_PATH.read_text() == replacement.model_dump_json()
+
+
+@pytest.mark.parametrize("owner", [str(os.getuid() + 1), "", "unknown"])
+def test_stop_requires_same_uid_even_with_matching_health(
+    discovery, monkeypatch, owner
+):
+    run, kill = subprocess.run, os.kill
+
+    def ps(argv, **kwargs):
+        if argv[-1] == "uid=":
+            return subprocess.CompletedProcess(argv, 0, stdout=owner)
+        return run(argv, **kwargs)
+
+    def observe(pid, sig):
+        if sig != 0:
+            pytest.fail("attempted to signal an unverified owner")
+        kill(pid, sig)
+
+    monkeypatch.setattr(subprocess, "run", ps)
+    monkeypatch.setattr(os, "kill", observe)
+    result = stop_cmd.terminate_owned_gateway(
+        discovery, HealthResponse(pid=discovery.pid, version=__version__)
+    )
+    assert result.error.startswith("STOP_OWNER_MISMATCH:")
+    assert lockfile.read_lockfile().value == discovery
 
 
 def test_stop_timeout_leaves_discovery_untouched(discovery, monkeypatch) -> None:

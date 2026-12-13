@@ -1,123 +1,74 @@
-"""Run Tela's contract gates using only this repository.
-
-Schemas live in contracts/; docs/INTERFACES.md and
-docs/CONFIRMED-SURFACE-CONTRACT.md define runtime and surface semantics.
-"""
+"""Run the Tela 0.3 shared-surface gates from this checkout."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[2]
+SCHEMA = ROOT / "contracts/mcp_admission_transient_503.schema.json"
+SCHEMA_TEST = "tests/shell/test_surface_contract.py::test_warming_response_matches_schema"
+DRIFT = "INCOMPATIBLE_WARMING_CODE"
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-PYTEST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("contract-schemas", ("tests/test_contract_schemas.py",)),
-    (
-        "shared-surface-runtime",
-        (
-            "tests/core/test_hard_cut_vocab.py",
-            "tests/shell/test_hard_cut_shared_surfaces.py",
-            "tests/shell/test_shared_surface_runtime_hard_cut.py",
-        ),
-    ),
-    (
-        "shared-surface-contract",
-        (
-            "tests/shell/test_surface_contract.py",
-            "tests/shell/test_builtin_tools.py",
-            "tests/shell/test_upstream.py",
-            "tests/shell/test_gateway.py",
-        ),
-    ),
-)
-EXPECTED_RED_TEST = (
-    "tests/shell/test_surface_contract.py::"
-    "TestNoCurrentBuiltinTelaTools::"
-    "test_primary_docs_do_not_teach_legacy_profile_surface_or_alias_fields"
-)
-EXPECTED_RED_SENTINEL = (
-    "\n\n<!-- repo-local-expected-red-sentinel -->\n"
-    "Do not teach shared forbidden vocabulary such as `profile_name`.\n"
-)
+def _run(*args: str, schema: Path | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = env["MYPYPATH"] = str(ROOT / "src")
+    env.pop("PYTHONOPTIMIZE", None)
+    env.pop("TELA_CI_WARMING_SCHEMA", None)
+    if schema is not None:
+        env["TELA_CI_WARMING_SCHEMA"] = str(schema)
+    command = [sys.executable, *args]
+    print(f"$ {' '.join(command)}", flush=True)
+    result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+    print(result.stdout, end="", flush=True)
+    print(result.stderr, end="", file=sys.stderr, flush=True)
+    return result
 
 
-def _run(command: list[str], *, expect_success: bool) -> subprocess.CompletedProcess[str]:
-    completed = subprocess.run(
-        command,
-        cwd=PROJECT_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-        env=os.environ.copy(),
-    )
-    sys.stdout.write(f"$ {' '.join(command)}\n")
-    if completed.stdout:
-        sys.stdout.write(completed.stdout)
-        if not completed.stdout.endswith("\n"):
-            sys.stdout.write("\n")
-    if completed.stderr:
-        sys.stderr.write(completed.stderr)
-        if not completed.stderr.endswith("\n"):
-            sys.stderr.write("\n")
-
-    if expect_success and completed.returncode != 0:
-        raise SystemExit(completed.returncode)
-    if not expect_success:
-        if completed.returncode == 0:
-            raise SystemExit("Expected seeded drift to fail, but pytest exited successfully.")
-        if completed.returncode != 1:
-            raise SystemExit(completed.returncode)
-    return completed
+def _require(result: subprocess.CompletedProcess[str]) -> None:
+    if result.returncode:
+        raise SystemExit(result.returncode if result.returncode > 0 else 1)
 
 
 def run_green() -> None:
-    """Run Tela-owned contract and runtime checks from this checkout."""
-
-    for group_name, test_targets in PYTEST_GROUPS:
-        print(f"\n== Running group: {group_name} ==")
-        _run([sys.executable, "-m", "pytest", "-q", *test_targets], expect_success=True)
+    _require(_run("-m", "ruff", "check", "src", "tests", "scripts/ci/mcp_tela_shared_surface_gate.py"))
+    _require(_run("-m", "mypy", "src"))
+    _require(_run("-m", "pytest", "-q", "tests/core/test_core_purity.py"))
+    suite = ("-m", "pytest", "-q", "tests")
+    _require(_run(*suite))
+    _require(_run("-O", *suite))
 
 
 def run_expected_red() -> None:
-    """Seed one forbidden-vocabulary drift and prove the gate fails."""
-
-    readme_path = PROJECT_ROOT / "README.md"
-    original = readme_path.read_text(encoding="utf-8")
-    readme_path.write_text(original + EXPECTED_RED_SENTINEL, encoding="utf-8")
-    try:
-        completed = _run(
-            [sys.executable, "-m", "pytest", "-q", EXPECTED_RED_TEST],
-            expect_success=False,
-        )
-        combined_output = f"{completed.stdout}\n{completed.stderr}"
-        if "retired alias field" not in combined_output and "profile_name" not in combined_output:
-            raise SystemExit(
-                "Expected-red failure did not mention the seeded forbidden vocabulary drift."
-            )
-    finally:
-        readme_path.write_text(original, encoding="utf-8")
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run mcp-tela repo-local shared-surface CI gates.")
-    parser.add_argument(
-        "mode",
-        choices=("expected-red", "green"),
-        help="Whether to run the seeded-drift proof or the green gate.",
-    )
-    return parser
+    """Require a real producer/schema mismatch, without writing to the checkout."""
+    test = ("-m", "pytest", "-q", SCHEMA_TEST)
+    _require(_run(*test))
+    payload = json.loads(SCHEMA.read_bytes())
+    payload["properties"]["code"]["const"] = DRIFT
+    with TemporaryDirectory(prefix="tela-expected-red-") as directory:
+        candidate = Path(directory) / SCHEMA.name
+        candidate.write_text(json.dumps(payload), encoding="utf-8")
+        failure = _run(*test, schema=candidate)
+        diagnostic = f"Runtime warming response violates schema at ['code']: '{DRIFT}' was expected"
+        if failure.returncode != 1 or diagnostic not in failure.stdout:
+            raise SystemExit("Expected pytest exit 1 for the seeded runtime/schema mismatch.")
+    print("Expected-red observed: pytest exit 1 at schema field 'code'; temporary schema removed.")
+    _require(_run(*test))
 
 
 def main() -> int:
-    args = build_parser().parse_args()
-    if args.mode == "expected-red":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("expected-red", "green"))
+    if parser.parse_args().mode == "expected-red":
         run_expected_red()
-        return 0
-    run_green()
+    else:
+        run_green()
     return 0
 
 

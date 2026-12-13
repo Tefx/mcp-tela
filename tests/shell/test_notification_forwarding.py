@@ -291,6 +291,102 @@ def test_notification_definition_only_loss_and_reconnect_enumerate_once(
     asyncio.run(run())
 
 
+def test_notification_fences_only_invalidated_inventory_until_latest_commit(
+    endpoints, authority
+):
+    servers, _, _ = endpoints
+    current = config()
+    current.servers["peer"] = ServerConfig(
+        name="peer", command="peer", family="fs", default_posture=Posture.READ_ONLY
+    )
+    started, finish = asyncio.Event(), asyncio.Event()
+    stale, latest = asyncio.Event(), asyncio.Event()
+    release_stale, release_latest = asyncio.Event(), asyncio.Event()
+    calls, sessions = [], {}
+
+    def provider(name):
+        def create(number, stream):
+            server = Server(name, instructions=name)
+            revision = 0
+
+            @server.list_tools()
+            async def tools():
+                nonlocal revision
+                sessions[name] = server.request_context.session
+                revision += 1
+                title = str(revision)
+                if revision == 2:
+                    stale.set()
+                    await release_stale.wait()
+                elif revision == 3:
+                    latest.set()
+                    await release_latest.wait()
+                return [types.Tool(name=name, inputSchema={}, title=title)]
+
+            @server.call_tool()
+            async def call(name, arguments):
+                calls.append(name)
+                if arguments.get("hold"):
+                    started.set()
+                    await finish.wait()
+                return [types.TextContent(type="text", text=name)]
+
+            return server
+
+        return create
+
+    servers.update(local=provider("local"), peer=provider("peer"))
+
+    async def run():
+        try:
+            assert (await on_config_changed(current)).is_ok
+            reader = authority[0]("reader")
+            old = runtime.get_authorized_view("dev").tools["local"]
+            async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+                active = tasks.create_task(
+                    pool.call_tool("local", "local", {"hold": True})
+                )
+                await started.wait()
+                older = tasks.create_task(pool.re_enumerate("local"))
+                await stale.wait()
+                await sessions["local"].send_tool_list_changed()
+                await latest.wait()
+                release_stale.set()
+                assert (await older).is_err
+                for reload in (False, True):
+                    if reload:
+                        assert (await on_config_changed(current)).is_ok
+                    view = runtime.get_authorized_view("dev", documentation=True)
+                    assert set(view.tools) == set(view.resources) == {"peer"}
+                    for discovery in (old, None):
+                        denied = await pool.call_tool(
+                            "local", "local", {}, discovered=discovery
+                        )
+                        assert denied.error.details["dispatch"] == "not_sent"
+                    assert (await pool.call_tool("peer", "peer", {})).is_ok
+                finish.set()
+                assert (await active).value["content"][0]["text"] == "local"
+                assert calls == ["local", "peer", "peer"]
+                reader.changed.clear()
+                release_latest.set()
+                await reader.changed.wait()
+                fresh = runtime.get_authorized_view("dev").tools["local"]
+                assert fresh.title == "3"
+                assert (
+                    await pool.call_tool("local", "local", {}, discovered=old)
+                ).is_err
+                assert (
+                    await pool.call_tool("local", "local", {}, discovered=fresh)
+                ).is_ok
+        finally:
+            finish.set()
+            release_stale.set()
+            release_latest.set()
+            await pool.disconnect_all()
+
+    asyncio.run(run())
+
+
 def test_late_same_handle_refresh_cannot_notify_or_undo_newer_inventory(
     endpoints, authority
 ):

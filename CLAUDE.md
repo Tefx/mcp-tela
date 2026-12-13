@@ -62,8 +62,12 @@ Tela 0.3.0 target contract. Follow the shared contract, architecture,
 verification, and evidence guidance in
 [`.agents/instructions.md`](.agents/instructions.md).
 
-Run `uv run pytest`, `uv run python -O -m pytest`, and `uv run mypy src`.
-Keep Core pure and verify import direction with
-`uv run pytest tests/core/test_core_purity.py` once that focused test lands.
-Add `uv run ruff check` when the follow-up tooling step adds Ruff to the project
-dependencies and lockfile.
+Run `uv run ruff check`, `uv run mypy src`, `uv run pytest`, and
+`uv run python -O -m pytest`. Verify Core import direction with
+`uv run pytest tests/core/test_core_purity.py`.
+
+An existing development virtualenv can run the equivalent checks directly
+(for example, `.venv/bin/ruff check`). If that environment does not import Tela
+from this checkout, run from the checkout root with
+`PYTHONPATH="$PWD/src" MYPYPATH="$PWD/src"` so test subprocesses can resolve the
+paths from temporary directories.

@@ -125,8 +125,20 @@ async def _audit(request: Request) -> JSONResponse:
             grant=get_verified_grant(request.scope),
             cursor=query.get("cursor"),
             limit=limit,
+            since=query.get("since"),
+            window=query.get("window"),
         ),
         http_routes.operator_audit_payload,
+    )
+
+
+async def _authorization_explain(request: Request) -> JSONResponse:
+    return _json(
+        http_routes.handle_operator_authorization_explain(
+            grant=get_verified_grant(request.scope),
+            profile_id=request.query_params.get("profile_id"),
+        ),
+        lambda payload: payload,
     )
 
 
@@ -263,6 +275,7 @@ def create_gateway_app(
             Route("/operator/probe", _probe),
             Route("/operator/clients", _clients),
             Route("/operator/audit", _audit),
+            Route("/operator/authorization/explain", _authorization_explain),
             Route("/operator/projection", _projection),
         ],
     )

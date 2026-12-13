@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 import secrets
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -67,10 +68,21 @@ def local_pid_is_stale(pid: int) -> bool:
     return result.returncode == 0 and result.stdout.lstrip().startswith("Z")
 
 
+def _open_directory() -> int:
+    fd = os.open(LOCKFILE_PATH.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            raise PermissionError("unexpected discovery directory owner")
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
 def _lock_discovery_directory() -> Result[int | None, str]:
     """Lock the stable directory inode, not the atomically replaced file."""
     try:
-        fd = os.open(LOCKFILE_PATH.parent, os.O_RDONLY | os.O_DIRECTORY)
+        fd = _open_directory()
     except FileNotFoundError:
         return Result(value=None)
     except OSError as exc:
@@ -92,7 +104,6 @@ def write_lockfile(data: LockfileData) -> Result[None, str]:
         LOCKFILE_PATH.parent.mkdir(
             parents=True, exist_ok=True, mode=LOCKFILE_DIRECTORY_MODE
         )
-        LOCKFILE_PATH.parent.chmod(LOCKFILE_DIRECTORY_MODE)
     except OSError as exc:
         return Result(error=f"LOCKFILE_WRITE_ERROR: {exc}")
 
@@ -104,6 +115,7 @@ def write_lockfile(data: LockfileData) -> Result[None, str]:
 
     temp_path: Path | None = None
     try:
+        os.fchmod(guard.value, LOCKFILE_DIRECTORY_MODE)
         current = _read_discovery()
         if current.value is not None:
             if current.value.pid != data.pid and not is_stale(current.value):
@@ -143,7 +155,28 @@ def write_lockfile(data: LockfileData) -> Result[None, str]:
 
 def _read_discovery() -> Result[LockfileData, str]:
     try:
-        raw = LOCKFILE_PATH.read_bytes()
+        directory = _open_directory()
+        try:
+            if stat.S_IMODE(os.fstat(directory).st_mode) != LOCKFILE_DIRECTORY_MODE:
+                raise PermissionError("expected private discovery directory")
+            fd = os.open(
+                LOCKFILE_PATH.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory,
+            )
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != LOCKFILE_FILE_MODE
+                ):
+                    raise PermissionError(
+                        "expected private discovery file owned by current user"
+                    )
+                raw = stream.read()
+        finally:
+            os.close(directory)
     except FileNotFoundError:
         return Result(error=LOCKFILE_MISSING)
     except OSError as exc:

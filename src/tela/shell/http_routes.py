@@ -33,13 +33,23 @@ from tela.core.classification import (
     classify_attachment_display_state,
 )
 from tela.shell.adr008_registry_events import read_attachment_registry
-from tela.shell.audit import AuditPage, audit_query_paginated, get_recent_audit_entries
+from tela.shell.audit import (
+    AuditPage,
+    audit_query,
+    audit_query_paginated,
+    get_recent_audit_entries,
+)
+from tela.shell.authorization_explain import handle_authorization_explain
 from tela.shell.gateway_lifecycle import (
     LifecycleStatusFacts,
     ProviderObservation,
     read_lifecycle_status_facts,
 )
-from tela.shell.gateway_runtime import get_authorized_view, get_runtime_status_snapshot
+from tela.shell.gateway_runtime import (
+    get_authorized_view,
+    get_runtime_status_snapshot,
+    is_runtime_running,
+)
 from tela.shell.http_auth import AUTH_ERROR
 from tela.shell.idle_shutdown import in_flight_count
 from tela.shell.result import Result
@@ -228,11 +238,33 @@ async def handle_operator_audit(
     grant: VerifiedGrant | None,
     cursor: str | None = None,
     limit: int | None = None,
+    since: str | None = None,
+    window: str | None = None,
 ) -> Result[AuditPage, str]:
-    """Return a bounded audit page, separately from tool or session access."""
+    """Page forward from the oldest match unless explicitly asked for recent entries."""
     if not _is_operator(grant):
         return Result(error=AUTH_ERROR)
-    return await audit_query_paginated(cursor=cursor, limit=limit)
+    if window is None:
+        return await audit_query_paginated(cursor=cursor, limit=limit, since=since)
+    if window != "recent" or cursor is not None:
+        return Result(error="INVALID_PARAMETER: expected window=recent without cursor")
+    recent = await audit_query(since=since, limit=limit)
+    if recent.value is None:
+        return Result(error=recent.error)
+    return Result(value=AuditPage(recent.value, None, False))
+
+
+def handle_operator_authorization_explain(
+    *, grant: VerifiedGrant | None, profile_id: str | None = None
+) -> Result[dict[str, object], str]:
+    """Explain current profile decisions without granting data-plane access."""
+    if not _is_operator(grant):
+        return Result(error=AUTH_ERROR)
+    if profile_id is not None and not profile_id.strip():
+        return Result(error="INVALID_PARAMETER: profile_id must be a non-empty string")
+    if not is_runtime_running():
+        return Result(error=_NOT_STARTED)
+    return handle_authorization_explain(profile_id=profile_id)
 
 
 ProjectionGroup = Literal["profile", "provider", "family", "tool"]

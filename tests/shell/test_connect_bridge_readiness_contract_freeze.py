@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -178,9 +182,26 @@ class Client:
         assert self.process.wait(timeout=WAIT) == 0, self.process.stderr.read()
 
 
+@contextmanager
+def client_process(home, *args):
+    with subprocess.Popen(
+        [sys.executable, *(["-O"] if sys.flags.optimize else []), *args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "HOME": str(home)},
+        bufsize=0,
+    ) as process:
+        try:
+            yield Client(process)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=WAIT)
+
+
 @pytest.fixture
 def bridge_client(tmp_path):
-    @contextmanager
     def launch(url, *, trusted=True, replacement=None, max_recovery=3):
         script = """
 import sys
@@ -196,28 +217,15 @@ if result.error:
     print(result.error, file=sys.stderr)
     sys.exit(1)
 """
-        with subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                script,
-                url,
-                str(trusted),
-                replacement or "",
-                str(max_recovery),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env={**os.environ, "HOME": str(tmp_path)},
-            bufsize=0,
-        ) as process:
-            try:
-                yield Client(process)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=WAIT)
+        return client_process(
+            tmp_path,
+            "-c",
+            script,
+            url,
+            str(trusted),
+            replacement or "",
+            str(max_recovery),
+        )
 
     return launch
 
@@ -340,6 +348,205 @@ def test_content_length_roundtrip_with_multiline_utf8(peer, bridge_client):
         assert client.read(framed=True) == reply(2, arguments)
         client.finish()
     assert [body for verb, _, _, body in seen.queue if verb == "POST"][-1] == frame
+
+
+@pytest.mark.parametrize("failure", ["interrupted", "cancelled", "error"])
+def test_incomplete_discovery_ends_ambiguous_epoch(peer, bridge_client, failure):
+    started = Event()
+
+    def post(handler, message):
+        if message["method"] != "tools/list":
+            return False
+        if failure == "error":
+            handler.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {"code": -32602, "message": "Invalid cursor"},
+                }
+            )
+        elif failure == "cancelled":
+            handler.start_sse()
+            started.set()
+            select.select([handler.connection], [], [], WAIT)
+        else:
+            handler.send_body(202)
+        return True
+
+    with peer(post) as (url, seen), bridge_client(url) as client:
+        client.handshake()
+        client.send(rpc("tools/list", 2))
+        if failure == "error":
+            assert client.read()["error"]["code"] == -32602
+        elif failure == "cancelled":
+            assert started.wait(WAIT)
+            client.send(rpc("notifications/cancelled", requestId=2))
+        else:
+            assert client.read()["error"]["data"]["code"] == "MCP_RESPONSE_INTERRUPTED"
+        client.send(rpc("tools/call", 3, name="echo"))
+        assert client.read()["error"]["data"]["code"] == "MCP_SESSION_REQUIRED"
+        client.finish()
+    assert not any(b"tools/call" in payload for _, _, _, payload in seen.queue)
+
+
+def test_bridge_orders_same_epoch_discovery_through_real_gateway(tmp_path, monkeypatch):
+    from test_gateway import configuration
+    from tela import __version__
+    from tela.core.models import LockfileData, VerifiedGrant
+    from tela.shell import gateway, lockfile
+    from tela.shell.gateway_runtime import get_runtime_connections_snapshot
+    from tela.shell.http_auth import BearerAuthMiddleware, GrantVerifier
+    from tela.shell.reload import on_config_changed
+
+    async def run(listener):
+        config = configuration(tmp_path)
+        grant = VerifiedGrant(
+            grant_id="data",
+            grant_digest=sha256(TOKEN.encode()).hexdigest(),
+            subject="alice",
+            audience="local",
+            role="data",
+            profile_id="work",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        verifier = GrantVerifier(
+            audience="local",
+            lookup={grant.grant_digest: grant}.get,
+            is_revoked=lambda _: False,
+        )
+        app = BearerAuthMiddleware(
+            gateway.create_gateway_app(gateway.GatewayStartupConfig(), verifier),
+            verifier=verifier,
+        )
+        held, release = asyncio.Event(), asyncio.Event()
+
+        async def delay_first_list(scope, receive, send):
+            async def delayed(message):
+                if not held.is_set() and b'"tools":[' in message.get("body", b""):
+                    held.set()
+                    await release.wait()
+                await send(message)
+
+            await app(scope, receive, delayed)
+
+        server = uvicorn.Server(
+            uvicorn.Config(
+                delay_first_list, log_level="error", timeout_graceful_shutdown=1
+            )
+        )
+        assert (await gateway.gateway_prepare_startup(config)).is_ok
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            assert (await gateway.gateway_converge_startup()).is_ok
+            while not server.started:
+                await asyncio.sleep(0.01)
+            config_path = tmp_path / "tela.yaml"
+            discovery = LockfileData(
+                pid=os.getpid(),
+                host="127.0.0.1",
+                port=listener.getsockname()[1],
+                version=__version__,
+                started_at=datetime.now(UTC).isoformat(),
+                config_path=str(config_path),
+            )
+            assert lockfile.write_lockfile(discovery).is_ok
+            credential = tmp_path / "data"
+            credential.write_text(TOKEN)
+            credential.chmod(0o600)
+            with client_process(
+                tmp_path,
+                "-m",
+                "tela",
+                "connect",
+                "--config",
+                config_path,
+                "--credential-file",
+                credential,
+            ) as client:
+
+                async def response():
+                    while True:
+                        message = await asyncio.to_thread(client.read)
+                        if "id" in message:
+                            return message
+
+                client.send(
+                    rpc(
+                        "initialize",
+                        1,
+                        protocolVersion="2025-03-26",
+                        capabilities={},
+                        clientInfo={"name": "test", "version": "1"},
+                    )
+                )
+                assert "result" in await response()
+                client.send(rpc("notifications/initialized"))
+                client.send(rpc("tools/list", 2))
+                await held.wait()
+                # Replace the callable while A's real SSE response is in transit.
+                config.servers["local"].env["COUNT"] = "100"
+                assert (await on_config_changed(config)).is_ok
+                client.send(rpc("tools/list", 3))
+                refused = await response()
+                assert refused["id"] == 3 and "error" in refused
+                client.send(rpc("tools/call", 4, name="demo_Echo-Tool", arguments={}))
+                assert "error" in await response()
+                release.set()
+                older = await response()
+                assert older["id"] == 2 and len(older["result"]["tools"]) == 1
+                client.send(rpc("tools/call", 5, name="demo_Echo-Tool", arguments={}))
+                assert "error" in await response()
+                # Page one has rebound Echo, but the host still has the old catalog.
+                # A cursorless restart must also keep calls fenced between pages.
+                for identity in (6, 8):
+                    client.send(rpc("tools/list", identity))
+                    first = (await response())["result"]
+                    assert len(first["tools"]) == 100
+                    assert first["tools"][0]["name"] == "demo_Echo-Tool"
+                    assert first["nextCursor"] is not None
+                    client.send(
+                        rpc(
+                            "tools/call",
+                            identity + 1,
+                            name="demo_Echo-Tool",
+                            arguments={},
+                        )
+                    )
+                    blocked = await response()
+                    assert blocked["id"] == identity + 1
+                    assert blocked["error"]["data"]["code"] == "MCP_NOT_DISPATCHED"
+                    [connection] = get_runtime_connections_snapshot()
+                    assert connection.tool_call_count == 0
+                client.send(rpc("tools/list", 10, cursor=first["nextCursor"]))
+                last = (await response())["result"]
+                assert last.get("nextCursor") is None
+                assert [t["name"] for t in last["tools"]] == ["demo_item_099"]
+                client.send(rpc("tools/call", 11, name="demo_Echo-Tool", arguments={}))
+                assert (await response())["result"]["structuredContent"][
+                    "raw"
+                ] == "Echo-Tool"
+                [connection] = get_runtime_connections_snapshot()
+                assert connection.tool_call_count == 1
+                await asyncio.to_thread(client.finish)
+        finally:
+            release.set()
+            server.should_exit = True
+            await task
+            await gateway.gateway_shutdown()
+
+    async def exercise():
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            async with asyncio.timeout(15):
+                await run(listener)
+
+    # Like the SDK peer below, keep Uvicorn out of the process signal handlers:
+    # SSE shutdown detection must not drain other test servers in this process.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(lockfile, "LOCKFILE_PATH", tmp_path / ".tela/gateway.lock")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(asyncio.run, exercise()).result()
 
 
 def test_bridge_calls_official_sdk_tool_over_chunked_sse(bridge_client):
