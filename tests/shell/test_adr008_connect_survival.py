@@ -1,5 +1,7 @@
 """Recovery is request-scoped; one attachment spans multiple handshakes."""
 
+import pytest
+
 from test_connect_bridge_readiness_contract_freeze import bridge_client as bridge_client
 from test_connect_bridge_readiness_contract_freeze import peer as peer, reply, rpc
 
@@ -60,7 +62,10 @@ def test_successful_handshake_resets_recovery_budget_without_new_attachment(
         handler.send_body(404)
         return True
 
-    with peer(post) as (url, _), bridge_client(url, max_recovery=1) as client:
+    with (
+        peer(post) as (url, _),
+        bridge_client(url, max_recovery=1, client_kind="pi") as client,
+    ):
         for identity in (1, 3):
             client.handshake(identity=identity)
             client.send(rpc("tools/list", identity + 1))
@@ -81,6 +86,42 @@ def test_successful_handshake_resets_recovery_budget_without_new_attachment(
     assert kinds.count(RuntimeEventKind.CLIENT_ATTACHMENT_STARTED) == 1
     assert kinds.count(RuntimeEventKind.RECOVERY_SUCCEEDED) == 2
     assert kinds[-2:] == [
+        RuntimeEventKind.HOST_TRANSPORT_CLOSED,
+        RuntimeEventKind.CLIENT_PROVIDER_EXIT,
+    ]
+
+
+@pytest.mark.parametrize(("kind", "delete_status"), [("pi", 405), ("unknown", 500)])
+def test_opt_in_exit_finishes_attachment_without_recovery(
+    peer, bridge_client, tmp_path, monkeypatch, kind, delete_status
+) -> None:
+    def post(handler, message):
+        if message["method"] == "ping":
+            handler.send_body(404)
+            return True
+        return False
+
+    with (
+        peer(post, delete=lambda handler: handler.send_body(delete_status)) as (url, _),
+        bridge_client(url, client_kind=kind, exit_on_session_loss=True) as client,
+    ):
+        client.handshake()
+        client.send(rpc("ping", 2))
+        assert client.read()["error"]["data"]["code"] == "MCP_RESPONSE_INTERRUPTED"
+        client.expect_eof()
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    registry = read_attachment_registry().value
+    events = read_runtime_events().value
+    assert registry is not None and events is not None
+    [attachment] = registry.attachments
+    assert (attachment.client_kind, attachment.runtime_state) == (
+        kind,
+        RuntimeState.EXITED,
+    )
+    assert [event.kind for event in events.events] == [
+        RuntimeEventKind.CLIENT_ATTACHMENT_STARTED,
+        RuntimeEventKind.HEARTBEAT,
         RuntimeEventKind.HOST_TRANSPORT_CLOSED,
         RuntimeEventKind.CLIENT_PROVIDER_EXIT,
     ]

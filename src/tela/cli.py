@@ -90,6 +90,14 @@ def main(argv: list[str] | None = None) -> int:
         "--grant-file", type=Path, help="Private trusted grant file for local launch"
     )
     connect.add_argument(
+        "--exit-on-session-loss",
+        action="store_true",
+        help=(
+            "Close stdio when an established MCP session ends, instead of waiting "
+            "for another handshake; use for single-session stdio hosts"
+        ),
+    )
+    connect.add_argument(
         "--max-recovery-attempts",
         type=int,
         default=3,
@@ -293,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
                 config_path=args.config,
                 server=args.server,
                 max_recovery_attempts=args.max_recovery_attempts,
+                exit_on_session_loss=args.exit_on_session_loss,
                 client_kind=args.client_kind,
                 credential_file=args.credential_file,
                 allow_local_launch=args.allow_local_launch,

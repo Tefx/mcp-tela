@@ -310,8 +310,8 @@ def post_mcp_http(
     Plain HTTP is loopback-only. The local owner may vouch for the identified
     loopback peer; without such proof, only verified HTTPS can authenticate a
     warming response. A directly read response belongs to this POST, not to a
-    later probe or a replacement session. A handshake may set an absolute
-    monotonic deadline shared across its POST attempts.
+    later probe or a replacement session. An absolute monotonic deadline, if
+    supplied, bounds this exchange from connection setup through response body.
     """
     return _mcp_http(
         method="POST",

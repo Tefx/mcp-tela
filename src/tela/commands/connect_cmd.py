@@ -53,6 +53,7 @@ def connect_command(
     credential_file: Path | None = None,
     allow_local_launch: bool = False,
     grant_file: Path | None = None,
+    exit_on_session_loss: bool = False,
 ) -> Result[int, str]:
     """Bridge to an explicit HTTPS endpoint or the coordinated local gateway."""
     if max_recovery_attempts < 0:
@@ -98,6 +99,7 @@ def connect_command(
         recover_endpoint=recover_endpoint,
         client_id=f"client_{uuid4().hex}",
         client_kind=_resolve_client_kind(cli_client_kind=client_kind),
+        exit_on_session_loss=exit_on_session_loss,
     )
     return Result(error=bridge.error) if bridge.is_err else Result(value=0)
 

@@ -5,8 +5,11 @@ import os
 import signal
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -46,10 +49,14 @@ def local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.parametrize(
-    "server", ["id.example.com:8443", "https://id.example.com:8443/mcp"]
+    ("server", "options"),
+    [
+        ("id.example.com:8443", {}),
+        ("https://id.example.com:8443/mcp", {"exit_on_session_loss": True}),
+    ],
 )
 def test_explicit_remote_bypasses_all_local_resolution_and_recovery(
-    local, monkeypatch, server
+    local, monkeypatch, server, options
 ) -> None:
     _, credential, _ = local
 
@@ -62,6 +69,9 @@ def test_explicit_remote_bypasses_all_local_resolution_and_recovery(
         assert endpoint.bearer_token == "data-credential"
         assert endpoint.trusted_local_gateway is False
         assert kwargs["recover_endpoint"] is None
+        assert kwargs["exit_on_session_loss"] is options.get(
+            "exit_on_session_loss", False
+        )
         return Result(error="MCP_ADMISSION_REJECTED")
 
     monkeypatch.setattr(connect_cmd, "discover_or_autostart", forbidden)
@@ -72,6 +82,7 @@ def test_explicit_remote_bypasses_all_local_resolution_and_recovery(
         server=server,
         credential_file=credential,
         allow_local_launch=True,
+        **options,
     )
     assert result.error == "MCP_ADMISSION_REJECTED"
 
@@ -128,6 +139,71 @@ def test_cold_start_requires_independent_launch_authority_and_data_grant(
         }[denial]
     )
     assert not startup_coordinator.STARTUP_LOCK_DIR.exists()
+
+
+def test_concurrent_cold_discovery_publishes_within_budget(local) -> None:
+    config, credential, grants = local
+    wait = connect_cmd.LOCKFILE_WAIT_TIMEOUT_SECONDS
+    callers = 8
+    ready = Barrier(callers, timeout=wait)
+    launches = []
+
+    def launch(canonical_config):
+        started = time.monotonic()
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                *(["-O"] if sys.flags.optimize else []),
+                "-m",
+                "tela",
+                "serve",
+                "--config",
+                canonical_config,
+                "--grant-file",
+                str(grants),
+            ],
+            cwd=Path.home(),
+            stdin=subprocess.DEVNULL,
+        )
+        launches.append((started, child))
+        return Result(value=child.pid)
+
+    def discover(_):
+        ready.wait()
+        started = time.monotonic()
+        discovery = startup_coordinator.discover_or_autostart(
+            config_path=str(config),
+            autostart_serve=launch,
+            lockfile_wait_timeout_seconds=wait,
+            allow_local_launch=True,
+            data_credential_file=credential,
+        )
+        return started, time.monotonic(), discovery
+
+    try:
+        with ThreadPoolExecutor(max_workers=callers) as pool:
+            observations = list(pool.map(discover, range(callers)))
+        assert len(launches) == 1
+        launched_at, child = launches[0]
+        for _, _, discovery in observations:
+            assert discovery.value is not None, discovery.error
+            assert discovery.value.pid == child.pid
+        observed_after = min(end for _, end, _ in observations) - launched_at
+        slowest = max(end - start for start, end, _ in observations)
+        print(
+            f"{callers} callers, one serve: publication observed within {observed_after:.3f}s; "
+            f"slowest discovery {slowest:.3f}s, margin {wait - slowest:.3f}s of {wait:.1f}s"
+        )
+        assert slowest < wait
+    finally:
+        for _, child in launches:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=1)
 
 
 def test_autostart_wait_interrupt_settles_exact_unpublished_child(

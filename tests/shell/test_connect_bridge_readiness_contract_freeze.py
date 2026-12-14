@@ -78,7 +78,7 @@ class PeerRequest(BaseHTTPRequestHandler):
 @pytest.fixture
 def peer():
     @contextmanager
-    def launch(post=None, get=None):
+    def launch(post=None, get=None, delete=None):
         seen = Queue()
 
         class Handler(PeerRequest):
@@ -115,7 +115,10 @@ def peer():
 
             def do_DELETE(self):
                 if self._gate(b""):
-                    self.send_body(204)
+                    if delete is None:
+                        self.send_body(204)
+                    else:
+                        delete(self)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             owner = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
@@ -178,6 +181,15 @@ class Client:
         assert self.read() == configured_initialize(identity)
         self.send(rpc("notifications/initialized"))
 
+    def expect_eof(self, *, timeout=WAIT):
+        assert not self.process.stdin.closed
+        assert not self.buffer, self.buffer
+        assert select.select([self.process.stdout], [], [], timeout)[0], (
+            "Bridge did not close stdout with stdin still open"
+        )
+        assert os.read(self.process.stdout.fileno(), 65536) == b""
+        assert self.process.wait(timeout=WAIT) == 0, self.process.stderr.read()
+
     def finish(self):
         self.process.stdin.close()
         assert self.process.wait(timeout=WAIT) == 0, self.process.stderr.read()
@@ -217,22 +229,33 @@ def warming_body(tmp_path):
 @pytest.fixture
 def bridge_client(tmp_path):
     def launch(
-        url, *, trusted=True, replacement=None, max_recovery=None, admission_wait=None
+        url,
+        *,
+        trusted=True,
+        replacement=None,
+        max_recovery=None,
+        admission_wait=None,
+        http_timeout=None,
+        exit_on_session_loss=False,
+        client_kind="unknown",
     ):
         script = """
 import sys
 from tela.commands import connect_bridge as bridge
 from tela.shell.result import Result
-url, trusted, replacement, max_recovery, admission_wait = sys.argv[1:]
+url, trusted, replacement, max_recovery, admission_wait, http_timeout, exit_on_loss, kind = sys.argv[1:]
 if admission_wait:
     bridge.ADMISSION_WAIT_SECONDS = float(admission_wait)
     bridge.ADMISSION_POLL_SECONDS = 0.01
+if http_timeout:
+    bridge.HTTP_TIMEOUT_SECONDS = float(http_timeout)
 endpoint = bridge.BridgeEndpoint(url, 'test-data-credential', trusted == 'True')
 def recover():
     return Result(value=bridge.BridgeEndpoint(replacement, 'test-data-credential', True))
 options = {} if not max_recovery else {'max_recovery_attempts': int(max_recovery)}
 result = bridge.run_bridge(endpoint=endpoint, recover_endpoint=recover if replacement else None,
-                           client_id='test-bridge', **options)
+                           client_id='test-bridge', client_kind=kind,
+                           exit_on_session_loss=exit_on_loss == 'True', **options)
 if result.error:
     print(result.error, file=sys.stderr)
     sys.exit(1)
@@ -246,6 +269,9 @@ if result.error:
             replacement or "",
             "" if max_recovery is None else str(max_recovery),
             "" if admission_wait is None else str(admission_wait),
+            "" if http_timeout is None else str(http_timeout),
+            str(exit_on_session_loss),
+            client_kind,
         )
 
     return launch
@@ -261,14 +287,22 @@ def post_methods(seen):
 def test_warming_admission_does_not_spend_recovery_budget(
     peer, bridge_client, warming_body, max_recovery
 ):
-    remaining_by_id = {1: 0 if max_recovery == 1 else 5, 4: 5, 7: 5}
+    http_timeout = 0.25
+    warming_duration = 0.45
+    warming_ids = {4, 7} if max_recovery == 1 else {1}
+    warming_started = {}
+    warmed = set()
 
     def post(handler, message):
         method = message["method"]
-        if method == "initialize" and remaining_by_id[message["id"]]:
-            remaining_by_id[message["id"]] -= 1
-            handler.send_body(503, warming_body)
-        elif method == "tools/list":
+        if method == "initialize" and (identity := message["id"]) in warming_ids:
+            now = time.monotonic()
+            if now - warming_started.setdefault(identity, now) < warming_duration:
+                handler.send_body(503, warming_body)
+                return True
+            warmed.add(identity)
+            return False
+        if method == "tools/list":
             handler.send_body(404)
         else:
             return False
@@ -276,7 +310,9 @@ def test_warming_admission_does_not_spend_recovery_budget(
 
     with (
         peer(post) as (url, seen),
-        bridge_client(url, max_recovery=max_recovery, admission_wait=1.5) as client,
+        bridge_client(
+            url, max_recovery=max_recovery, admission_wait=2, http_timeout=http_timeout
+        ) as client,
     ):
         client.handshake()
         client.send(rpc("tools/call", 2, name="echo"))
@@ -290,7 +326,6 @@ def test_warming_admission_does_not_spend_recovery_budget(
                     client.read()["error"]["data"]["code"]
                     == "BRIDGE_RECOVERY_EXHAUSTED"
                 )
-                assert remaining_by_id[4] == 5
                 assert post_methods(seen)[-3:] == [
                     "notifications/initialized",
                     "tools/call",
@@ -308,8 +343,8 @@ def test_warming_admission_does_not_spend_recovery_budget(
                 client.handshake(7)
                 client.send(rpc("tools/call", 8, name="echo"))
                 assert client.read() == reply(8, {})
-                assert not any(remaining_by_id.values())
         client.finish()
+    assert warmed == warming_ids
     assert post_methods(seen).count("tools/call") == (3 if max_recovery == 1 else 1)
 
 
@@ -359,7 +394,7 @@ def test_in_flight_handshake_is_bounded(
 
     with (
         peer(post) as (url, seen),
-        bridge_client(url, admission_wait=3 if interrupt else 0.35) as client,
+        bridge_client(url, admission_wait=3, http_timeout=0.35) as client,
     ):
         if method == "initialize":
             client.send(rpc("initialize", 1))
@@ -410,8 +445,14 @@ def test_initialize_deadline_includes_tls_setup(bridge_client):
                 assert client.process.wait(timeout=1) == 1
 
 
-def test_bridge_uses_initialize_to_admit_without_a_probe(peer, bridge_client):
-    with peer() as (url, seen), bridge_client(url) as client:
+@pytest.mark.parametrize("exit_on_session_loss", [False, True])
+def test_bridge_uses_initialize_to_admit_without_a_probe(
+    peer, bridge_client, exit_on_session_loss
+):
+    with (
+        peer() as (url, seen),
+        bridge_client(url, exit_on_session_loss=exit_on_session_loss) as client,
+    ):
         client.send(rpc("tools/list", 0))
         assert client.read()["error"]["data"]["code"] == "MCP_SESSION_REQUIRED"
         assert seen.empty()
@@ -530,21 +571,32 @@ def test_content_length_roundtrip_with_multiline_utf8(peer, bridge_client):
     assert [body for verb, _, _, body in seen.queue if verb == "POST"][-1] == frame
 
 
-@pytest.mark.parametrize("failure", ["interrupted", "cancelled", "error"])
-def test_incomplete_discovery_ends_ambiguous_epoch(peer, bridge_client, failure):
-    started = Event()
+@pytest.mark.parametrize("exit_on_session_loss", [False, True])
+@pytest.mark.parametrize("failure", ["interrupted", "cancelled", "error", "sse-error"])
+def test_incomplete_discovery_ends_ambiguous_epoch(
+    peer, bridge_client, failure, exit_on_session_loss
+):
+    started, ping_started = Event(), Event()
+    discovery_error = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "error": {"code": -32602, "message": "Invalid cursor"},
+    }
 
     def post(handler, message):
+        if message["method"] == "ping":
+            ping_started.set()
+            select.select([handler.connection], [], [], WAIT)
+            return True
         if message["method"] != "tools/list":
             return False
         if failure == "error":
-            handler.send_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": message["id"],
-                    "error": {"code": -32602, "message": "Invalid cursor"},
-                }
-            )
+            handler.send_json(discovery_error)
+        elif failure == "sse-error":
+            handler.start_sse()
+            handler.event(discovery_error)
+            # Later frames from the retired stream must not reach the host.
+            handler.event(rpc("notifications/tools/list_changed"))
         elif failure == "cancelled":
             handler.start_sse()
             started.set()
@@ -553,20 +605,42 @@ def test_incomplete_discovery_ends_ambiguous_epoch(peer, bridge_client, failure)
             handler.send_body(202)
         return True
 
-    with peer(post) as (url, seen), bridge_client(url) as client:
+    with (
+        peer(post) as (url, seen),
+        bridge_client(url, exit_on_session_loss=exit_on_session_loss) as client,
+    ):
         client.handshake()
+        client.send(rpc("ping", 9))
+        assert ping_started.wait(WAIT)
         client.send(rpc("tools/list", 2))
-        if failure == "error":
-            assert client.read()["error"]["code"] == -32602
+        if failure in {"error", "sse-error"} and exit_on_session_loss:
+            assert client.read() == discovery_error  # Before settling other requests.
         elif failure == "cancelled":
             assert started.wait(WAIT)
             client.send(rpc("notifications/cancelled", requestId=2))
+        elif failure == "interrupted":
+            lost = client.read()
+            assert lost["id"] == 2
+            assert lost["error"]["data"]["code"] == "MCP_RESPONSE_INTERRUPTED"
+        pending = client.read()
+        assert pending["id"] == 9
+        assert pending["error"]["data"]["code"] == "MCP_RESPONSE_INTERRUPTED"
+        if exit_on_session_loss:
+            client.expect_eof()
         else:
-            assert client.read()["error"]["data"]["code"] == "MCP_RESPONSE_INTERRUPTED"
-        client.send(rpc("tools/call", 3, name="echo"))
-        assert client.read()["error"]["data"]["code"] == "MCP_SESSION_REQUIRED"
-        client.finish()
-    assert not any(b"tools/call" in payload for _, _, _, payload in seen.queue)
+            if failure in {"error", "sse-error"}:
+                assert (
+                    client.read() == discovery_error
+                )  # Default wire order is unchanged.
+            client.send(rpc("tools/call", 3, name="echo"))
+            assert client.read()["error"]["data"]["code"] == "MCP_SESSION_REQUIRED"
+            client.finish()
+    assert post_methods(seen) == [
+        "initialize",
+        "notifications/initialized",
+        "ping",
+        "tools/list",
+    ]
 
 
 def test_bridge_orders_same_epoch_discovery_through_real_gateway(tmp_path, monkeypatch):

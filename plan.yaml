@@ -98300,3 +98300,647 @@ phases:
       Ruff format/check passed, mypy 60 source files passed, 118 targeted tests passed,
       expected-red exit 0, green exit 0 (Core purity passed, 1,420 ordinary & 1,420
       -O passed), clean git status.'
+- id: tela03.prerelease_closure
+  name: 'Tela 0.3.0 Pre-Release Closure: 45s Cold-Admission Budget & --exit-on-session-loss
+    (Items A & B)'
+  status: done
+  gate: 'Independent FULL PHASE_GATE (gate.report.v2, review_mode: FULL) on converged
+    HEAD verifies Binding Ledger Items A (45.0s overall monotonic cold-admission budget,
+    0.25s poll, 10.0s per-attempt HTTP bound, separate 10.0s notifications/initialized
+    ACK bound, concurrent discovery publication margin audit) and B (unified _end_epoch
+    termination, --exit-on-session-loss on tela connect, prompt EOF while stdin stays
+    open, preserved default re-handshake & recovery semantics, docs/contracts/tests
+    parity); all forbidden/protected paths untouched; scripts/ci/mcp_tela_shared_surface_gate.py
+    expected-red and green (Ruff, mypy, Core purity, ordinary and -O full pytest)
+    pass; subprocess-inclusive coverage on modified modules collected; isolated clean-wheel
+    host acceptance passes for both (1) real >10s and ~27s cold-warming convergence
+    + overall exhaustion + mid-wait stalled-attempt negative control + concurrent
+    discovery margin and (2) live Pi 1.10.0 (/Users/tefx/.pi/agent/bin/pi) S1 session-loss
+    and same-session reconnection without /reload or duplicate side effects.'
+  context: 'Authorized English Tier 2 pre-release closure phase on branch feat/tela-0.3.0
+    (baseline commit 2bf854794961bf2faa196674ab4800f7e10f76bd), anchored on immutable
+    completed phase tela03.cold_admission. Toolchain: /Users/tefx/Projects/mcp-tela/.venv/bin/{python,pytest,ruff,mypy}
+    with PYTHONPATH="$PWD/src" MYPYPATH="$PWD/src" in worktrees. Delivers Binding
+    Ledger Item A (45.0s overall monotonic cold-admission budget with 10.0s per-attempt
+    HTTP cap, separate 10.0s ACK bound, 0.25s poll, and concurrent discovery publication
+    margin audit) and Item B (unified _end_epoch termination and explicit --exit-on-session-loss
+    on tela connect with full docs/contracts/tests parity, clean-wheel long-warming
+    proof, and live Pi 1.10.0 S1 acceptance), serialized cleanly across shared bridge/CLI
+    modules before an independent terminal FULL PHASE_GATE (gate.report.v2). Hard
+    constraints: do NOT modify main, move/modify v0.3.0 tag (47356a4e), change package
+    version (0.3.0), touch existing release artifacts (dist/mcp_tela-0.3.0-py3-none-any.whl,
+    /tmp/tela-0.3.0-sdist-candidate/), publish to PyPI/npm (PyPI remains paused),
+    touch real service configs (tela.yaml*), other repos, clients/pi/**, AGENTS.md,
+    GEMINI.md, artifacts/session-expiry-fix/**, pyproject.toml, uv.lock, .github/**,
+    scripts/ci/**, or installed Pi (~/.pi/**); do NOT revive Invar (Guard, deal, core/contracts.py,
+    infallible Result wrappers); do NOT mock/fake Pi host acceptance; do NOT run tests/repro/soak_cold_start.sh;
+    never edit plan.yaml directly.'
+  depends_on:
+  - tela03.cold_admission
+  steps:
+  - id: tela03.prerelease_closure.cold_admission_budget
+    name: Implement 45s cold-admission overall budget with 10s per-attempt cap and
+      discovery margin audit (Item A)
+    status: done
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver (Binding Ledger — Item A: 45s Cold-Admission Overall\
+      \ Budget & Discovery Margin Audit):\n- [Baseline RED Witness] Before modifying\
+      \ production code, capture and record a deterministic pre-fix RED witness proving\
+      \ current ADMISSION_WAIT_SECONDS = 10.0 fails on >10s authenticated warming\
+      \ convergence.\n- [Item A — 45s Overall Budget & 10s Per-Attempt Cap] src/tela/commands/connect_bridge.py:_Bridge._execute\
+      \ and src/tela/commands/bridge_http.py:\n  - Set default overall monotonic budget\
+      \ per initialize attempt from start to ADMISSION_WAIT_SECONDS = 45.0 (covering\
+      \ both initial initialize and allowed post-loss recovery initialize).\n  - Keep\
+      \ ADMISSION_POLL_SECONDS = 0.25 unchanged.\n  - Keep HTTP_TIMEOUT_SECONDS =\
+      \ 10.0 unchanged: bound each individual initialize HTTP POST attempt (post_mcp_http)\
+      \ by attempt_deadline = min(overall_deadline, time.monotonic() + HTTP_TIMEOUT_SECONDS)\
+      \ and clamped connect/write/response timeouts = min(HTTP_TIMEOUT_SECONDS, remaining_overall_budget)\
+      \ so no single initialize HTTP I/O exchange (DNS/TCP/TLS/write/response/trickle)\
+      \ can run for 45s.\n  - Keep notifications/initialized (ACK) on its own separate\
+      \ 10.0s (HTTP_TIMEOUT_SECONDS) bound (decoupled from ADMISSION_WAIT_SECONDS\
+      \ = 45.0).\n  - Do NOT extend TLS/trickle/plain-503/business-POST bounds, do\
+      \ NOT add any new timeout CLI or config option, and preserve cancellation, signals,\
+      \ recovery budget (--max-recovery-attempts including 0 and reset on initialized),\
+      \ and strict non-replay of business POSTs.\n- [Discovery Margin Audit] src/tela/commands/connect_cmd.py\
+      \ and src/tela/shell/startup_coordinator.py:\n  - Audit LOCKFILE_WAIT_TIMEOUT_SECONDS\
+      \ = 5.0 (discovery-only; lockfile publishes before provider convergence in serve_cmd.py)\
+      \ under concurrent launches.\n  - Record concrete concurrent launch latency/margin\
+      \ evidence; keep LOCKFILE_WAIT_TIMEOUT_SECONDS = 5.0 unchanged unless concrete\
+      \ concurrency evidence proves failure (and if untouched, do not edit startup_coordinator.py).\n\
+      - [Fast-Feedback Unit & Integration Tests] tests/shell/test_connect_bridge_readiness_contract_freeze.py,\
+      \ tests/shell/test_bridge_http.py, tests/shell/test_connect_bridge_readiness_gaps_red.py,\
+      \ tests/shell/test_connect_cmd.py, tests/integration/test_end_to_end.py:\n \
+      \ - Add fast, deterministic tests using short injected budgets covering: (1)\
+      \ >10s simulated/short-scaled warming convergence (both initial initialize and\
+      \ post-loss recovery initialize); (2) overall admission budget exhaustion; (3)\
+      \ single-attempt 10s / stalled-or-trickling negative control failing promptly\
+      \ at HTTP_TIMEOUT_SECONDS without waiting for the full 45s overall budget; (4)\
+      \ notifications/initialized ACK staying bound to HTTP_TIMEOUT_SECONDS rather\
+      \ than ADMISSION_WAIT_SECONDS; (5) concurrent local discovery lockfile publication\
+      \ margin check.\n\nImplementation Notes (Non-Binding):\n- Inspect full enclosing\
+      \ units (entry..exit) of _Bridge._execute, _mcp_http, _local_endpoint, and discover_or_autostart\
+      \ before editing; apply DSE downward projection without introducing duplicate\
+      \ timeout state or helper wrappers.\n- In _Bridge._execute, separate overall_deadline\
+      \ for \"initialize\" (now + ADMISSION_WAIT_SECONDS) from \"initialized\" (now\
+      \ + HTTP_TIMEOUT_SECONDS), and pass attempt_deadline = min(overall_deadline,\
+      \ time.monotonic() + HTTP_TIMEOUT_SECONDS) as deadline to post_mcp_http on each\
+      \ attempt.\n- Use /Users/tefx/Projects/mcp-tela/.venv/bin/{python,pytest,ruff,mypy}\
+      \ with PYTHONPATH=\"$PWD/src\" MYPYPATH=\"$PWD/src\".\n- Do NOT revive Invar,\
+      \ modify src/tela/cli.py, add any timeout knob, or run tests/repro/soak_cold_start.sh.\n\
+      \nBoundary:\nOwner: software-engineer (isolated worktree). Rollback: worktree-local\
+      \ git revert; no external side effects.\n\nscope.allowed_paths:\n- src/tela/commands/connect_bridge.py\n\
+      - src/tela/commands/bridge_http.py\n- src/tela/commands/connect_cmd.py\n- src/tela/shell/startup_coordinator.py\n\
+      - tests/shell/test_connect_bridge_readiness_contract_freeze.py\n- tests/shell/test_bridge_http.py\n\
+      - tests/shell/test_connect_bridge_readiness_gaps_red.py\n- tests/shell/test_connect_cmd.py\n\
+      - tests/integration/test_end_to_end.py\n\nscope.blocked_paths:\n- plan.yaml\n\
+      - pyproject.toml\n- uv.lock\n- .github/**\n- scripts/ci/**\n- dist/**\n- AGENTS.md\n\
+      - GEMINI.md\n- artifacts/session-expiry-fix/**\n- clients/pi/**\n- tela.yaml*\n\
+      - tests/repro/soak_cold_start.sh\n\nAdmit:\n- Baseline RED witness captured\
+      \ pre-edit proving 10.0s ADMISSION_WAIT_SECONDS fails on >10s warming.\n- ADMISSION_WAIT_SECONDS\
+      \ == 45.0, ADMISSION_POLL_SECONDS == 0.25, HTTP_TIMEOUT_SECONDS == 10.0; each\
+      \ initialize POST attempt is capped by min(10.0, remaining_overall_budget);\
+      \ notifications/initialized ACK remains capped at 10.0s; no new timeout CLI/config\
+      \ option added; TLS/trickle/plain-503/business-POST bounds and recovery/cancellation/non-replay\
+      \ invariants preserved.\n- Concurrent discovery lockfile publication margin\
+      \ audited with concrete measurements; LOCKFILE_WAIT_TIMEOUT_SECONDS kept at\
+      \ 5.0 unless failure is proven.\n- Scoped Ruff, mypy, and affected pytest cone\
+      \ (ordinary and -O) pass cleanly.\n\nRecovery:\n- If an existing test hardcodes\
+      \ 10.0s admission wait semantics, update only the outdated expectation with\
+      \ explicit citation to Binding Ledger Item A without weakening non-replay, cancellation,\
+      \ or per-attempt 10.0s bounds."
+    verification: PYTHONPATH="$PWD/src" MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/ruff
+      check src/tela/commands/connect_bridge.py src/tela/commands/bridge_http.py src/tela/commands/connect_cmd.py
+      src/tela/shell/startup_coordinator.py tests/shell/test_connect_bridge_readiness_contract_freeze.py
+      tests/shell/test_bridge_http.py tests/shell/test_connect_bridge_readiness_gaps_red.py
+      tests/shell/test_connect_cmd.py tests/integration/test_end_to_end.py && PYTHONPATH="$PWD/src"
+      MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/mypy src && PYTHONPATH="$PWD/src"
+      MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/pytest -x -q tests/shell/test_bridge_http.py
+      tests/shell/test_connect_bridge_readiness_contract_freeze.py tests/shell/test_connect_bridge_readiness_gaps_red.py
+      tests/shell/test_connect_cmd.py tests/integration/test_end_to_end.py && PYTHONPATH="$PWD/src"
+      MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/python -O -m pytest
+      -x -q tests/shell/test_bridge_http.py tests/shell/test_connect_bridge_readiness_contract_freeze.py
+      tests/shell/test_connect_bridge_readiness_gaps_red.py tests/shell/test_connect_cmd.py
+      tests/integration/test_end_to_end.py
+    evidence_template: '## Pre-Fix RED Witness
+
+      - Command & output proving ADMISSION_WAIT_SECONDS = 10.0 fails on >10s warming:
+
+
+      ## Implementation & Discovery Margin Audit
+
+      - Commit SHA & modified files:
+
+      - Constants & bounds verified (ADMISSION_WAIT_SECONDS=45.0, ADMISSION_POLL_SECONDS=0.25,
+      HTTP_TIMEOUT_SECONDS=10.0, attempt_deadline cap, separate initialized ACK 10.0s
+      bound):
+
+      - Concurrent discovery lockfile publication margin evidence (LOCKFILE_WAIT_TIMEOUT_SECONDS=5.0
+      decision):
+
+
+      ## Verification
+
+      - Commands & outputs (ruff, mypy, targeted pytest ordinary & -O):
+
+      - Protected-path invariance check (`git diff --stat`):
+
+      - Open Problems / Residual Risk: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - contracts/mcp_admission_transient_503.schema.json
+    - src/tela/commands/connect_bridge.py
+    - src/tela/commands/bridge_http.py
+    - src/tela/commands/connect_cmd.py
+    - src/tela/commands/serve_cmd.py
+    - src/tela/shell/startup_coordinator.py
+    - tests/shell/test_connect_bridge_readiness_contract_freeze.py
+    - tests/shell/test_bridge_http.py
+    - tests/shell/test_connect_bridge_readiness_gaps_red.py
+    - tests/shell/test_connect_cmd.py
+    - tests/integration/test_end_to_end.py
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-14T19:36:37.885670Z'
+    done_at: '2026-12-14T19:49:41.781707+00:00'
+    evidence: 'Commit 264b8529e73e556b2b2e143e0563b3c6c8349e7c: [Pre-Fix RED Witness]
+      ADMISSION_WAIT_SECONDS=10.0 rejected initialize at 10.000s (39 POSTs, MCP_ADMISSION_REJECTED
+      / MCP_REQUEST_TIMEOUT) against 11.0s authenticated warming peer. [Item A] Set
+      ADMISSION_WAIT_SECONDS=45.0 in src/tela/commands/connect_bridge.py while keeping
+      ADMISSION_POLL_SECONDS=0.25 and HTTP_TIMEOUT_SECONDS=10.0; clamped per-attempt
+      initialize POST deadline to min(overall_deadline, now+HTTP_TIMEOUT_SECONDS)
+      and kept notifications/initialized ACK on its separate HTTP_TIMEOUT_SECONDS
+      bound; no new timeout knobs, non-replay/cancellation/recovery preserved. [Discovery
+      Margin Audit] 8 concurrent discover_or_autostart callers against a real serve
+      launch observed lockfile publication in 0.420s with slowest caller returning
+      in 0.445s (4.555s margin under LOCKFILE_WAIT_TIMEOUT_SECONDS=5.0); connect_cmd.py
+      and startup_coordinator.py left unchanged. [Verification] Ruff format/lint pass,
+      mypy 60 source files pass, targeted pytest cone 146/146 (ordinary & -O), full
+      pytest suite 1,421/1,421 (ordinary & -O). Protected paths untouched.'
+  - id: tela03.prerelease_closure.exit_on_session_loss
+    name: Unify epoch termination and implement --exit-on-session-loss on tela connect
+      (Item B)
+    status: done
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver (Binding Ledger — Item B: Unified Epoch Termination\
+      \ & --exit-on-session-loss):\n- [Baseline RED Witness] Before modifying production\
+      \ code, capture and record a deterministic pre-fix RED witness proving that\
+      \ when an established (_Phase.ACTIVE) session terminates while stdin stays open,\
+      \ the bridge stays alive and permanently rejects subsequent requests with MCP_SESSION_REQUIRED.\n\
+      - [Unified Epoch Termination] src/tela/commands/connect_bridge.py:\n  - Unify\
+      \ all epoch-termination paths (_end_epoch across GET non-405 disconnect/error,\
+      \ tools/list cancel/error/no-reply, and fatal POST errors 401/403/404/warming/transport)\
+      \ cleanly without duplicated teardown branches or boolean flag soup.\n  - Wire\
+      \ exit_on_session_loss: bool = False through run_bridge -> forward_stdio_http\
+      \ -> _Bridge.\n  - When exit_on_session_loss=True and an established (_Phase.ACTIVE)\
+      \ session ends:\n    1. Immediately settle any valid delivered responses already\
+      \ received;\n    2. Reject each unsettled pending request at most once (no duplicate\
+      \ error frames);\n    3. Isolate stale worker events (no late deliveries or\
+      \ finishes from retired epochs leak to stdout);\n    4. Cancel in-flight workers\
+      \ and perform bounded best-effort DELETE teardown (SESSION_DELETE_TIMEOUT_SECONDS);\n\
+      \    5. Exit forward_stdio_http promptly so the host observes stdout EOF even\
+      \ while stdin remains open (without waiting for the host's next request), and\
+      \ do NOT perform in-process recovery even when --max-recovery-attempts uses\
+      \ default 3.\n  - Strictly preserve non-trigger and boundary invariants:\n \
+      \   - Never trigger exit on GET 405, normal MCP business errors (isError: true\
+      \ or non-fatal JSON-RPC errors), or first-time uninitialized state (self.session\
+      \ is None before handshake).\n    - Never infer host behavior from client_kind,\
+      \ error text, or DELETE outcome.\n    - Never replay business calls, implicitly\
+      \ re-handshake in-process, or launch processes on session loss.\n    - Preserve\
+      \ default (flag omitted / exit_on_session_loss=False) behavior completely: same-pipe\
+      \ re-handshake and --max-recovery-attempts (including 0 and ACK reset).\n- [CLI\
+      \ & Wiring] src/tela/cli.py and src/tela/commands/connect_cmd.py:\n  - Expose\
+      \ explicit CLI flag --exit-on-session-loss (action=\"store_true\", default False)\
+      \ on `tela connect`, with clear English help text.\n  - Wire exit_on_session_loss\
+      \ through connect_command -> run_bridge -> forward_stdio_http.\n- [Error Catalog\
+      \ Parity] contracts/errors.yaml (conditional):\n  - Reuse existing catalog codes\
+      \ (or clean EOF return) where appropriate; if any new Tela symbolic error code\
+      \ is introduced, register it in contracts/errors.yaml so tests/test_contract_schemas.py::test_error_catalog_matches_shipped_tela_codes\
+      \ passes with 1-to-1 parity.\n- [Unit, CLI & Integration Tests] tests/shell/test_cli_wiring.py,\
+      \ tests/shell/test_connect_cmd.py, tests/shell/test_connect_bridge_readiness_contract_freeze.py,\
+      \ tests/shell/test_connect_recovery_red.py, tests/shell/test_adr008_connect_survival.py,\
+      \ tests/integration/test_end_to_end.py, tests/test_contract_schemas.py:\n  -\
+      \ Add discriminating proofs covering: CLI flag parsing/default/forwarding; every\
+      \ unified epoch-termination trigger under --exit-on-session-loss (GET non-405\
+      \ disconnect/error, tools/list cancel/error/no-reply, fatal POST 401/403/404/warming/transport)\
+      \ exiting promptly with stdout EOF while stdin stays open; valid delivered response\
+      \ settled + unsettled pending requests rejected at most once + stale worker\
+      \ event isolation + bounded DELETE teardown; non-triggers (GET 405, MCP business\
+      \ isError:true / non-fatal JSON-RPC error, pre-handshake uninitialized request);\
+      \ independence from client_kind/error text/DELETE failure; no in-process recovery/replay/re-handshake/launch\
+      \ under --exit-on-session-loss even with default --max-recovery-attempts=3;\
+      \ and unchanged default mode (flag omitted) same-pipe re-handshake and --max-recovery-attempts\
+      \ (0, reset on ACK).\n\nImplementation Notes (Non-Binding):\n- Inspect full\
+      \ enclosing units (entry..exit) of _Bridge.{input,delivery,finished,_retire_session,_end_epoch,close},\
+      \ forward_stdio_http, run_bridge, connect_command, and cli.main before editing.\n\
+      - Watch event-loop settlement carefully: when _end_epoch triggers session-loss\
+      \ exit inside input()/delivery()/finished(), make sure the main event loop in\
+      \ forward_stdio_http returns immediately after writing any valid delivered response\
+      \ and single pending rejections without waiting for _InputClosed on stdin, while\
+      \ bridge.close() joins workers and bounded teardown cleanly and InterruptibleStdin\
+      \ wakes on bridge.stop.set().\n- Check attachment/runtime event reporting in\
+      \ run_bridge finally block so exit-on-session-loss closes cleanly with no hanging\
+      \ threads or leaked locks.\n- Use /Users/tefx/Projects/mcp-tela/.venv/bin/{python,pytest,ruff,mypy}\
+      \ with PYTHONPATH=\"$PWD/src\" MYPYPATH=\"$PWD/src\".\n- Do NOT revive Invar,\
+      \ touch clients/pi/**, or run tests/repro/soak_cold_start.sh.\n\nBoundary:\n\
+      Owner: software-engineer (isolated worktree). Rollback: worktree-local git revert;\
+      \ no external side effects.\n\nscope.allowed_paths:\n- src/tela/commands/connect_bridge.py\n\
+      - src/tela/commands/connect_cmd.py\n- src/tela/cli.py\n- contracts/errors.yaml\n\
+      - tests/shell/test_cli_wiring.py\n- tests/shell/test_connect_cmd.py\n- tests/shell/test_connect_bridge_readiness_contract_freeze.py\n\
+      - tests/shell/test_connect_recovery_red.py\n- tests/shell/test_adr008_connect_survival.py\n\
+      - tests/integration/test_end_to_end.py\n- tests/test_contract_schemas.py\n\n\
+      scope.blocked_paths:\n- plan.yaml\n- pyproject.toml\n- uv.lock\n- .github/**\n\
+      - scripts/ci/**\n- dist/**\n- AGENTS.md\n- GEMINI.md\n- artifacts/session-expiry-fix/**\n\
+      - clients/pi/**\n- tela.yaml*\n- tests/repro/soak_cold_start.sh\n\nAdmit:\n\
+      - Baseline RED witness captured pre-edit proving active session loss with open\
+      \ stdin leaves bridge alive and returns MCP_SESSION_REQUIRED.\n- All epoch-termination\
+      \ paths in connect_bridge.py are cleanly unified; --exit-on-session-loss is\
+      \ wired end-to-end (default False).\n- Discriminating tests prove prompt stdout\
+      \ EOF with open stdin across all active epoch-loss triggers, exact-once pending\
+      \ rejection, delivered-response preservation, stale-worker isolation, bounded\
+      \ DELETE, all non-triggers (GET 405, business errors, pre-handshake), zero reliance\
+      \ on client_kind/error text/DELETE outcome, zero replay/in-process recovery\
+      \ when enabled, and 100% preserved default behavior when omitted.\n- tests/test_contract_schemas.py,\
+      \ scoped Ruff, mypy, and affected pytest cone (ordinary and -O) pass cleanly.\n\
+      \nRecovery:\n- If run_bridge exit status or error code interacts with existing\
+      \ attachment-lifecycle tests, verify contracts/errors.yaml and ADR-008 lifecycle\
+      \ expectations before altering any test assertions; never weaken default-mode\
+      \ survival or non-replay guarantees."
+    verification: PYTHONPATH="$PWD/src" MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/ruff
+      check src/tela/commands/connect_bridge.py src/tela/commands/connect_cmd.py src/tela/cli.py
+      tests/shell/test_cli_wiring.py tests/shell/test_connect_cmd.py tests/shell/test_connect_bridge_readiness_contract_freeze.py
+      tests/shell/test_connect_recovery_red.py tests/shell/test_adr008_connect_survival.py
+      tests/integration/test_end_to_end.py tests/test_contract_schemas.py && PYTHONPATH="$PWD/src"
+      MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/mypy src && PYTHONPATH="$PWD/src"
+      MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/pytest -x -q tests/test_contract_schemas.py
+      tests/shell/test_cli_wiring.py tests/shell/test_connect_cmd.py tests/shell/test_connect_bridge_readiness_contract_freeze.py
+      tests/shell/test_connect_recovery_red.py tests/shell/test_adr008_connect_survival.py
+      tests/integration/test_end_to_end.py && PYTHONPATH="$PWD/src" MYPYPATH="$PWD/src"
+      /Users/tefx/Projects/mcp-tela/.venv/bin/python -O -m pytest -x -q tests/test_contract_schemas.py
+      tests/shell/test_cli_wiring.py tests/shell/test_connect_cmd.py tests/shell/test_connect_bridge_readiness_contract_freeze.py
+      tests/shell/test_connect_recovery_red.py tests/shell/test_adr008_connect_survival.py
+      tests/integration/test_end_to_end.py
+    evidence_template: '## Pre-Fix RED Witness
+
+      - Command & output proving active session loss with open stdin leaves bridge
+      alive rejecting with MCP_SESSION_REQUIRED:
+
+
+      ## Implementation & DSE Closure
+
+      - Commit SHA & modified files:
+
+      - Unified _end_epoch triggers & exit-on-session-loss settlement proof (delivered
+      response settled, single rejection per pending request, stale worker isolation,
+      bounded DELETE, prompt stdout EOF with open stdin):
+
+      - Non-trigger & default-mode preservation summary:
+
+      - contracts/errors.yaml disposition (reused existing code / clean EOF / added
+      code):
+
+
+      ## Verification
+
+      - Commands & outputs (ruff, mypy, test_contract_schemas.py, targeted pytest
+      ordinary & -O):
+
+      - Protected-path invariance check (`git diff --stat`):
+
+      - Open Problems / Residual Risk: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - contracts/errors.yaml
+    - src/tela/commands/connect_bridge.py
+    - src/tela/commands/connect_cmd.py
+    - src/tela/cli.py
+    - tests/shell/test_cli_wiring.py
+    - tests/shell/test_connect_cmd.py
+    - tests/shell/test_connect_bridge_readiness_contract_freeze.py
+    - tests/shell/test_connect_recovery_red.py
+    - tests/shell/test_adr008_connect_survival.py
+    - tests/integration/test_end_to_end.py
+    - tests/test_contract_schemas.py
+    depends_on:
+    - tela03.prerelease_closure.cold_admission_budget
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-14T19:49:47.860125Z'
+    done_at: '2026-12-14T20:07:00.176485+00:00'
+    evidence: 'Commit 90443f5a3e4bcf3ccf8a0d2b34473ce122935328: [Pre-Fix RED Witness]
+      Under ca443018 with stdin open after live session revocation, tela connect stayed
+      alive and rejected follow-up requests (ids 4 & 6) with MCP_SESSION_REQUIRED;
+      CLI rejected --exit-on-session-loss with exit 2. [Item B] Unified all epoch-termination
+      paths in src/tela/commands/connect_bridge.py:_end_epoch (tools/list cancel,
+      tools/list JSON-RPC error, GET non-405 disconnect/error, tools/list missing
+      response, fatal POST 401/403/404/warming/transport); exposed --exit-on-session-loss
+      on tela connect (src/tela/cli.py -> connect_cmd.py -> run_bridge -> forward_stdio_http,
+      default False). When enabled on an active session loss, preserves valid delivered
+      responses, rejects unsettled pending requests once, isolates stale events, cancels
+      workers, runs bounded 1s DELETE teardown, sets stop, and exits forward_stdio_http
+      immediately with stdout EOF while stdin stays open without in-process recovery,
+      replay, or replacement launch. Non-triggers (GET 405, business isError:true/JSON-RPC
+      error, pre-handshake uninitialized) and default-mode recovery (--max-recovery-attempts
+      incl. 0 & reset) preserved; independent of client_kind/error prose/DELETE outcome.
+      [Verification] Ruff format/lint pass, mypy 60 source files pass, test cone (incl.
+      test_contract_schemas & Core purity) 250/250 ordinary & -O, full suite 1,450/1,450
+      ordinary & -O.'
+  - id: tela03.prerelease_closure.consolidate_acceptance
+    name: Synchronize English docs, pass full CI/coverage, and run clean-wheel & live
+      Pi 1.10.0 acceptance
+    status: done
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver (Docs Parity, Full CI, Coverage & Live Clean-Wheel\
+      \ + Pi 1.10.0 Acceptance):\n- [Docs Parity] Synchronize tracked English documentation\
+      \ in docs/INTERFACES.md, docs/USAGE.md, docs/DESIGN.md, and docs/CONFIRMED-SURFACE-CONTRACT.md:\n\
+      \  - Update cold-admission documentation to reflect the 45.0s overall monotonic\
+      \ budget per initialize attempt (0.25s poll, 10.0s per-attempt HTTP cap, separate\
+      \ 10.0s notifications/initialized ACK bound, no new timeout knob).\n  - Document\
+      \ `tela connect --exit-on-session-loss` (default False), unified epoch-termination\
+      \ semantics, preserved default re-handshake behavior, and clearly distinguish\
+      \ S1 `--exit-on-session-loss` host reconnection from S3 (making NO automatic\
+      \ S3 recovery promise).\n  - Verify contracts/errors.yaml parity and confirm\
+      \ legacy lock/audit paths use isolated HOME migration only (no cross-repo or\
+      \ compatibility edits).\n- [Full Shared-Surface CI Barrier] Run both modes of\
+      \ scripts/ci/mcp_tela_shared_surface_gate.py using /Users/tefx/Projects/mcp-tela/.venv/bin/python\
+      \ with PYTHONPATH=\"$PWD/src\" MYPYPATH=\"$PWD/src\":\n  - `expected-red` (proving\
+      \ schema/producer drift detection)\n  - `green` (Ruff, mypy, Core purity, full\
+      \ ordinary pytest, full `-O` pytest)\n- [Subprocess-Inclusive Coverage] Measure\
+      \ subprocess-inclusive coverage across all modified production modules (src/tela/commands/connect_bridge.py,\
+      \ src/tela/commands/bridge_http.py, src/tela/commands/connect_cmd.py, src/tela/cli.py,\
+      \ and src/tela/shell/startup_coordinator.py if modified) using a temporary coverage\
+      \ data file strictly outside the repo checkout.\n- [Isolated Clean-Wheel Host\
+      \ Acceptance] Build a fresh temporary wheel into a temp directory under /tmp\
+      \ (NEVER modifying dist/mcp_tela-0.3.0-py3-none-any.whl or /tmp/tela-0.3.0-sdist-candidate/),\
+      \ install into a clean isolated venv, and run both live host acceptance suites\
+      \ with isolated temporary HOME directories:\n  1. Item A real-duration & discovery\
+      \ margin suite:\n     - Real >10s (e.g., ~12s) cold-warming convergence succeeds;\n\
+      \     - Real ~27s cold-warming convergence succeeds;\n     - Overall admission\
+      \ budget exhaustion fails cleanly at the budget boundary;\n     - Mid-wait stalled\
+      \ single-attempt negative control fails promptly at the 10.0s per-attempt HTTP\
+      \ bound without consuming the full 45s budget;\n     - Concurrent local discovery\
+      \ lockfile publication margin check succeeds under concurrent launches.\n  2.\
+      \ Item B real Pi 1.10.0 (/Users/tefx/.pi/agent/bin/pi) S1 live acceptance (NO\
+      \ mocking or faking Pi, NO edits to ~/.pi/**):\n     - Isolated temporary HOME\
+      \ with clean wheel `tela` binary configured as a Pi MCP stdio server using default\
+      \ options + `--exit-on-session-loss`;\n     - Execute first tool call against\
+      \ a real local downstream provider recording verifiable side-effect/invocation\
+      \ count -> succeeds (count = 1);\n     - Trigger `tela stop` / abnormal gateway\
+      \ disconnect while the Pi session stays alive -> observe Pi reports server `disconnected`\
+      \ (does NOT hang or loop on MCP_SESSION_REQUIRED);\n     - Issue a second, new\
+      \ tool call in the SAME Pi session WITHOUT `/reload` -> observe Pi restarts\
+      \ `tela connect`, completes fresh handshake, `tools/list` succeeds, new tool\
+      \ call succeeds, and the prior tool call's side effects are NOT duplicated (prior\
+      \ call count remains 1, second call count is 1).\n- [Cleanup & Hygiene] Delete\
+      \ all temporary wheel/venv/HOME/coverage artifacts in finally and verify `git\
+      \ status --porcelain` is empty and all forbidden/protected surfaces are untouched\
+      \ (`git diff --stat 2bf854794961bf2faa196674ab4800f7e10f76bd..HEAD`).\n\nImplementation\
+      \ Notes (Non-Binding):\n- Keep all temp build outputs (`--out-dir /tmp/...`),\
+      \ isolated venvs, isolated HOME dirs, and coverage `--data-file` strictly outside\
+      \ the repo worktree.\n- For subprocess-inclusive coverage, configure a temp\
+      \ `.pth` / `COVERAGE_PROCESS_START` inside the temporary directory and combine\
+      \ data files outside the repo before reporting, removing all temp files on exit.\n\
+      - Run live Pi 1.10.0 acceptance cleanly with isolated `HOME=/tmp/...` (never\
+      \ writing to or mutating `~/.pi/**`); inspect Pi's actual live session output/events/provider\
+      \ log as concrete receipts.\n- Do NOT revive Invar, modify `clients/pi/**`,\
+      \ touch `dist/mcp_tela-0.3.0-py3-none-any.whl` or `/tmp/tela-0.3.0-sdist-candidate/`,\
+      \ change package version `0.3.0`, or run `tests/repro/soak_cold_start.sh`.\n\
+      \nBoundary:\nOwner: software-engineer (isolated worktree). Rollback: worktree-local\
+      \ git revert; temporary dirs deleted in finally.\n\nscope.allowed_paths:\n-\
+      \ docs/INTERFACES.md\n- docs/USAGE.md\n- docs/DESIGN.md\n- docs/CONFIRMED-SURFACE-CONTRACT.md\n\
+      - contracts/errors.yaml\n- src/tela/commands/connect_bridge.py\n- src/tela/commands/bridge_http.py\n\
+      - src/tela/commands/connect_cmd.py\n- src/tela/shell/startup_coordinator.py\n\
+      - src/tela/cli.py\n- tests/integration/test_end_to_end.py\n- tests/shell/test_cli_wiring.py\n\
+      - tests/shell/test_connect_cmd.py\n- tests/shell/test_bridge_http.py\n- tests/shell/test_connect_bridge_readiness_contract_freeze.py\n\
+      - tests/shell/test_connect_bridge_readiness_gaps_red.py\n- tests/shell/test_connect_recovery_red.py\n\
+      - tests/shell/test_adr008_connect_survival.py\n- tests/test_contract_schemas.py\n\
+      \nscope.blocked_paths:\n- plan.yaml\n- pyproject.toml\n- uv.lock\n- .github/**\n\
+      - scripts/ci/**\n- dist/**\n- AGENTS.md\n- GEMINI.md\n- artifacts/session-expiry-fix/**\n\
+      - clients/pi/**\n- tela.yaml*\n- tests/repro/soak_cold_start.sh\n\nAdmit:\n\
+      - All 4 tracked English docs (INTERFACES.md, USAGE.md, DESIGN.md, CONFIRMED-SURFACE-CONTRACT.md)\
+      \ accurately reflect Items A & B with explicit S1 vs S3 distinction and zero\
+      \ automatic S3 recovery promise.\n- scripts/ci/mcp_tela_shared_surface_gate.py\
+      \ expected-red and green (Ruff, mypy, Core purity, ordinary & -O full pytest)\
+      \ exit 0.\n- Subprocess-inclusive coverage report recorded for all modified\
+      \ production modules.\n- Isolated clean-wheel host acceptance passes for: (1)\
+      \ real >10s & ~27s cold-warming convergence, overall exhaustion, mid-wait 10s\
+      \ stalled-attempt negative control, and concurrent discovery publication margin;\
+      \ and (2) real Pi 1.10.0 (/Users/tefx/.pi/agent/bin/pi) S1 live session-loss\
+      \ -> disconnected -> same-session reconnect without /reload -> tools/list &\
+      \ second tool call succeed with zero duplicate side effects from first call.\n\
+      - Repo working tree is clean and all forbidden/protected surfaces and release\
+      \ artifacts remain byte-identical.\n\nRecovery:\n- If live clean-wheel or Pi\
+      \ 1.10.0 acceptance uncovers a seam defect in Item A or B, fix it cleanly within\
+      \ scope.allowed_paths, add a deterministic regression test, and rerun the full\
+      \ CI + clean-wheel + Pi 1.10.0 acceptance barrier before completing."
+    verification: PYTHONPATH="$PWD/src" MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/python
+      scripts/ci/mcp_tela_shared_surface_gate.py expected-red && PYTHONPATH="$PWD/src"
+      MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/python scripts/ci/mcp_tela_shared_surface_gate.py
+      green && git status --porcelain && git diff --stat 2bf854794961bf2faa196674ab4800f7e10f76bd..HEAD
+    evidence_template: '## Documentation & Contract Parity
+
+      - Commit SHA & modified docs/files:
+
+      - S1 vs S3 distinction & no-automatic-S3-recovery verification:
+
+
+      ## Full Shared-Surface CI & Coverage
+
+      - `scripts/ci/mcp_tela_shared_surface_gate.py expected-red` receipt:
+
+      - `scripts/ci/mcp_tela_shared_surface_gate.py green` receipt (Ruff, mypy, Core
+      purity, ordinary & -O full pytest counts):
+
+      - Subprocess-inclusive coverage table across modified modules:
+
+
+      ## Isolated Clean-Wheel Host Acceptance
+
+      - Item A real-duration receipts (>10s convergence timing, ~27s convergence timing,
+      overall exhaustion, mid-wait 10s stalled-attempt negative control, concurrent
+      discovery publication margin):
+
+      - Item B live Pi 1.10.0 (/Users/tefx/.pi/agent/bin/pi) S1 receipt (isolated
+      HOME, clean wheel, call 1 success + side-effect count=1, tela stop/disconnect
+      -> Pi `disconnected`, call 2 in SAME session without `/reload` -> restart `tela
+      connect` + re-handshake + `tools/list` + call 2 success, prior call side-effect
+      count still 1):
+
+
+      ## Protected-Scope & Hygiene Check
+
+      - `git status --porcelain` (must be empty) & `git diff --stat 2bf854794961bf2faa196674ab4800f7e10f76bd..HEAD`:
+
+      - Confirmation that dist/mcp_tela-0.3.0-py3-none-any.whl, /tmp/tela-0.3.0-sdist-candidate/,
+      ~/.pi/**, and all blocked_paths are untouched:
+
+      - Open Problems / Residual Risk: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - docs/USAGE.md
+    - docs/DESIGN.md
+    - docs/CONFIRMED-SURFACE-CONTRACT.md
+    - contracts/errors.yaml
+    - scripts/ci/mcp_tela_shared_surface_gate.py
+    - src/tela/commands/connect_bridge.py
+    - src/tela/commands/bridge_http.py
+    - src/tela/commands/connect_cmd.py
+    - src/tela/shell/startup_coordinator.py
+    - src/tela/cli.py
+    - tests/integration/test_end_to_end.py
+    - tests/test_contract_schemas.py
+    depends_on:
+    - tela03.prerelease_closure.exit_on_session_loss
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-14T20:07:08.532231Z'
+    done_at: '2026-12-14T20:26:57.664290+00:00'
+    evidence: 'Commit d3684cd3b32427f3f37b73f9a9d9b990d966506c: [Docs Parity] Synced
+      docs/INTERFACES.md, docs/USAGE.md, docs/DESIGN.md, and docs/CONFIRMED-SURFACE-CONTRACT.md
+      (45.0s overall admission budget, 0.25s poll, min(10.0s, remaining) HTTP cap,
+      separate 10.0s ACK bound, no new timeout knob, --exit-on-session-loss triggers/non-triggers,
+      default same-pipe recovery preserved, explicit S1 vs S3 distinction with zero
+      automatic S3 recovery promise, isolated HOME cutover without touching legacy
+      lock/audit). [CI] expected-red exit 0; green exit 0 (Ruff, mypy 60 files, Core
+      purity, 1,450 ordinary & 1,450 -O passed; test_contract_schemas 27 passed).
+      [Subprocess Coverage] 234 shards across 208 tests: connect_bridge.py 89% (150/182
+      branches), bridge_http.py 94% (117/132), connect_cmd.py 76% (46/70), cli.py
+      97% (28/30). [Isolated Clean-Wheel Acceptance] Real cold warming converged in
+      12.042s & 27.346s (ACK + tools/list); 45.011s overall budget exhausted cleanly
+      (MCP_ADMISSION_REJECTED, EOF with stdin open); mid-wait stalled second HTTP
+      attempt stopped at 10.002s (10.594s overall) without retry; 4 concurrent bridges
+      shared one gateway with 0.631s publication (4.369s margin). [Live Pi 1.10.0
+      S1] Real installed Pi 1.10.0 with isolated HOME and clean-wheel tela connect
+      --exit-on-session-loss reported disconnected after tela stop and SIGKILL, then
+      same Pi session without /reload spawned fresh connect (PIDs 9859->9878, 9913->9924),
+      re-handshook, relisted tools, and executed second call with exact 1x first and
+      1x second effects. Temp files removed; clean git status.'
+  - id: tela03.prerelease_closure.gate
+    name: Independent FULL PHASE_GATE for pre-release closure (Items A & B)
+    status: done
+    description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
+      - Independent terminal FULL PHASE_GATE verification (`gate.report.v2`, `review_mode:\
+      \ FULL`) bound to the converged HEAD against phase baseline `2bf854794961bf2faa196674ab4800f7e10f76bd..HEAD`.\n\
+      - Audit full enclosing units (`entry..exit`) of all modified production, contract,\
+      \ doc, and test files against Binding Ledger Items A & B and Law I/II/III/IV\
+      \ DSE invariants:\n  1. Item A (45s Cold-Admission Overall Budget & Discovery\
+      \ Audit): verify `ADMISSION_WAIT_SECONDS = 45.0`, `ADMISSION_POLL_SECONDS =\
+      \ 0.25`, `HTTP_TIMEOUT_SECONDS = 10.0`, per-attempt `attempt_deadline = min(overall_deadline,\
+      \ time.monotonic() + HTTP_TIMEOUT_SECONDS)` bounding each `initialize` HTTP\
+      \ POST (including DNS/TCP/TLS/write/response/trickle), separate 10.0s bound\
+      \ for `notifications/initialized` ACK, no new timeout CLI/config knob, no extension\
+      \ of TLS/trickle/plain-503/business-POST bounds, preserved cancellation/signals/recovery\
+      \ budget/non-replay, and concurrent discovery publication margin evidence (`LOCKFILE_WAIT_TIMEOUT_SECONDS\
+      \ = 5.0` kept unchanged unless failure proven).\n  2. Item B (Unified Epoch\
+      \ Termination & `--exit-on-session-loss`): verify unified `_end_epoch` handling\
+      \ across all triggers (`GET` non-405 disconnect/error, `tools/list` cancel/error/no-reply,\
+      \ fatal POST `401/403/404/warming/transport`), CLI wiring through `cli.py ->\
+      \ connect_cmd.py -> run_bridge -> forward_stdio_http` (default `False`), prompt\
+      \ stdout EOF while `stdin` stays open when an active session ends under `--exit-on-session-loss`,\
+      \ valid delivered responses settled, exact-once pending rejection, stale worker\
+      \ isolation, bounded best-effort `DELETE`, non-triggers (`GET 405`, business\
+      \ `isError:true` / non-fatal JSON-RPC errors, pre-handshake uninitialized),\
+      \ independence from `client_kind`/error text/`DELETE` outcome, no replay/in-process\
+      \ recovery/re-handshake/launch when enabled, and 100% preserved default mode\
+      \ when omitted.\n  3. Docs & Contract Parity: verify `docs/INTERFACES.md`, `docs/USAGE.md`,\
+      \ `docs/DESIGN.md`, `docs/CONFIRMED-SURFACE-CONTRACT.md` (explicit S1 vs S3\
+      \ distinction, zero automatic S3 recovery promise), and `contracts/errors.yaml`\
+      \ parity.\n  4. Protected-Scope Invariance: verify zero changes to `main`, `v0.3.0`\
+      \ tag (`47356a4e`), package version (`0.3.0`), `dist/mcp_tela-0.3.0-py3-none-any.whl`,\
+      \ `/tmp/tela-0.3.0-sdist-candidate/`, `tela.yaml*`, other repos, `clients/pi/**`,\
+      \ `AGENTS.md`, `GEMINI.md`, `artifacts/session-expiry-fix/**`, `pyproject.toml`,\
+      \ `uv.lock`, `.github/**`, `scripts/ci/**`, or `~/.pi/**`; zero Invar revival;\
+      \ and `tests/repro/soak_cold_start.sh` not run.\n- Independently execute and\
+      \ record receipts on converged HEAD using `/Users/tefx/Projects/mcp-tela/.venv/bin/python`\
+      \ with `PYTHONPATH=\"$PWD/src\" MYPYPATH=\"$PWD/src\"`:\n  1. `scripts/ci/mcp_tela_shared_surface_gate.py\
+      \ expected-red` and `green` (Ruff, mypy, Core purity, ordinary and `-O` full\
+      \ pytest);\n  2. Subprocess-inclusive coverage across all modified production\
+      \ modules (temp `--data-file` outside repo);\n  3. Isolated clean temporary\
+      \ wheel build + clean venv install + isolated `HOME` running:\n     (a) real\
+      \ >10s and ~27s cold-warming convergence + overall exhaustion + mid-wait 10s\
+      \ stalled-attempt negative control + concurrent discovery publication margin\
+      \ check;\n     (b) live **Pi 1.10.0** (`/Users/tefx/.pi/agent/bin/pi`) S1 with\
+      \ isolated `HOME`, clean installed wheel, default options + `--exit-on-session-loss`:\
+      \ call 1 succeeds -> `tela stop`/disconnect -> Pi observes `disconnected` ->\
+      \ next new call in the same Pi session without `/reload` restarts `tela connect`,\
+      \ re-handshakes, `tools/list` succeeds, and prior call side effects are not\
+      \ duplicated.\n\nImplementation Notes (Non-Binding):\n- Strictly read-only with\
+      \ respect to the repository working tree and `~/.pi/**`.\n- Keep all temporary\
+      \ wheel, venv, isolated HOME, coverage, and gate report files under `/tmp/...`\
+      \ and clean up scratch artifacts (preserving only the requested gate report\
+      \ path if specified by caller).\n- Do NOT revive Invar or run `tests/repro/soak_cold_start.sh`.\n\
+      \nBoundary:\nOwner: gate-reviewer (read-only repo authority). Rollback: read-only\
+      \ step; delete temp directories on exit.\n\nscope.allowed_paths: []\n\nscope.blocked_paths:\n\
+      - \"**\"\n\nAdmit:\n- Independent `gate.report.v2` (`review_mode: FULL`) verdict\
+      \ is `PASS` with zero unresolved blockers, zero open problems, and residual\
+      \ risk `none`.\n- All requirements (Item A, Item B, Docs/Contracts Parity, CI\
+      \ expected-red/green, subprocess-inclusive coverage, clean-wheel real >10s/~27s\
+      \ & negative controls + discovery margin, live Pi 1.10.0 S1 acceptance, and\
+      \ protected-scope invariance) are independently PROVEN.\n\nRecovery:\n- On FAIL,\
+      \ emit an actionable counterexample ledger in `gate.report.v2` so the Orchestrator\
+      \ can defer this gate and schedule a bounded repair step without reopening completed\
+      \ history."
+    verification: git status --porcelain && git diff --stat 2bf854794961bf2faa196674ab4800f7e10f76bd..HEAD
+      && git rev-parse v0.3.0 && PYTHONPATH="$PWD/src" MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/python
+      scripts/ci/mcp_tela_shared_surface_gate.py expected-red && PYTHONPATH="$PWD/src"
+      MYPYPATH="$PWD/src" /Users/tefx/Projects/mcp-tela/.venv/bin/python scripts/ci/mcp_tela_shared_surface_gate.py
+      green
+    evidence_template: '## Independent FULL Gate Verdict (`gate.report.v2`)
+
+      - Target Commit SHA & Baseline Range (`2bf854794961bf2faa196674ab4800f7e10f76bd..HEAD`):
+
+      - Gate Report Artifact & Validation Receipt:
+
+      - Overall Verdict (`PASS` / `FAIL`):
+
+
+      ## Independent Verification Receipts
+
+      - `scripts/ci/mcp_tela_shared_surface_gate.py expected-red` & `green` (Ruff,
+      mypy, Core purity, ordinary & -O pytest):
+
+      - Subprocess-inclusive coverage across modified modules:
+
+      - Clean-wheel Item A real >10s & ~27s convergence + exhaustion + 10s stalled
+      control + concurrent discovery margin:
+
+      - Clean-wheel live Pi 1.10.0 S1 acceptance (call 1 -> stop/disconnect -> `disconnected`
+      -> same-session reconnect without `/reload` -> `tools/list` & call 2 -> zero
+      duplicate side effects):
+
+      - Protected-scope & tag/artifact invariance (`git status --porcelain`, `git
+      diff --stat`, `v0.3.0` tag check, dist/sdist check):
+
+      - Open Problems / Residual Risk: none'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - docs/USAGE.md
+    - docs/DESIGN.md
+    - docs/CONFIRMED-SURFACE-CONTRACT.md
+    - contracts/errors.yaml
+    - contracts/mcp_admission_transient_503.schema.json
+    - scripts/ci/mcp_tela_shared_surface_gate.py
+    depends_on:
+    - tela03.prerelease_closure.consolidate_acceptance
+    agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-14T20:27:07.063426Z'
+    done_at: '2026-12-14T20:51:28.475098+00:00'
+    evidence: 'Independent FULL PHASE_GATE PASS at git:3f5e46a656f5f63d24a80738ccaa600befb2e65a
+      (/tmp/tela03-prerelease_closure-gate-report.json, validated exit 0 against /tmp/tela03-prerelease_closure-gate-binding.json:
+      valid=true, binding_checked=true, POSITIVE_GATE_EVIDENCE). All 9 requirements
+      PROVEN with 0 findings and 0 warnings: Item A 45.0s overall budget with min(10.0s,
+      remaining) per-attempt cap and separate 10.0s ACK bound, 8-caller concurrent
+      discovery margin (>=2.283s under 5.0s), Item B unified _end_epoch + --exit-on-session-loss
+      (default False) prompt stdout EOF with open stdin and preserved default recovery/non-triggers,
+      4 docs synced with explicit S1 vs S3 distinction, expected-red exit 0, green
+      exit 0 (Ruff, mypy 60 files, Core purity, 1,450 ordinary & 1,450 -O passed),
+      subprocess-inclusive coverage 88% (connect_bridge 89%, bridge_http 92%, connect_cmd
+      74%, cli 95%), clean-wheel acceptance (12.437s & 27.501s warming convergence,
+      44.997s exhaustion, 10.002s stalled attempt, 8-caller concurrent CLI), and live
+      Pi 1.10.0 S1 session-loss -> disconnected -> same-session reconnect without
+      /reload (PIDs 50526->50548->50568, exact 1x side-effect count). Protected scope/main/v0.3.0/dist/candidate
+      sdist untouched.'

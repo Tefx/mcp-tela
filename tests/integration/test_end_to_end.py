@@ -26,6 +26,7 @@ from starlette.responses import Response, StreamingResponse
 from test_mcp_auth_wire import INIT, Authority, initialize, rpc
 from test_mcp_session_recovery import messages
 from tela import __version__
+from tela.commands.connect_bridge import ADMISSION_WAIT_SECONDS
 from tela.core.models import LockfileData, VerifiedGrant
 from tela.shell import gateway, gateway_runtime, lockfile
 from tela.shell.connection_reaper import ConnectionReaper
@@ -122,14 +123,23 @@ class Runtime:
         *args: str | Path,
         cwd: Path | None = None,
         home: Path | None = None,
+        prelude: str = "",
     ) -> AsyncIterator[asyncio.subprocess.Process]:
         optimize = ["-O"] if sys.flags.optimize else []
+        entrypoint = (
+            [
+                "-c",
+                prelude
+                + "\nimport runpy; runpy.run_module('tela', run_name='__main__')",
+            ]
+            if prelude
+            else ["-m", "tela"]
+        )
         with (self.root / f"{command}.stderr").open("ab") as stderr:
             child = await asyncio.create_subprocess_exec(
                 sys.executable,
                 *optimize,
-                "-m",
-                "tela",
+                *entrypoint,
                 command,
                 *map(str, args),
                 cwd=cwd or self.root,
@@ -207,6 +217,7 @@ class Runtime:
         config: str | Path | None = None,
         *args: str,
         home: Path | None = None,
+        prelude: str = "",
     ):
         return self.process(
             "connect",
@@ -216,6 +227,7 @@ class Runtime:
             self.root / name,
             *args,
             home=home,
+            prelude=prelude,
         )
 
     @asynccontextmanager
@@ -824,6 +836,19 @@ def test_discovery_precedes_warming_admission_and_bridge_converges(tmp_path, lim
 
 @pytest.mark.parametrize("end", ["timeout", "interrupt", "plain_503"])
 def test_bridge_settles_while_gateway_stays_warming(tmp_path, end):
+    # Binding Ledger Item A: 45s overall in production; use short independent
+    # budgets to exercise real CLI expiry without holding the provider for 45s.
+    assert ADMISSION_WAIT_SECONDS == 45.0
+    admission_wait = 0.9
+    prelude = (
+        "from tela.commands import connect_bridge\n"
+        f"connect_bridge.ADMISSION_WAIT_SECONDS = {admission_wait}\n"
+        "connect_bridge.ADMISSION_POLL_SECONDS = 0.075\n"
+        "connect_bridge.HTTP_TIMEOUT_SECONDS = 0.35"
+        if end == "timeout"
+        else ""
+    )
+
     async def run():
         runtime = Runtime(tmp_path)
         async with (
@@ -833,7 +858,7 @@ def test_bridge_settles_while_gateway_stays_warming(tmp_path, end):
                 home,
                 posts,
             ),
-            runtime.bridge("dev", home=home) as bridge,
+            runtime.bridge("dev", home=home, prelude=prelude) as bridge,
         ):
             start = monotonic()
             await send(bridge, "initialize", INIT["params"], identity=1)
@@ -842,14 +867,14 @@ def test_bridge_settles_while_gateway_stays_warming(tmp_path, end):
             if end == "interrupt":
                 bridge.send_signal(signal.SIGINT)
             else:
-                response = await receive(bridge, timeout=12 if end == "timeout" else 6)
+                response = await receive(bridge, timeout=3 if end == "timeout" else 6)
                 assert response["id"] == 1
                 assert response["error"]["data"]["code"] == "MCP_ADMISSION_REJECTED"
                 if end == "timeout":
                     assert response["error"]["message"] == (
                         "MCP_REQUEST_TIMEOUT: admission deadline expired"
                     )
-                    assert monotonic() - start >= 9.5
+                    assert monotonic() - start >= admission_wait
                 else:
                     assert (
                         response["error"]["message"] == "MCP_FORWARD_FAILED: http 503"
@@ -1203,13 +1228,21 @@ def test_session_churn_leaves_live_peer_callable_and_releases_all_slots(tmp_path
 
 
 @pytest.mark.parametrize("end", ["expiry", "revocation"])
-def test_live_grant_end_closes_stream_and_stops_bridge_dispatch(tmp_path, end):
+@pytest.mark.parametrize("exit_on_session_loss", [False, True], ids=["default", "exit"])
+def test_live_grant_end_closes_stream_and_stops_bridge_dispatch(
+    tmp_path, end, exit_on_session_loss
+):
+    options = ("--exit-on-session-loss",) if exit_on_session_loss else ()
+
     async def run():
         runtime = Runtime(tmp_path)
         if end == "expiry":
             runtime.grants["ops"].expires_at = datetime.now(UTC) + timedelta(seconds=4)
             runtime.write_grants()
-        async with runtime.serve() as client, runtime.bridge("ops") as bridge:
+        async with (
+            runtime.serve() as client,
+            runtime.bridge("ops", None, *options) as bridge,
+        ):
             bound = await initialize(client, "ops")
             await admit(bridge)
             assert "result" in await rpc(client, bound, "tools/list")
@@ -1231,9 +1264,21 @@ def test_live_grant_end_closes_stream_and_stops_bridge_dispatch(tmp_path, end):
                     runtime.write_grants()
                 assert await asyncio.wait_for(events.aread(), 6) == b""
                 assert "error" in await reply(bridge, 3)
-                assert "error" in await request(
-                    bridge, 4, "tools/call", call("effect", value="must-not-dispatch")
-                )
+                assert not bridge.stdin.is_closing()
+                if exit_on_session_loss:
+                    assert await asyncio.wait_for(bridge.stdout.readline(), 3) == b""
+                    assert await asyncio.wait_for(bridge.wait(), 1) == 0
+                else:
+                    for identity in (4, 6):
+                        refusal = await request(
+                            bridge,
+                            identity,
+                            "tools/call",
+                            call("effect", value="must-not-dispatch"),
+                        )
+                        code = refusal["error"]["data"]["code"]
+                        assert code == "MCP_SESSION_REQUIRED"
+                    assert bridge.returncode is None
                 assert (
                     await client.post(
                         "/mcp",

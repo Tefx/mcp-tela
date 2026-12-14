@@ -81,6 +81,8 @@ def test_connect_help_scopes_recovery_attempts_to_session_loss(capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     assert "session recovery attempts after transport or session loss" in help_text
     assert "not initial warming admission" in help_text
+    assert "--exit-on-session-loss" in help_text
+    assert "single-session stdio hosts" in help_text
 
 
 @pytest.mark.parametrize(
@@ -135,6 +137,7 @@ def test_connect_help_scopes_recovery_attempts_to_session_loss(capsys):
                 "grants",
                 "--max-recovery-attempts",
                 "0",
+                "--exit-on-session-loss",
                 "--client-kind",
                 "test",
             ],
@@ -145,6 +148,7 @@ def test_connect_help_scopes_recovery_attempts_to_session_loss(capsys):
                 "allow_local_launch": True,
                 "grant_file": Path("grants"),
                 "max_recovery_attempts": 0,
+                "exit_on_session_loss": True,
                 "client_kind": "test",
             },
         ),
@@ -303,6 +307,15 @@ def test_parser_forwards_flags(handler, args, expected):
     ) as command:
         assert main(args) == 7
         command.assert_called_once_with(**expected)
+
+
+def test_connect_defaults_to_same_pipe_recovery():
+    with patch(
+        "tela.cli.connect_command", autospec=True, return_value=Result(value=0)
+    ) as command:
+        assert main(["connect", "--credential-file", "data"]) == 0
+        assert command.call_args.kwargs["exit_on_session_loss"] is False
+        assert command.call_args.kwargs["max_recovery_attempts"] == 3
 
 
 @pytest.mark.parametrize("limit", ["0", "101"])

@@ -40,7 +40,8 @@ def test_bounded_admission(peer, bridge_client, warming_body, case):
             url,
             trusted=case != "untrusted_warming",
             max_recovery=max_recovery,
-            admission_wait=0.35,
+            admission_wait=0.6,
+            http_timeout=0.25,
         ) as client,
     ):
         client.send(rpc("initialize", 1))

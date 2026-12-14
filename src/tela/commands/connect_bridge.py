@@ -53,7 +53,7 @@ from tela.shell.adr008_registry_events import append_runtime_event, upsert_attac
 from tela.shell.result import Result
 
 HTTP_TIMEOUT_SECONDS = 10.0
-ADMISSION_WAIT_SECONDS = 10.0
+ADMISSION_WAIT_SECONDS = 45.0
 ADMISSION_POLL_SECONDS = 0.25
 HEARTBEAT_INTERVAL_SECONDS = 30.0
 HEARTBEAT_LEASE_SECONDS = 90.0
@@ -158,6 +158,8 @@ class _Bridge:
         recover_endpoint: RecoverEndpoint | None,
         max_recovery_attempts: int,
         observe: RuntimeObserver | None,
+        *,
+        exit_on_session_loss: bool = False,
     ) -> None:
         self.endpoint = endpoint
         self.stdout = stdout
@@ -165,6 +167,7 @@ class _Bridge:
         self.recover_endpoint = recover_endpoint
         self.max_recovery_attempts = max_recovery_attempts
         self.observe = observe
+        self.exit_on_session_loss = exit_on_session_loss
         self.recovery_attempts = 0
         self.needs_recovery = False
         self.events: SimpleQueue[_Event] = SimpleQueue()
@@ -218,11 +221,9 @@ class _Bridge:
                 on_sse_payload=receive,
             )
         else:
-            # The host sends the ACK as a separate frame. Bound its I/O too,
-            # without charging host idle time to either handshake POST.
-            deadline = (
+            overall_deadline = (
                 time.monotonic() + ADMISSION_WAIT_SECONDS
-                if attempt.kind in {"initialize", "initialized"}
+                if attempt.kind == "initialize"
                 else None
             )
             while True:
@@ -234,8 +235,10 @@ class _Bridge:
                     )
                     break
                 timeout = HTTP_TIMEOUT_SECONDS
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
+                attempt_deadline = None
+                if overall_deadline is not None:
+                    now = time.monotonic()
+                    remaining = overall_deadline - now
                     if remaining <= 0:
                         result = Result(
                             error=BridgeHttpError(
@@ -243,7 +246,11 @@ class _Bridge:
                             )
                         )
                         break
+                    attempt_deadline = min(overall_deadline, now + HTTP_TIMEOUT_SECONDS)
                     timeout = min(timeout, remaining)
+                elif attempt.kind == "initialized":
+                    # The host sends ACK separately. Its budget excludes host idle time.
+                    attempt_deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
                 result = post_mcp_http(
                     mcp_url=endpoint.mcp_url,
                     bearer_token=endpoint.bearer_token,
@@ -251,23 +258,24 @@ class _Bridge:
                     payload=frame.payload,
                     connect_timeout_seconds=timeout,
                     write_timeout_seconds=timeout,
-                    response_timeout_seconds=timeout if deadline is not None else None,
+                    response_timeout_seconds=timeout
+                    if attempt_deadline is not None
+                    else None,
                     trusted_local_gateway=endpoint.trusted_local_gateway,
                     cancel=attempt.cancel,
                     on_sse_payload=receive,
-                    deadline=deadline,
+                    deadline=attempt_deadline,
                 )
                 error = result.error
                 # Only bootstrap can wait here: this exact initialize was
                 # rejected before dispatch, and no tool binding is involved.
                 if (
-                    attempt.kind != "initialize"
-                    or deadline is None
+                    overall_deadline is None
                     or error is None
                     or not error.authenticated_warming
                 ):
                     break
-                remaining = deadline - time.monotonic()
+                remaining = overall_deadline - time.monotonic()
                 if remaining > 0 and not attempt.cancel.is_cancelled:
                     self.stop.wait(min(ADMISSION_POLL_SECONDS, remaining))
         self.events.put(_Finished(attempt, result))
@@ -378,7 +386,7 @@ class _Bridge:
                 target.cancel.cancel()
                 if target.kind == "tools/list":
                     # The gateway may have updated discovery before cancellation.
-                    self._end_epoch(recover=True)
+                    self._end_epoch()
                     return
                 self._launch(_Attempt(session, "post", frame))
                 return
@@ -449,6 +457,11 @@ class _Bridge:
         if message is None:
             return
         method = message.get("method")
+        framed = (
+            session.framed
+            if attempt.frame is None
+            else attempt.frame.is_content_length_framed
+        )
         if method is None:
             identity = request_id(message.get("id"))
             if (
@@ -468,8 +481,9 @@ class _Bridge:
                 if isinstance(result, dict):
                     session.listing_pending = result.get("nextCursor") is not None
                 else:
-                    # Forward the original error, but retire any partial bindings.
-                    self._end_epoch(recover=True)
+                    # Preserve the original response, but retire any partial bindings.
+                    self._end_epoch(final_response=BridgeMessage(payload, framed))
+                    return
         elif session.phase is not _Phase.ACTIVE or not isinstance(method, str):
             return
         elif method == "notifications/progress":
@@ -489,11 +503,6 @@ class _Bridge:
                 or progress != attempt.progress
             ):
                 return
-        framed = (
-            session.framed
-            if attempt.frame is None
-            else attempt.frame.is_content_length_framed
-        )
         self._send(payload, framed=framed)
 
     def _finish_initialize(
@@ -549,6 +558,8 @@ class _Bridge:
         response, error = event.result.value, event.result.error
         if response is not None and response.body:
             self.delivery(_Delivery(attempt, response.body))
+            if self.session is not session:
+                return None  # The discovery reply already settled this epoch.
         if (
             attempt.identity is not None
             and self.pending.get(attempt.identity) is attempt
@@ -576,13 +587,8 @@ class _Bridge:
             for frame in queued:
                 self.input(frame)
             return None
-        if attempt.kind == "get":
-            # GET SSE is optional. Other disconnects may have lost catalog
-            # notifications; never resume a new stream as if nothing changed.
-            if error is None or error.status_code != 405:
-                self._end_epoch(
-                    recover=error is None or error.status_code not in {401, 403}
-                )
+        # GET SSE is optional. Other disconnects may have lost catalog notifications.
+        if attempt.kind == "get" and error is not None and error.status_code == 405:
             return None
         if attempt.response is None and attempt.frame is not None:
             if error is None:
@@ -592,23 +598,23 @@ class _Bridge:
             else:
                 code, text = "MCP_RESPONSE_INTERRUPTED", error.message
             self._reject(attempt.frame, attempt.identity, code, text)
-            if attempt.kind == "tools/list":
-                # No matching reply means the client's binding is now unknown.
-                self._end_epoch(
-                    recover=error is None or error.status_code not in {401, 403}
-                )
-                return None
             if error is not None and attempt.identity is None:
                 _diagnostic(f"notification delivery failed: {text}")
-        if error is not None and (
-            error.phase != "http_status"
-            or error.status_code in {401, 403, 404}
-            or error.authenticated_warming
+        if (
+            attempt.kind == "get"
+            or (attempt.kind == "tools/list" and attempt.response is None)
+            or (
+                error is not None
+                and (
+                    error.phase != "http_status"
+                    or error.status_code in {401, 403, 404}
+                    or error.authenticated_warming
+                )
+            )
         ):
-            # Names and schemas on standard MCP are not M2 binding proof. End
-            # this epoch and require a fresh host handshake; no tools/call (or
-            # other business request) is copied into the replacement session.
-            self._end_epoch(recover=error.status_code not in {401, 403})
+            # A lost notification stream, unknown catalog binding, or fatal
+            # POST invalidates the epoch. No business request is replayed.
+            self._end_epoch(error)
         return None
 
     def _retire_session(self) -> None:
@@ -622,10 +628,29 @@ class _Bridge:
             self.teardown = Thread(target=_delete_session, args=(session,))
             self.teardown.start()
 
-    def _end_epoch(self, *, recover: bool) -> None:
+    def _end_epoch(
+        self,
+        error: BridgeHttpError | None = None,
+        *,
+        final_response: BridgeMessage | None = None,
+    ) -> None:
+        session = self.session
+        if session is None:
+            return
+        exiting = self.exit_on_session_loss and session.phase is _Phase.ACTIVE
+        if exiting and final_response is not None:
+            self._send(
+                final_response.payload, framed=final_response.is_content_length_framed
+            )
         self._retire_session()
-        self.needs_recovery = recover
-        _diagnostic("MCP session ended; a fresh initialize is required")
+        self.needs_recovery = not exiting and (
+            error is None or error.status_code not in {401, 403}
+        )
+        _diagnostic(
+            "MCP session ended; closing stdio"
+            if exiting
+            else "MCP session ended; a fresh initialize is required"
+        )
         for attempt in self.pending.values():
             if attempt.frame is not None:
                 self._reject(
@@ -635,6 +660,13 @@ class _Bridge:
                     "MCP session ended before the response",
                 )
         self.pending.clear()
+        if exiting:
+            self.stop.set()
+        elif final_response is not None:
+            # Preserve the default mode's wire order.
+            self._send(
+                final_response.payload, framed=final_response.is_content_length_framed
+            )
 
     def close(self) -> None:
         self.stop.set()
@@ -664,6 +696,7 @@ def forward_stdio_http(
     max_recovery_attempts: int = 3,
     recover_endpoint: RecoverEndpoint | None = None,
     observe: RuntimeObserver | None = None,
+    exit_on_session_loss: bool = False,
 ) -> Result[None, str]:
     """Run one stdio connection, with explicit session boundaries on transport loss."""
     if not _valid_endpoint(endpoint):
@@ -679,6 +712,7 @@ def forward_stdio_http(
         recover_endpoint,
         max_recovery_attempts,
         observe,
+        exit_on_session_loss=exit_on_session_loss,
     )
     reader = Thread(target=bridge.read, args=(stdin_buffer,))
     reader.start()
@@ -705,6 +739,9 @@ def forward_stdio_http(
                 bridge.delivery(event)
             elif (error := bridge.finished(event)) is not None:
                 return Result(error=error)
+            if bridge.stop.is_set():
+                # The triggering event is settled; don't consume another frame.
+                return Result()
         return Result(error="ATTACH_INTERRUPTED: bridge shutdown requested")
     except InterruptedError:
         return Result(error="ATTACH_INTERRUPTED: bridge shutdown requested")
@@ -722,6 +759,7 @@ def run_bridge(
     recover_endpoint: RecoverEndpoint | None = None,
     client_id: str | None = None,
     client_kind: str = "unknown",
+    exit_on_session_loss: bool = False,
 ) -> Result[None, str]:
     """Run the bridge and record one local attachment across session epochs."""
     identity = client_id if client_id is not None else f"client_{uuid4().hex}"
@@ -790,6 +828,7 @@ def run_bridge(
             stdout_buffer=sys.stdout.buffer,
             should_stop=lambda: stopping,
             observe=record,
+            exit_on_session_loss=exit_on_session_loss,
         )
     finally:
         try:
