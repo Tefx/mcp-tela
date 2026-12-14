@@ -34,6 +34,7 @@ from tela.core.models import (
     VerifiedGrant,
 )
 from tela.shell import downstream, gateway_runtime as runtime, http_routes as routes
+from tela.shell.mcp_admission_contract import is_warming_admission_body
 from tela.core.classification import (
     AttachmentDisplayState,
     AttachmentRegistry,
@@ -59,15 +60,18 @@ from tela.shell.http_auth import (
 def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     saved = runtime.get_runtime_status_snapshot()
-    runtime.set_runtime_running(False)
+    runtime.fence_runtime_admission()
     runtime.set_runtime_config(None)
     clear_audit_entries()
-    yield
-    runtime.clear_runtime_connections()
-    runtime.set_runtime_total_tool_calls(saved.total_tool_calls)
-    runtime.set_runtime_config(saved.config)
-    runtime.set_runtime_running(saved.running)
-    clear_audit_entries()
+    try:
+        yield
+    finally:
+        runtime.fence_runtime_admission()
+        downstream.begin_downstream_startup_tracking(set())
+        runtime.set_runtime_config(None)
+        runtime.clear_runtime_connections()
+        runtime.set_runtime_total_tool_calls(saved.total_tool_calls)
+        clear_audit_entries()
 
 
 def grant_for(role: CredentialRole) -> VerifiedGrant:
@@ -110,7 +114,9 @@ def test_authorization_explain_rejects_revoked_grant_and_blank_profile():
         grant=operator, profile_id=" \t"
     )
     assert invalid.error == "INVALID_PARAMETER: profile_id must be a non-empty string"
-    runtime.set_runtime_running(True)
+    runtime.publish_runtime_startup(TelaConfig(), started_at=1.0)
+    runtime.finish_runtime_startup()
+    runtime.set_runtime_config(None)
     unavailable = routes.handle_operator_authorization_explain(grant=operator)
     assert unavailable.error.startswith("GATEWAY_NOT_STARTED:")
 
@@ -129,8 +135,10 @@ def test_status_probe_and_clients_do_not_mask_absence_or_corruption():
                 "GATEWAY_NOT_STARTED:"
             )
         provider = ServerConfig(name="fs", command="unused")
-        runtime.set_runtime_config(TelaConfig(servers={"fs": provider}))
-        runtime.set_runtime_running(True)
+        runtime.publish_runtime_startup(
+            TelaConfig(servers={"fs": provider}), started_at=1.0
+        )
+        runtime.finish_runtime_startup()
         status = routes.handle_status(grant=grant).value
         probe = routes.handle_operator_probe(grant=grant).value
         assert status.state == probe.state == "warming"
@@ -182,8 +190,10 @@ def test_status_probe_and_clients_do_not_mask_absence_or_corruption():
 
 
 def test_status_and_probe_publish_live_mcp_connections_without_credentials():
-    runtime.set_runtime_config(TelaConfig(profiles={"dev": ProfileConfig(name="dev")}))
-    runtime.set_runtime_running(True)
+    runtime.publish_runtime_startup(
+        TelaConfig(profiles={"dev": ProfileConfig(name="dev")}), started_at=1.0
+    )
+    runtime.finish_runtime_startup()
     runtime.set_runtime_total_tool_calls(4)
     data = grant_for(CredentialRole.DATA)
     runtime.add_runtime_connection(
@@ -332,7 +342,7 @@ def test_http_authorization_explain_uses_current_decisions_without_mutation():
     registry = downstream.get_registry()
     saved = registry.snapshot()
     registry.replace({"fs": [fact]})
-    runtime.set_runtime_config(TelaConfig(servers={"fs": provider}, profiles=profiles))
+    config = TelaConfig(servers={"fs": provider}, profiles=profiles)
     try:
         path = "/operator/authorization/explain"
         headers = {"Authorization": "Bearer operator"}
@@ -347,7 +357,8 @@ def test_http_authorization_explain_uses_current_decisions_without_mutation():
             assert stopped.status_code == 503
             assert stopped.json()["error"].startswith("GATEWAY_NOT_STARTED:")
 
-            runtime.set_runtime_running(True)
+            runtime.publish_runtime_startup(config, started_at=1.0)
+            runtime.finish_runtime_startup()
             state_before = runtime.get_runtime_status_snapshot()
             inventory_before = registry.snapshot()
             views_before = {pid: runtime.get_authorized_view(pid) for pid in profiles}
@@ -481,15 +492,13 @@ def test_http_health_and_projection_over_real_downstream():
             "fs": ProfileToolOverrides(overrides={"hidden": EnforcementVerdict.DENY}),
         },
     )
-    runtime.set_runtime_config(
-        TelaConfig(
-            servers={"fs": provider, "missing": missing},
-            profiles={
-                "blocked": ProfileConfig(name="blocked"),
-                "dev": dev,
-                "ops": dev.model_copy(update={"name": "ops"}),
-            },
-        )
+    config = TelaConfig(
+        servers={"fs": provider, "missing": missing},
+        profiles={
+            "blocked": ProfileConfig(name="blocked"),
+            "dev": dev,
+            "ops": dev.model_copy(update={"name": "ops"}),
+        },
     )
 
     async def run():
@@ -502,10 +511,15 @@ def test_http_health_and_projection_over_real_downstream():
                 "pid": os.getpid(),
                 "version": "0.3.0",
             }
-            assert (
-                await client.post("/mcp", headers={"authorization": "Bearer data"})
-            ).status_code == 503
-            runtime.set_runtime_running(True)
+            downstream.begin_downstream_startup_tracking(set(config.servers))
+            runtime.publish_runtime_startup(config, started_at=1.0)
+            warming = await client.post(
+                "/mcp", headers={"authorization": "Bearer data"}
+            )
+            assert warming.status_code == 503 and is_warming_admission_body(
+                warming.content
+            )
+            runtime.finish_runtime_startup()
             assert (
                 routes.handle_operator_projection(grant=operator).value.state
                 == "not_probed"

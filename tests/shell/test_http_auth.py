@@ -14,8 +14,8 @@ from starlette.requests import Request
 from starlette.types import Receive, Scope, Send
 
 from tela.core.bearer import bind_connection
-from tela.core.models import CredentialRole, TelaConfig, VerifiedGrant
-from tela.shell import gateway_runtime
+from tela.core.models import CredentialRole, ServerConfig, TelaConfig, VerifiedGrant
+from tela.shell import downstream, gateway_runtime
 from tela.shell.gateway_http_auth import extract_bearer_token
 from tela.shell.http_auth import (
     BearerAuthMiddleware,
@@ -36,17 +36,20 @@ class AuthFixture(NamedTuple):
 
 
 @pytest.fixture
-def auth() -> Iterator[AuthFixture]:
+def auth(request: pytest.FixtureRequest) -> Iterator[AuthFixture]:
     admitted: list[tuple[VerifiedGrant | None, list[tuple[bytes, bytes]]]] = []
 
-    async def downstream(scope: Scope, receive: Receive, send: Send) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         admitted.append((get_verified_grant(scope), scope.get("headers", [])))
         if scope["type"] == "http":
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"ok"})
 
     grants = {}
-    for token, role in [(_DATA, CredentialRole.DATA), (_OPERATOR, CredentialRole.OPERATOR)]:
+    for token, role in [
+        (_DATA, CredentialRole.DATA),
+        (_OPERATOR, CredentialRole.OPERATOR),
+    ]:
         digest = sha256(token.encode()).hexdigest()
         grants[digest] = VerifiedGrant(
             grant_id=role.value,
@@ -58,21 +61,35 @@ def auth() -> Iterator[AuthFixture]:
             expires_at=_NOW + timedelta(minutes=1),
         )
     verifier = GrantVerifier(
-        audience="gateway", lookup=grants.get, is_revoked=lambda _: False, now=lambda: _NOW,
+        audience="gateway",
+        lookup=grants.get,
+        is_revoked=lambda _: False,
+        now=lambda: _NOW,
     )
-    saved = gateway_runtime.get_runtime_status_snapshot()
-    gateway_runtime.set_runtime_config(TelaConfig())
-    gateway_runtime.set_runtime_running(True)
+    warming = getattr(request, "param", "ready") == "warming"
+    config = TelaConfig(
+        servers={"srv": ServerConfig(name="srv", command="unused")} if warming else {}
+    )
+    downstream.begin_downstream_startup_tracking(set(config.servers))
     try:
-        yield AuthFixture(BearerAuthMiddleware(downstream, verifier=verifier), admitted, grants)
+        gateway_runtime.publish_runtime_startup(config, started_at=1.0)
+        if not warming:
+            gateway_runtime.finish_runtime_startup()
+        yield AuthFixture(
+            BearerAuthMiddleware(app, verifier=verifier), admitted, grants
+        )
     finally:
-        gateway_runtime.set_runtime_running(saved.running)
-        gateway_runtime.set_runtime_config(saved.config)
+        gateway_runtime.fence_runtime_admission()
+        downstream.begin_downstream_startup_tracking(set())
+        gateway_runtime.set_runtime_config(None)
 
 
 def test_grant_verifier_requires_a_valid_data_bearer(auth: AuthFixture) -> None:
     verifier = GrantVerifier(
-        audience="gateway", lookup=auth.grants.get, is_revoked=lambda _: False, now=lambda: _NOW,
+        audience="gateway",
+        lookup=auth.grants.get,
+        is_revoked=lambda _: False,
+        now=lambda: _NOW,
     )
     assert verifier.verify(_DATA, CredentialRole.DATA) is not None
     assert verifier.verify(_OPERATOR, CredentialRole.DATA) is None
@@ -80,11 +97,15 @@ def test_grant_verifier_requires_a_valid_data_bearer(auth: AuthFixture) -> None:
 
 
 def test_middleware_rejects_missing_or_competing_sources(auth: AuthFixture) -> None:
-    verifier = GrantVerifier(audience="gateway", lookup=auth.grants.get, is_revoked=lambda _: False)
+    verifier = GrantVerifier(
+        audience="gateway", lookup=auth.grants.get, is_revoked=lambda _: False
+    )
     with pytest.raises(TypeError, match="verifier"):
         BearerAuthMiddleware(auth.middleware)
     with pytest.raises(TypeError, match="get_expected_token"):
-        BearerAuthMiddleware(auth.middleware, get_expected_token=lambda: _DATA, verifier=verifier)
+        BearerAuthMiddleware(
+            auth.middleware, get_expected_token=lambda: _DATA, verifier=verifier
+        )
 
 
 @pytest.mark.anyio
@@ -111,7 +132,8 @@ async def test_role_matrix(
     headers = {} if token is None else {"authorization": f"Bearer {token}"}
     headers["x-trace"] = "kept"
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=auth.middleware), base_url="http://test",
+        transport=httpx.ASGITransport(app=auth.middleware),
+        base_url="http://test",
     ) as client:
         response = await client.request(method, path, headers=headers)
     assert response.status_code == status
@@ -122,30 +144,43 @@ async def test_role_matrix(
         [(grant, forwarded)] = auth.admitted
         assert (b"x-trace", b"kept") in forwarded
         assert all(name.lower() != b"authorization" for name, _ in forwarded)
-        assert grant == (None if token is None else auth.grants[sha256(token.encode()).hexdigest()])
+        assert grant == (
+            None if token is None else auth.grants[sha256(token.encode()).hexdigest()]
+        )
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "values",
     [
-        [], [b""], [b"Token data-secret"], [b"Basic YQ=="], [b"Bearer "],
-        [b"Bearersecret"], [b"Bearer\tdata-secret"],
-        [b"Bearer data-\xff"], [b"Bearer data-secret, Bearer operator-secret"],
+        [],
+        [b""],
+        [b"Token data-secret"],
+        [b"Basic YQ=="],
+        [b"Bearer "],
+        [b"Bearersecret"],
+        [b"Bearer\tdata-secret"],
+        [b"Bearer data-\xff"],
+        [b"Bearer data-secret, Bearer operator-secret"],
         [b"Bearer data-secret", b"Bearer data-secret"],
         [b"Bearer data-secret", b"Bearer operator-secret"],
-        [b"", b"Bearer data-secret"], [b"Bearer data-secret", b""],
+        [b"", b"Bearer data-secret"],
+        [b"Bearer data-secret", b""],
     ],
 )
 async def test_rejects_malformed_or_ambiguous_headers(
-    auth: AuthFixture, values: list[bytes], caplog: pytest.LogCaptureFixture,
+    auth: AuthFixture,
+    values: list[bytes],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     headers = [(b"Authorization", value) for value in values]
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=auth.middleware), base_url="http://test",
+        transport=httpx.ASGITransport(app=auth.middleware),
+        base_url="http://test",
     ) as client:
         response = await client.post(
-            "/mcp", headers=headers,
+            "/mcp",
+            headers=headers,
             json={"params": {"clientInfo": {"grant_id": "data", "profile_id": "work"}}},
         )
     assert response.status_code == 401
@@ -161,14 +196,19 @@ async def test_rejects_malformed_or_ambiguous_headers(
 @pytest.mark.anyio
 @pytest.mark.parametrize("token", [_DATA, "unknown-secret"])
 async def test_only_the_verified_bearer_supplies_profile_authority(
-    auth: AuthFixture, token: str,
+    auth: AuthFixture,
+    token: str,
 ) -> None:
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=auth.middleware), base_url="http://test",
+        transport=httpx.ASGITransport(app=auth.middleware),
+        base_url="http://test",
     ) as client:
         response = await client.post(
-            "/mcp", headers={"authorization": f"Bearer {token}"},
-            json={"params": {"clientInfo": {"grant_id": "data", "profile_id": "other"}}},
+            "/mcp",
+            headers={"authorization": f"Bearer {token}"},
+            json={
+                "params": {"clientInfo": {"grant_id": "data", "profile_id": "other"}}
+            },
         )
     if token == _DATA:
         assert response.status_code == 200
@@ -185,42 +225,64 @@ async def test_only_the_verified_bearer_supplies_profile_authority(
 async def test_valid_scheme_is_case_insensitive(auth: AuthFixture, scheme: str) -> None:
     headers = [(b"authorization", f"{scheme} {_DATA}".encode())]
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=auth.middleware), base_url="http://test",
+        transport=httpx.ASGITransport(app=auth.middleware),
+        base_url="http://test",
     ) as client:
         response = await client.get("/mcp", headers=headers)
     assert response.status_code == 200
-    assert extract_bearer_token(Request({"type": "http", "headers": headers})).value == _DATA
+    assert (
+        extract_bearer_token(Request({"type": "http", "headers": headers})).value
+        == _DATA
+    )
 
 
 @pytest.mark.anyio
-async def test_mount_prefix_does_not_change_the_credential_role(auth: AuthFixture) -> None:
+async def test_mount_prefix_does_not_change_the_credential_role(
+    auth: AuthFixture,
+) -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=auth.middleware, root_path="/operator"),
         base_url="http://test",
     ) as client:
-        assert (await client.get(
-            "/operator/mcp", headers={"authorization": f"Bearer {_OPERATOR}"},
-        )).status_code == 401
-        assert (await client.get(
-            "/operator/mcp", headers={"authorization": f"Bearer {_DATA}"},
-        )).status_code == 200
-        assert (await client.get(
-            "/operator/health", headers={"authorization": f"Bearer {_DATA}"},
-        )).status_code == 200
+        assert (
+            await client.get(
+                "/operator/mcp",
+                headers={"authorization": f"Bearer {_OPERATOR}"},
+            )
+        ).status_code == 401
+        assert (
+            await client.get(
+                "/operator/mcp",
+                headers={"authorization": f"Bearer {_DATA}"},
+            )
+        ).status_code == 200
+        assert (
+            await client.get(
+                "/operator/health",
+                headers={"authorization": f"Bearer {_DATA}"},
+            )
+        ).status_code == 200
     [data, health] = auth.admitted
     assert data[0] is not None and data[0].role is CredentialRole.DATA
     assert health[0] is None
-    assert all(name != b"authorization" for _, headers in auth.admitted for name, _ in headers)
+    assert all(
+        name != b"authorization" for _, headers in auth.admitted for name, _ in headers
+    )
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("auth", ["warming"], indirect=True)
 async def test_mcp_warming_is_only_signaled_after_auth(auth: AuthFixture) -> None:
-    gateway_runtime.set_runtime_running(False)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=auth.middleware), base_url="http://test",
+        transport=httpx.ASGITransport(app=auth.middleware),
+        base_url="http://test",
     ) as client:
-        denied = await client.post("/mcp", headers={"authorization": f"Bearer {_OPERATOR}"})
-        warming = await client.post("/mcp", headers={"authorization": f"Bearer {_DATA}"})
+        denied = await client.post(
+            "/mcp", headers={"authorization": f"Bearer {_OPERATOR}"}
+        )
+        warming = await client.post(
+            "/mcp", headers={"authorization": f"Bearer {_DATA}"}
+        )
         assert denied.status_code == 401
         assert denied.json() == _AUTH_ERROR
         assert warming.status_code == 503
@@ -228,11 +290,17 @@ async def test_mcp_warming_is_only_signaled_after_auth(auth: AuthFixture) -> Non
             "error": "ADMISSION_REJECTED_WARMING: gateway not ready for MCP admission",
             "code": "ADMISSION_REJECTED_WARMING",
             "transient": True,
-            "retry": {"authorized": True, "basis": "gateway_signal", "expectation": "bounded"},
+            "retry": {
+                "authorized": True,
+                "basis": "gateway_signal",
+                "expectation": "bounded",
+            },
             "gateway_state": "warming",
         }
         assert auth.admitted == []
-        gateway_runtime.set_runtime_running(True)
+        gateway_runtime.set_runtime_config(TelaConfig())
+        downstream.begin_downstream_startup_tracking(set())
+        gateway_runtime.finish_runtime_startup()
         ready = await client.post("/mcp", headers={"authorization": f"Bearer {_DATA}"})
         assert ready.status_code == 200
     assert len(auth.admitted) == 1
@@ -249,7 +317,9 @@ async def test_mcp_warming_is_only_signaled_after_auth(auth: AuthFixture) -> Non
 @example(lifetime_us=1, delta_us=0, offset_minutes=330)
 @example(lifetime_us=1, delta_us=1, offset_minutes=0)
 def test_grant_expiry_is_exclusive_at_ingress_and_session_revalidation(
-    lifetime_us: int, delta_us: int, offset_minutes: int,
+    lifetime_us: int,
+    delta_us: int,
+    offset_minutes: int,
 ) -> None:
     expiry = _NOW + timedelta(microseconds=lifetime_us)
     local_zone = timezone(timedelta(minutes=offset_minutes))
@@ -264,8 +334,10 @@ def test_grant_expiry_is_exclusive_at_ingress_and_session_revalidation(
     )
     now = _NOW
     verifier = GrantVerifier(
-        audience="gateway", lookup={grant.grant_digest: grant}.get,
-        is_revoked=lambda _: False, now=lambda: now,
+        audience="gateway",
+        lookup={grant.grant_digest: grant}.get,
+        is_revoked=lambda _: False,
+        now=lambda: now,
     )
     admitted = verifier.verify(_DATA, CredentialRole.DATA)
     assert admitted is not None and admitted == grant
@@ -282,15 +354,22 @@ def test_grant_expiry_is_exclusive_at_ingress_and_session_revalidation(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("reason", ["expired", "revoked"])
-async def test_mcp_methods_deny_inactive_grants_before_admission(auth: AuthFixture, reason: str) -> None:
+async def test_mcp_methods_deny_inactive_grants_before_admission(
+    auth: AuthFixture, reason: str
+) -> None:
     digest = sha256(_DATA.encode()).hexdigest()
     changes = {"expires_at": _NOW} if reason == "expired" else {"revoked": True}
-    auth.grants[digest] = VerifiedGrant.model_validate({**auth.grants[digest].model_dump(), **changes})
+    auth.grants[digest] = VerifiedGrant.model_validate(
+        {**auth.grants[digest].model_dump(), **changes}
+    )
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=auth.middleware), base_url="http://test",
+        transport=httpx.ASGITransport(app=auth.middleware),
+        base_url="http://test",
     ) as client:
         for method in ("POST", "GET", "DELETE"):
-            response = await client.request(method, "/mcp", headers={"authorization": f"Bearer {_DATA}"})
+            response = await client.request(
+                method, "/mcp", headers={"authorization": f"Bearer {_DATA}"}
+            )
             assert response.status_code == 401
             assert response.json() == _AUTH_ERROR
     assert auth.admitted == []

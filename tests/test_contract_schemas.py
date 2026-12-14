@@ -14,10 +14,13 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from tela.core import errors
-from tela.core.models import CredentialRole, VerifiedGrant
-from tela.shell.gateway_runtime import get_runtime_status_snapshot, set_runtime_running
+from tela.core.models import CredentialRole, ServerConfig, TelaConfig, VerifiedGrant
+from tela.shell import downstream, gateway_runtime as runtime
 from tela.shell.http_auth import BearerAuthMiddleware, GrantVerifier
-from tela.shell.mcp_admission_contract import MAX_WARMING_BODY_BYTES, is_warming_admission_body
+from tela.shell.mcp_admission_contract import (
+    MAX_WARMING_BODY_BYTES,
+    is_warming_admission_body,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACTS = ROOT / "contracts"
@@ -46,15 +49,16 @@ def _shipped_error_codes() -> set[str]:
                 ):
                     codes.add(code)
                 case ast.Constant(value=str(text)) if diagnostic := prefix.match(text):
-                    codes.add(diagnostic[1])  # Tela-authored Result/CLI/HTTP diagnostics.
+                    codes.add(
+                        diagnostic[1]
+                    )  # Tela-authored Result/CLI/HTTP diagnostics.
                 case ast.Constant(value=str(text)) if (
-                    (path.name == "connect_bridge.py" and text.startswith("MCP_"))
-                    or text in {
-                        "BRIDGE_RECOVERY_EXHAUSTED",
-                        "STARTUP_CONVERGENCE_FAILED",
-                        "UNCLASSIFIED_FAILURE",
-                    }
-                ):
+                    path.name == "connect_bridge.py" and text.startswith("MCP_")
+                ) or text in {
+                    "BRIDGE_RECOVERY_EXHAUSTED",
+                    "STARTUP_CONVERGENCE_FAILED",
+                    "UNCLASSIFIED_FAILURE",
+                }:
                     codes.add(text)  # Bare structured codes and diagnostic fallbacks.
     return codes
 
@@ -101,13 +105,16 @@ def warming_body() -> bytes:
         is_revoked=lambda _: False,
         now=lambda: now,
     )
-    snapshot = get_runtime_status_snapshot()
-    set_runtime_running(False)
+    config = TelaConfig(servers={"srv": ServerConfig(name="srv", command="unused")})
+    downstream.begin_downstream_startup_tracking(set(config.servers))
     try:
+        runtime.publish_runtime_startup(config, started_at=1.0)
         with TestClient(BearerAuthMiddleware(Starlette(), verifier=verifier)) as client:
             response = client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
     finally:
-        set_runtime_running(snapshot.running)
+        runtime.fence_runtime_admission()
+        downstream.begin_downstream_startup_tracking(set())
+        runtime.set_runtime_config(None)
     assert response.status_code == 503
     return response.content
 
@@ -170,7 +177,9 @@ def test_warming_schema_rejects_invalid_fields(
     assert not is_warming_admission_body(json.dumps(payload).encode())
 
 
-def test_runtime_checks_wire_constraints_before_using_schema_shape(warming_body: bytes) -> None:
+def test_runtime_checks_wire_constraints_before_using_schema_shape(
+    warming_body: bytes,
+) -> None:
     # JSON Schema validates decoded values, not the original wire encoding.
     at_limit = warming_body.ljust(MAX_WARMING_BODY_BYTES)
     assert is_warming_admission_body(at_limit)
@@ -179,6 +188,8 @@ def test_runtime_checks_wire_constraints_before_using_schema_shape(warming_body:
         warming_body[:-1],
         warming_body.replace(b"gateway not ready", b"\xff"),
         b'{"transient":false,' + warming_body[1:],
-        warming_body.replace(b'"authorized": true', b'"authorized": false, "authorized": true'),
+        warming_body.replace(
+            b'"authorized": true', b'"authorized": false, "authorized": true'
+        ),
     ):
         assert not is_warming_admission_body(body)

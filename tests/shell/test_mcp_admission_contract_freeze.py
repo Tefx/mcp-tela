@@ -13,8 +13,8 @@ from starlette.requests import Request
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from tela.core.models import CredentialRole, VerifiedGrant
-from tela.shell.gateway_runtime import get_runtime_status_snapshot, set_runtime_running
+from tela.core.models import CredentialRole, ServerConfig, TelaConfig, VerifiedGrant
+from tela.shell import downstream, gateway_runtime as runtime
 from tela.shell.http_auth import BearerAuthMiddleware, GrantVerifier
 from tela.shell.mcp_admission_contract import is_warming_admission_body
 
@@ -80,16 +80,18 @@ def test_authenticated_gateway_warming_producer_matches_schema_and_consumer() ->
         is_revoked=lambda _: False,
         now=lambda: now,
     )
-    snapshot = get_runtime_status_snapshot()
-    assert snapshot is not None
-    set_runtime_running(False)
+    config = TelaConfig(servers={"srv": ServerConfig(name="srv", command="unused")})
+    downstream.begin_downstream_startup_tracking(set(config.servers))
     try:
+        runtime.publish_runtime_startup(config, started_at=1.0)
         app = Starlette(routes=[Route("/mcp", must_not_dispatch, methods=["POST"])])
         with TestClient(BearerAuthMiddleware(app, verifier=verifier)) as client:
             unauthorized = client.post("/mcp")
             response = client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
     finally:
-        set_runtime_running(snapshot.running)
+        runtime.fence_runtime_admission()
+        downstream.begin_downstream_startup_tracking(set())
+        runtime.set_runtime_config(None)
 
     assert unauthorized.status_code == 401 and not is_warming_admission_body(
         unauthorized.content

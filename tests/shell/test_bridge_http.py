@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import socket
+import subprocess
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Event
+from threading import Event, Timer
+from time import monotonic
 from typing import Any, BinaryIO
 
 import pytest
@@ -17,6 +20,7 @@ from tela.core.models import CredentialRole
 
 
 _REAL_HTTP_CONNECTION = http.client.HTTPConnection
+_REAL_SOCKET = socket.socket
 
 
 class _FakeSock:
@@ -25,6 +29,17 @@ class _FakeSock:
 
     def settimeout(self, value: float | None) -> None:
         self.timeouts.append(value)
+
+    def setblocking(self, _blocking: bool) -> None:
+        pass
+
+    def connect_ex(self, _address: tuple) -> int:
+        if _FakeConnection.connect_exc is not None:
+            raise _FakeConnection.connect_exc
+        return 0
+
+    def close(self) -> None:
+        pass
 
 
 class _FakeResponse:
@@ -65,7 +80,7 @@ class _FakeConnection:
 
     def __init__(self, host: str, port: int | None, timeout: float) -> None:
         self.host = host
-        self.port = port
+        self.port = port or 80
         self.timeout = timeout
         self.sock = _FakeSock()
         self.closed = False
@@ -73,10 +88,6 @@ class _FakeConnection:
         self.headers: dict[str, str] = {}
         self.body = b""
         type(self).instances.append(self)
-
-    def connect(self) -> None:
-        if self.connect_exc is not None:
-            raise self.connect_exc
 
     def putrequest(self, method: str, target: str) -> None:
         self.requests.append((method, target))
@@ -110,7 +121,14 @@ def _reset_fake_connection(monkeypatch: pytest.MonkeyPatch) -> type[_FakeConnect
     _FakeConnection.send_exc = None
     _FakeConnection.getresponse_exc = None
     _FakeConnection.instances = []
-    monkeypatch.setattr(bridge_http.http.client, "HTTPConnection", _FakeConnection)
+
+    def socket_factory(*args, **kwargs):
+        if "fileno" in kwargs or len(args) > 3:
+            return _REAL_SOCKET(*args, **kwargs)
+        return _FakeConnection.instances[-1].sock
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConnection)
+    monkeypatch.setattr(socket, "socket", socket_factory)
     return _FakeConnection
 
 
@@ -154,6 +172,36 @@ def test_post_mcp_http_success_allows_empty_2xx_and_unbounded_response_timeout()
     assert connection.headers["mcp-session-id"] == "session-in"
     assert connection.body == b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
     assert connection.closed is True
+
+
+def test_expired_post_deadline_does_not_open_connection() -> None:
+    result = _post(deadline=monotonic() - 1)
+    assert result.error == bridge_http.BridgeHttpError(
+        "connect", "MCP_REQUEST_TIMEOUT: admission deadline expired", False
+    )
+    assert _FakeConnection.instances == []
+
+
+def test_post_deadline_clamps_each_native_socket_phase() -> None:
+    result = _post(
+        deadline=monotonic() + 2,
+        connect_timeout_seconds=5,
+        write_timeout_seconds=5,
+        response_timeout_seconds=5,
+    )
+    assert result.is_ok
+    [connection] = _FakeConnection.instances
+    write_headers, write_body, read_headers, read_body = connection.sock.timeouts
+    assert (
+        0
+        < read_body
+        <= read_headers
+        <= write_body
+        <= write_headers
+        <= connection.timeout
+        <= 2
+    )
+    assert connection.closed and _FakeConnection.response.closed
 
 
 def test_post_mcp_http_connect_failure_is_definitely_not_sent() -> None:
@@ -388,7 +436,9 @@ def test_cancel_before_connect_does_not_open_connection(
     assert _FakeConnection.instances == []
 
 
-def test_post_cancel_after_headers_does_not_send_body(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_post_cancel_after_headers_does_not_send_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cancel = bridge_http.BridgeCancelHandle()
     headers_sent = Event()
     socket_aborted = Event()
@@ -430,7 +480,9 @@ def test_post_without_callback_preserves_sse_body() -> None:
     _FakeConnection.response = _FakeResponse(
         status=200, body=body, headers={"Content-Type": "text/event-stream"}
     )
-    assert _post().value == bridge_http.BridgeHttpResponse("text/event-stream", body, None)
+    assert _post().value == bridge_http.BridgeHttpResponse(
+        "text/event-stream", body, None
+    )
 
 
 @pytest.mark.parametrize(
@@ -470,7 +522,8 @@ def test_get_reports_http_status_without_redirect_or_warming() -> None:
 
 @pytest.fixture
 def _real_http(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(bridge_http.http.client, "HTTPConnection", _REAL_HTTP_CONNECTION)
+    monkeypatch.setattr(http.client, "HTTPConnection", _REAL_HTTP_CONNECTION)
+    monkeypatch.setattr(socket, "socket", _REAL_SOCKET)
 
 
 @pytest.mark.parametrize("status", [307, 308])
@@ -491,7 +544,10 @@ def test_post_redirect_is_sent_once_without_following(
             hits.append((self.command, self.path))
             self.send_error(405)
 
-    with HTTPServer(("127.0.0.1", 0), Gateway) as gateway, ThreadPoolExecutor(1) as pool:
+    with (
+        HTTPServer(("127.0.0.1", 0), Gateway) as gateway,
+        ThreadPoolExecutor(1) as pool,
+    ):
         server = pool.submit(gateway.serve_forever, 0.01)
         try:
             result = _post(
@@ -507,6 +563,39 @@ def test_post_redirect_is_sent_once_without_following(
     assert result.error == bridge_http.BridgeHttpError(
         "http_status", f"MCP_FORWARD_FAILED: http {status}", True, status_code=status
     )
+
+
+def test_real_mcp_response_loss_does_not_repeat_an_effect(_real_http: None) -> None:
+    effects: list[bytes] = []
+    payload = (
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write"}}'
+    )
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            effects.append(self.rfile.read(int(self.headers["Content-Length"])))
+            # Commit the effect, then drop the connection without replying.
+            self.close_connection = True
+
+    with (
+        HTTPServer(("127.0.0.1", 0), Gateway) as gateway,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        server = pool.submit(gateway.serve_forever, 0.01)
+        try:
+            result = _post(
+                mcp_url=f"http://127.0.0.1:{gateway.server_port}/mcp",
+                payload=payload,
+                response_timeout_seconds=1,
+            )
+        finally:
+            gateway.shutdown()
+            server.result()
+
+    assert result.error == bridge_http.BridgeHttpError(
+        "response_headers", "MCP_FORWARD_FAILED: response_headers failed", True
+    )
+    assert effects == [payload]
 
 
 @contextmanager
@@ -526,6 +615,182 @@ def _loopback(exchange: Callable[[socket.socket], None]) -> Iterator[str]:
             server = executor.submit(serve)
             yield f"http://127.0.0.1:{listener.getsockname()[1]}/mcp?x=1"
             server.result(timeout=5)
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["deadline", "cancel"])
+def test_dns_delay_settles_and_reaps_the_resolver(
+    _real_http: None, monkeypatch: pytest.MonkeyPatch, interrupt: bool
+) -> None:
+    real_popen = subprocess.Popen
+    launched = Event()
+    processes: list[subprocess.Popen[bytes]] = []
+
+    def start_resolver(args, **kwargs):
+        # Keep the actual subprocess/pipe boundary, but make the OS resolver
+        # deterministically hang instead of depending on external DNS timing.
+        assert args[-2:] == ["slow.invalid", "443"]
+        child = real_popen([*args[:4], "import signal; signal.pause()"], **kwargs)
+        processes.append(child)
+        launched.set()
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", start_resolver)
+    cancel = bridge_http.BridgeCancelHandle()
+    with ThreadPoolExecutor(1) as pool:
+        attempt = pool.submit(
+            _post,
+            mcp_url="https://slow.invalid/mcp",
+            connect_timeout_seconds=5,
+            deadline=monotonic() + (5 if interrupt else 0.5),
+            cancel=cancel,
+        )
+        try:
+            assert launched.wait(1)
+            if interrupt:
+                cancel.cancel()
+            error = attempt.result(timeout=1).error
+        finally:
+            if not attempt.done():
+                for child in processes:
+                    child.kill()
+
+    assert error == bridge_http.BridgeHttpError(
+        "connect",
+        bridge_http.CANCELLED_MESSAGE
+        if interrupt
+        else bridge_http.ADMISSION_TIMEOUT_MESSAGE,
+        False,
+        cancelled=interrupt,
+    )
+    [resolver] = processes
+    assert resolver.returncode is not None and resolver.returncode < 0
+    assert resolver.stdout is not None and resolver.stdout.closed
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["deadline", "cancel"])
+def test_tcp_candidates_share_the_connect_budget(
+    _real_http: None, monkeypatch: pytest.MonkeyPatch, interrupt: bool
+) -> None:
+    addresses = [("127.0.0.1", 8081), ("127.0.0.1", 8082), ("127.0.0.1", 8083)]
+    attempts = []
+    created = []
+    peers = []
+    second = Event()
+    failed = Event()
+    cancel = bridge_http.BridgeCancelHandle()
+
+    def drain_first_candidate():
+        peer = peers[0]
+        peer.setblocking(False)
+        try:
+            while peer.recv(8192):
+                pass
+        except BlockingIOError:
+            pass
+
+    release_first = Timer(0.15, drain_first_candidate)
+
+    class PendingSocket(_REAL_SOCKET):
+        def connect_ex(self, address):
+            if failed.is_set():
+                return errno.ECONNREFUSED
+            attempts.append(address)
+            while True:
+                try:
+                    self.send(b"x" * 4096)
+                except BlockingIOError:
+                    break
+            if len(attempts) == 1:
+                release_first.start()
+            else:
+                second.set()
+            return errno.EINPROGRESS
+
+        def getsockopt(self, level, option):
+            assert (level, option) == (socket.SOL_SOCKET, socket.SO_ERROR)
+            return errno.ECONNREFUSED
+
+    def socket_factory(*args, **kwargs):
+        if "fileno" in kwargs or len(args) > 3:
+            return _REAL_SOCKET(*args, **kwargs)
+        candidate, peer = socket.socketpair()
+        peers.append(peer)
+        sock = PendingSocket(fileno=candidate.detach())
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        created.append(sock)
+        return sock
+
+    monkeypatch.setattr(socket, "socket", socket_factory)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", address)
+            for address in addresses
+        ],
+    )
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            attempt = pool.submit(
+                _post,
+                connect_timeout_seconds=5,
+                deadline=monotonic() + (5 if interrupt else 0.5),
+                cancel=cancel,
+            )
+            try:
+                assert second.wait(1)
+                if interrupt:
+                    cancel.cancel()
+                result = attempt.result(timeout=1)
+            finally:
+                if not attempt.done():
+                    failed.set()
+                    for peer in peers:
+                        peer.close()
+    finally:
+        release_first.cancel()
+        if release_first.ident is not None:
+            release_first.join()
+        for peer in peers:
+            peer.close()
+
+    assert result.error == bridge_http.BridgeHttpError(
+        "connect",
+        bridge_http.CANCELLED_MESSAGE
+        if interrupt
+        else bridge_http.ADMISSION_TIMEOUT_MESSAGE,
+        False,
+        cancelled=interrupt,
+    )
+    assert attempts == addresses[:2]
+    assert all(sock.fileno() == -1 for sock in created)
+
+
+@pytest.mark.parametrize("request_http", [_post, _get], ids=["POST", "GET"])
+def test_cancel_during_tls_setup_closes_socket_before_http(
+    _real_http: None, request_http: Callable[..., Any]
+) -> None:
+    cancel = bridge_http.BridgeCancelHandle()
+
+    def stalled_tls(connection: socket.socket) -> None:
+        # Read the TLS ClientHello but never reply to it. No HTTP write can follow.
+        with connection.makefile("rb") as reader:
+            record = reader.read(5)
+            assert record[:1] == b"\x16"
+            hello = reader.read(int.from_bytes(record[3:5], "big"))
+            assert hello[:1] == b"\x01"
+            cancel.cancel()
+            assert reader.read(1) == b""
+
+    with _loopback(stalled_tls) as url:
+        result = request_http(
+            mcp_url=url.replace("http:", "https:"),
+            connect_timeout_seconds=5,
+            cancel=cancel,
+        )
+    assert result.error == bridge_http.BridgeHttpError(
+        "connect", bridge_http.CANCELLED_MESSAGE, False, cancelled=True
+    )
 
 
 def _read_request(connection: socket.socket, method: bytes) -> dict[bytes, bytes]:
@@ -609,7 +874,9 @@ def test_get_sse_sends_cursor_and_delivers_events(_real_http: None) -> None:
             response_timeout_seconds=4,
         )
 
-    assert result.value == bridge_http.BridgeHttpResponse("text/event-stream", b"", None)
+    assert result.value == bridge_http.BridgeHttpResponse(
+        "text/event-stream", b"", None
+    )
     assert payloads == [b"message"]
     assert event_ids == ["next", ""]
 
@@ -667,7 +934,7 @@ def test_cancel_unblocks_socket_without_waiting_for_peer_eof(
             mcp_url=url,
             cancel=cancel,
             on_sse_payload=lambda _: delivered.set(),
-            response_timeout_seconds=4,
+            response_timeout_seconds=None,
         )
         finished.set()
 

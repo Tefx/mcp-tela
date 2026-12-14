@@ -1,18 +1,22 @@
 """Serve admission, watcher overrides and ownership-checked rollback."""
 
 import asyncio
+import json
 import logging
 import os
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 
 import anyio
+import httpx
 from mcp import ClientSession, types
 from mcp.shared.message import SessionMessage
 import pytest
 
 from tela.commands import serve_cmd
-from tela.core.models import LockfileData
-from tela.shell import lockfile
+from tela.core.models import CredentialRole, LockfileData, VerifiedGrant
+from tela.shell import lockfile, serve_runtime
 from tela.shell.downstream_clients import transport_log_boundary
 from tela.shell.gateway_runtime import is_runtime_running
 from tela.shell.lockfile import read_lockfile
@@ -173,6 +177,129 @@ def test_reaper_overrides_apply_to_accepted_config(files, monkeypatch) -> None:
         ).error
         == "stop after observing startup"
     )
+
+
+@pytest.mark.parametrize(
+    ("terminal", "expected_error"),
+    [
+        ("lockfile", "injected startup failure"),
+        ("convergence", "injected startup failure"),
+        ("convergence_exception", None),
+        ("grants_exit", "STARTUP_FAILED: gateway service exited during convergence"),
+        (
+            "watcher_exit",
+            "GATEWAY_BACKGROUND_FAILED: gateway watcher exited unexpectedly",
+        ),
+        ("stop", None),
+        ("cancel_launch", None),
+    ],
+)
+def test_serve_fences_mcp_before_stopping_http(
+    files, monkeypatch, terminal, expected_error
+) -> None:
+    config, grants = files
+    config.write_text(config.read_text() + "profiles: {work: {}}\n")
+    token = "sample"
+    grant = VerifiedGrant(
+        grant_id="data",
+        grant_digest=sha256(token.encode()).hexdigest(),
+        subject="alice",
+        audience="gateway",
+        role=CredentialRole.DATA,
+        profile_id="work",
+        expires_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    grants.write_text(
+        json.dumps({"audience": "gateway", "grants": [grant.model_dump(mode="json")]})
+    )
+    failure = Result(error="injected startup failure")
+    if terminal == "lockfile":
+        monkeypatch.setattr(serve_cmd, "write_lockfile", lambda _: failure)
+    elif terminal in {"convergence", "convergence_exception"}:
+
+        async def refuse_convergence():
+            if terminal == "convergence_exception":
+                raise ValueError("injected convergence exception")
+            return failure
+
+        monkeypatch.setattr(serve_cmd, "gateway_converge_startup", refuse_convergence)
+    elif terminal in {"grants_exit", "watcher_exit"}:
+
+        async def finish(*args, **kwargs):
+            return None
+
+        if terminal == "grants_exit":
+            monkeypatch.setattr(serve_cmd._GrantSource, "watch", finish)
+        else:
+            monkeypatch.setattr(serve_cmd, "watch_config_changes", finish)
+    elif terminal == "cancel_launch":
+        run_serve = serve_cmd._run_serve_gateway
+        startup = serve_runtime.uvicorn.Server.startup
+        owner = None
+
+        async def capture_owner(**kwargs):
+            nonlocal owner
+            owner = asyncio.current_task()
+            return await run_serve(**kwargs)
+
+        async def cancel_on_listen(server, sockets=None):
+            await startup(server, sockets)
+            assert server.started and owner is not None
+            owner.cancel()
+
+        monkeypatch.setattr(serve_cmd, "_run_serve_gateway", capture_owner)
+        monkeypatch.setattr(serve_runtime.uvicorn.Server, "startup", cancel_on_listen)
+    else:
+        monkeypatch.setattr(
+            serve_cmd, "install_signal_handlers", lambda stop: stop.set()
+        )
+
+    stop_http_server = serve_cmd.stop_http_server
+    observed = []
+
+    async def observe_stop(server):
+        try:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{server.bound_port}",
+                headers={"Accept": "application/json, text/event-stream"},
+            ) as client:
+                denied = await client.post("/mcp")
+                response = await client.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "method": "initialize",
+                        "id": 1,
+                        "params": {
+                            "protocolVersion": types.LATEST_PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "clientInfo": {"name": "client", "version": "1"},
+                        },
+                    },
+                )
+                observed.append((denied, response))
+        finally:
+            await stop_http_server(server)
+
+    monkeypatch.setattr(serve_cmd, "stop_http_server", observe_stop)
+    monkeypatch.setattr(serve_runtime, "stop_http_server", observe_stop)
+    if terminal == "cancel_launch":
+        with pytest.raises(asyncio.CancelledError):
+            serve_cmd.serve_command(str(config), grant_file=grants)
+    elif terminal == "convergence_exception":
+        with pytest.raises(ValueError, match="injected convergence exception"):
+            serve_cmd.serve_command(str(config), grant_file=grants)
+    else:
+        assert (
+            serve_cmd.serve_command(str(config), grant_file=grants).error
+            == expected_error
+        )
+    [(denied, response)] = observed
+    assert denied.status_code == 401
+    assert response.status_code == 503, response.text
+    assert response.json()["error"].startswith("GATEWAY_NOT_STARTED:"), response.text
+    assert "Mcp-Session-Id" not in response.headers
 
 
 @pytest.mark.parametrize("timeout", [0, 0.02])

@@ -17,7 +17,6 @@ from tela.core import (
     adr008_status,
     bridge_protocol,
     downstream_startup,
-    http_transient,
     recovery_helpers,
 )
 from tela.core.classification import (
@@ -39,33 +38,120 @@ from tela.core.classification import (
 @pytest.mark.parametrize(
     ("helper", "args", "error", "field"),
     [
-        (adr008_status.classify_shared_runtime_state, (1, False, None), TypeError, "lockfile_present"),
-        (adr008_status.classify_shared_runtime_state, (False, 0, None), TypeError, "lockfile_stale"),
-        (adr008_status.classify_shared_runtime_state, (False, False, 1), TypeError, "probed_state"),
-        (adr008_status.classify_shared_runtime_state, (False, False, None, 0), TypeError, "startup_in_progress"),
-        (adr008_status.classify_status_recoverability, ("invalid", None, True), ValueError, "runtime_state"),
-        (adr008_status.classify_status_recoverability, ("ready", 1, True), TypeError, "last_error"),
-        (adr008_status.classify_status_recoverability, ("ready", None, 1), TypeError, "recovery_command_available"),
-        (adr008_status.make_status_recommendation, ("invalid", "unknown"), ValueError, "runtime_state"),
-        (adr008_status.make_status_recommendation, ("ready", "invalid"), ValueError, "recoverability_state"),
-        (bridge_protocol.extract_jsonrpc_method, (bytearray(b"{}"),), TypeError, "payload"),
-        (bridge_protocol.extract_bridge_error_messages, (bytearray(b"{}"),), TypeError, "payload"),
+        (
+            adr008_status.classify_shared_runtime_state,
+            (1, False, None),
+            TypeError,
+            "lockfile_present",
+        ),
+        (
+            adr008_status.classify_shared_runtime_state,
+            (False, 0, None),
+            TypeError,
+            "lockfile_stale",
+        ),
+        (
+            adr008_status.classify_shared_runtime_state,
+            (False, False, 1),
+            TypeError,
+            "probed_state",
+        ),
+        (
+            adr008_status.classify_shared_runtime_state,
+            (False, False, None, 0),
+            TypeError,
+            "startup_in_progress",
+        ),
+        (
+            adr008_status.classify_status_recoverability,
+            ("invalid", None, True),
+            ValueError,
+            "runtime_state",
+        ),
+        (
+            adr008_status.classify_status_recoverability,
+            ("ready", 1, True),
+            TypeError,
+            "last_error",
+        ),
+        (
+            adr008_status.classify_status_recoverability,
+            ("ready", None, 1),
+            TypeError,
+            "recovery_command_available",
+        ),
+        (
+            adr008_status.make_status_recommendation,
+            ("invalid", "unknown"),
+            ValueError,
+            "runtime_state",
+        ),
+        (
+            adr008_status.make_status_recommendation,
+            ("ready", "invalid"),
+            ValueError,
+            "recoverability_state",
+        ),
+        (
+            bridge_protocol.extract_jsonrpc_method,
+            (bytearray(b"{}"),),
+            TypeError,
+            "payload",
+        ),
+        (
+            bridge_protocol.extract_bridge_error_messages,
+            (bytearray(b"{}"),),
+            TypeError,
+            "payload",
+        ),
         (bridge_protocol.jsonrpc_request_id, (bytearray(b"{}"),), TypeError, "payload"),
-        (bridge_protocol.jsonrpc_is_notification, (bytearray(b"{}"),), TypeError, "payload"),
-        (bridge_protocol.bridge_replay_policy, (bytearray(b"{}"),), TypeError, "payload"),
-        (bridge_protocol.response_requires_bridge_recovery, ((),), TypeError, "response_messages"),
-        (bridge_protocol.response_requires_bridge_recovery, ([b'{"error":{"message":"RECONNECT_REQUIRED: stale"}}', "invalid"],), TypeError, "response_messages"),
+        (
+            bridge_protocol.jsonrpc_is_notification,
+            (bytearray(b"{}"),),
+            TypeError,
+            "payload",
+        ),
+        (
+            bridge_protocol.bridge_replay_policy,
+            (bytearray(b"{}"),),
+            TypeError,
+            "payload",
+        ),
+        (
+            bridge_protocol.response_requires_bridge_recovery,
+            ((),),
+            TypeError,
+            "response_messages",
+        ),
+        (
+            bridge_protocol.response_requires_bridge_recovery,
+            ([b'{"error":{"message":"RECONNECT_REQUIRED: stale"}}', "invalid"],),
+            TypeError,
+            "response_messages",
+        ),
         (downstream_startup.failure_reason, (None,), TypeError, "failure"),
-        (downstream_startup.degraded_reason_from_failures, ([],), TypeError, "failures"),
-        (downstream_startup.startup_failure_from_error, (1, None), TypeError, "server_name"),
+        (
+            downstream_startup.degraded_reason_from_failures,
+            ([],),
+            TypeError,
+            "failures",
+        ),
+        (
+            downstream_startup.startup_failure_from_error,
+            (1, None),
+            TypeError,
+            "server_name",
+        ),
         (downstream_startup.startup_failure_from_error, ("srv", 0), TypeError, "error"),
-        (http_transient.is_transient_url_error, (ValueError(),), TypeError, "reason"),
         (recovery_helpers.get_exception_text, ("boom",), TypeError, "exc"),
         (recovery_helpers.is_recovery_eligible_exception, ("boom",), TypeError, "exc"),
     ],
 )
 def test_core_helpers_validate_before_classifying(
-    helper: Callable[..., object], args: tuple[object, ...], error: type[Exception], field: str
+    helper: Callable[..., object],
+    args: tuple[object, ...],
+    error: type[Exception],
+    field: str,
 ) -> None:
     with pytest.raises(error, match=field):
         helper(*args)
@@ -85,7 +171,9 @@ def test_bridge_headers_validate_inputs(
     field: str, value: object, error: type[Exception]
 ) -> None:
     inputs: dict[str, object] = {
-        "bearer_token": "token", "payload_length": 0, "session_id": None
+        "bearer_token": "token",
+        "payload_length": 0,
+        "session_id": None,
     }
     inputs[field] = value
     validate: Callable[..., object] = bridge_protocol.bridge_http_headers
@@ -94,7 +182,8 @@ def test_bridge_headers_validate_inputs(
 
 
 @pytest.mark.parametrize(
-    "field", ["connect_timeout_seconds", "write_timeout_seconds", "response_timeout_seconds"]
+    "field",
+    ["connect_timeout_seconds", "write_timeout_seconds", "response_timeout_seconds"],
 )
 def test_bridge_timeouts_reject_bool(field: str) -> None:
     inputs = {
@@ -159,7 +248,10 @@ class TestRecoverability:
 
 class TestRuntimeEventKind:
     def test_event_kind_values(self) -> None:
-        assert RuntimeEventKind.CLIENT_ATTACHMENT_STARTED.value == "client_attachment_started"
+        assert (
+            RuntimeEventKind.CLIENT_ATTACHMENT_STARTED.value
+            == "client_attachment_started"
+        )
         assert RuntimeEventKind.HEARTBEAT.value == "heartbeat"
         assert RuntimeEventKind.RECOVERY_PROBE.value == "recovery_probe"
         assert RuntimeEventKind.CLIENT_PROVIDER_EXIT.value == "client_provider_exit"
@@ -217,72 +309,84 @@ class TestClientAttachment:
 
     def test_rejects_extra_fields(self) -> None:
         with pytest.raises(ValidationError):
-            ClientAttachment.model_validate({
-                "client_id": "c1",
-                "client_kind": "cli",
-                "display_state": "healthy",
-                "runtime_state": "active",
-                "recoverability": "recoverable",
-                "connected_at": "2026-01-01T00:00:00Z",
-                "last_heartbeat": "2026-01-01T00:01:00Z",
-                "extra_field": "not_allowed",
-            })
+            ClientAttachment.model_validate(
+                {
+                    "client_id": "c1",
+                    "client_kind": "cli",
+                    "display_state": "healthy",
+                    "runtime_state": "active",
+                    "recoverability": "recoverable",
+                    "connected_at": "2026-01-01T00:00:00Z",
+                    "last_heartbeat": "2026-01-01T00:01:00Z",
+                    "extra_field": "not_allowed",
+                }
+            )
 
     def test_requires_client_id(self) -> None:
         with pytest.raises(ValidationError):
-            ClientAttachment.model_validate({
-                "client_kind": "cli",
-                "display_state": "healthy",
-                "runtime_state": "active",
-                "recoverability": "recoverable",
-                "connected_at": "2026-01-01T00:00:00Z",
-                "last_heartbeat": "2026-01-01T00:01:00Z",
-            })
+            ClientAttachment.model_validate(
+                {
+                    "client_kind": "cli",
+                    "display_state": "healthy",
+                    "runtime_state": "active",
+                    "recoverability": "recoverable",
+                    "connected_at": "2026-01-01T00:00:00Z",
+                    "last_heartbeat": "2026-01-01T00:01:00Z",
+                }
+            )
 
     def test_requires_min_length_client_id(self) -> None:
         with pytest.raises(ValidationError):
-            ClientAttachment.model_validate({
-                "client_id": "",
-                "client_kind": "cli",
-                "display_state": "healthy",
-                "runtime_state": "active",
-                "recoverability": "recoverable",
-                "connected_at": "2026-01-01T00:00:00Z",
-                "last_heartbeat": "2026-01-01T00:01:00Z",
-            })
+            ClientAttachment.model_validate(
+                {
+                    "client_id": "",
+                    "client_kind": "cli",
+                    "display_state": "healthy",
+                    "runtime_state": "active",
+                    "recoverability": "recoverable",
+                    "connected_at": "2026-01-01T00:00:00Z",
+                    "last_heartbeat": "2026-01-01T00:01:00Z",
+                }
+            )
 
     def test_requires_client_kind(self) -> None:
         with pytest.raises(ValidationError):
-            ClientAttachment.model_validate({
-                "client_id": "c1",
-                "display_state": "healthy",
-                "runtime_state": "active",
-                "recoverability": "recoverable",
-                "connected_at": "2026-01-01T00:00:00Z",
-                "last_heartbeat": "2026-01-01T00:01:00Z",
-            })
+            ClientAttachment.model_validate(
+                {
+                    "client_id": "c1",
+                    "display_state": "healthy",
+                    "runtime_state": "active",
+                    "recoverability": "recoverable",
+                    "connected_at": "2026-01-01T00:00:00Z",
+                    "last_heartbeat": "2026-01-01T00:01:00Z",
+                }
+            )
 
     def test_requires_connected_at(self) -> None:
         with pytest.raises(ValidationError):
-            ClientAttachment.model_validate({
-                "client_id": "c1",
-                "client_kind": "cli",
-                "display_state": "healthy",
-                "runtime_state": "active",
-                "recoverability": "recoverable",
-                "last_heartbeat": "2026-01-01T00:01:00Z",
-            })
+            ClientAttachment.model_validate(
+                {
+                    "client_id": "c1",
+                    "client_kind": "cli",
+                    "display_state": "healthy",
+                    "runtime_state": "active",
+                    "recoverability": "recoverable",
+                    "last_heartbeat": "2026-01-01T00:01:00Z",
+                }
+            )
 
     def test_requires_last_heartbeat(self) -> None:
         with pytest.raises(ValidationError):
-            ClientAttachment.model_validate({
-                "client_id": "c1",
-                "client_kind": "cli",
-                "display_state": "healthy",
-                "runtime_state": "active",
-                "recoverability": "recoverable",
-                "connected_at": "2026-01-01T00:00:00Z",
-            })
+            ClientAttachment.model_validate(
+                {
+                    "client_id": "c1",
+                    "client_kind": "cli",
+                    "display_state": "healthy",
+                    "runtime_state": "active",
+                    "recoverability": "recoverable",
+                    "connected_at": "2026-01-01T00:00:00Z",
+                }
+            )
 
 
 # --------------------------------------------------------------------
@@ -322,10 +426,12 @@ class TestAttachmentRegistry:
 
     def test_rejects_extra_fields(self) -> None:
         with pytest.raises(ValidationError):
-            AttachmentRegistry.model_validate({
-                "attachments": [],
-                "extra_field": "not_allowed",
-            })
+            AttachmentRegistry.model_validate(
+                {
+                    "attachments": [],
+                    "extra_field": "not_allowed",
+                }
+            )
 
 
 # --------------------------------------------------------------------
@@ -402,7 +508,9 @@ def test_compaction_expires_terminal_and_caps_oldest_deterministically() -> None
     assert len(result.attachments) == 600
     assert {attachment.client_id for attachment in active} <= ids
     assert not any(client_id.startswith("expired-") for client_id in ids)
-    assert len([client_id for client_id in ids if client_id.startswith("recent-")]) == 500
+    assert (
+        len([client_id for client_id in ids if client_id.startswith("recent-")]) == 500
+    )
     assert "recent-000" in ids
     assert "recent-499" in ids
     assert "recent-500" not in ids
@@ -488,29 +596,35 @@ class TestRuntimeEvent:
 
     def test_rejects_extra_fields(self) -> None:
         with pytest.raises(ValidationError):
-            RuntimeEvent.model_validate({
-                "kind": "client_attachment_started",
-                "client_id": "c1",
-                "client_kind": "cli",
-                "timestamp": "2026-01-01T00:00:00Z",
-                "extra_field": "not_allowed",
-            })
+            RuntimeEvent.model_validate(
+                {
+                    "kind": "client_attachment_started",
+                    "client_id": "c1",
+                    "client_kind": "cli",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "extra_field": "not_allowed",
+                }
+            )
 
     def test_requires_client_id(self) -> None:
         with pytest.raises(ValidationError):
-            RuntimeEvent.model_validate({
-                "kind": "client_attachment_started",
-                "client_kind": "cli",
-                "timestamp": "2026-01-01T00:00:00Z",
-            })
+            RuntimeEvent.model_validate(
+                {
+                    "kind": "client_attachment_started",
+                    "client_kind": "cli",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                }
+            )
 
     def test_requires_timestamp(self) -> None:
         with pytest.raises(ValidationError):
-            RuntimeEvent.model_validate({
-                "kind": "client_attachment_started",
-                "client_id": "c1",
-                "client_kind": "cli",
-            })
+            RuntimeEvent.model_validate(
+                {
+                    "kind": "client_attachment_started",
+                    "client_id": "c1",
+                    "client_kind": "cli",
+                }
+            )
 
     def test_guard_size_allows_small_event(self) -> None:
         evt = RuntimeEvent(

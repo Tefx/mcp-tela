@@ -32,6 +32,10 @@ class DownstreamRegistry:
         for tool in self._by_server.pop(server_name, []):
             del self._by_name[tool.name]
 
+    def get_published_server_names(self) -> set[str]:
+        """Return provider keys, including inventories with no tools."""
+        return set(self._by_server)
+
     def get_all_tools(self) -> dict[str, list[ResolvedTool]]:
         return {name: list(tools) for name, tools in self._by_server.items()}
 

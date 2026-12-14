@@ -25,6 +25,7 @@ from tela.shell.gateway import (
     gateway_prepare_startup,
     gateway_shutdown,
 )
+from tela.shell.gateway_runtime import fence_runtime_admission
 from tela.shell.http_auth import GrantVerifier
 from tela.shell.lockfile import delete_lockfile_if_owned, write_lockfile
 from tela.shell.result import Result
@@ -220,15 +221,24 @@ async def _run_serve_gateway(
     owner_pid = os.getpid()
     publication: asyncio.Task[Result[None, str]] | None = None
     lifetime: list[asyncio.Task[object]] = []
-    try:
-        grants = asyncio.create_task(source.watch())
-        lifetime.append(grants)
-        launched = await launch_streamable_http_server(
+
+    async def launch() -> Result[HttpServerHandle, str]:
+        # Keep ownership even if serve is cancelled after the socket starts
+        # accepting but before the launcher returns its handle.
+        nonlocal server
+        result = await launch_streamable_http_server(
             config=startup_config, verifier=source.verifier
         )
-        if launched.value is None:
+        server = result.value
+        return result
+
+    try:
+        grants = asyncio.create_task(source.watch())
+        listener = asyncio.create_task(launch())
+        lifetime.extend((grants, listener))
+        launched = await asyncio.shield(listener)
+        if (handle := launched.value) is None:
             return Result(error=launched.error)
-        server = launched.value
         install_signal_handlers(stop_event)
         stopped = asyncio.create_task(stop_event.wait())
         lifetime.append(stopped)
@@ -238,7 +248,7 @@ async def _run_serve_gateway(
                 LockfileData(
                     pid=owner_pid,
                     host=startup_config.host,
-                    port=server.bound_port,
+                    port=handle.bound_port,
                     started_at=utc_now_iso(),
                     config_path=str(config_path),
                     version=__version__,
@@ -252,12 +262,12 @@ async def _run_serve_gateway(
         converging = asyncio.create_task(gateway_converge_startup())
         lifetime.append(converging)
         done, _ = await asyncio.wait(
-            {converging, stopped, server.task, grants},
+            {converging, stopped, handle.task, grants},
             return_when=asyncio.FIRST_COMPLETED,
         )
         if stopped in done:
             return Result()
-        if server.task in done or grants in done:
+        if handle.task in done or grants in done:
             return Result(
                 error="STARTUP_FAILED: gateway service exited during convergence"
             )
@@ -279,12 +289,12 @@ async def _run_serve_gateway(
         )
         lifetime.extend((watcher, idle))
         done, _ = await asyncio.wait(
-            {server.task, stopped, watcher, idle, grants},
+            {handle.task, stopped, watcher, idle, grants},
             return_when=asyncio.FIRST_COMPLETED,
         )
         if stop_event.is_set():
             return Result()
-        if server.task in done:
+        if handle.task in done:
             return Result(
                 error="HTTP_RUN_FAILED: streamable HTTP server exited unexpectedly"
             )
@@ -292,6 +302,7 @@ async def _run_serve_gateway(
             error="GATEWAY_BACKGROUND_FAILED: gateway watcher exited unexpectedly"
         )
     finally:
+        fence_runtime_admission()
         stop_event.set()
         for task in lifetime:
             task.cancel()

@@ -8,7 +8,7 @@ import pytest
 
 from test_connect_bridge_readiness_contract_freeze import bridge_client as bridge_client
 from test_connect_bridge_readiness_contract_freeze import peer as peer, reply, rpc, WAIT
-from test_connect_bridge_readiness_gaps_red import warming_body
+from test_connect_bridge_readiness_contract_freeze import warming_body as warming_body
 
 
 @pytest.mark.parametrize(
@@ -21,7 +21,7 @@ from test_connect_bridge_readiness_gaps_red import warming_body
     ],
 )
 def test_one_original_attempt_and_no_replay_to_same_name(
-    peer, bridge_client, failure, executed, ends_epoch
+    peer, bridge_client, warming_body, failure, executed, ends_epoch
 ):
     effects = []
     fake = {
@@ -32,7 +32,6 @@ def test_one_original_attempt_and_no_replay_to_same_name(
             "message": "connection refused; stale session; reconnect required",
         },
     }
-    warm = warming_body()
 
     def first(handler, message):
         if message["method"] == "tools/list":
@@ -54,7 +53,7 @@ def test_one_original_attempt_and_no_replay_to_same_name(
         elif failure == "prose":
             handler.send_json(fake)
         else:
-            handler.send_body(503, warm)
+            handler.send_body(503, warming_body)
         return True
 
     def replacement(handler, message):

@@ -93,7 +93,10 @@ def main(argv: list[str] | None = None) -> int:
         "--max-recovery-attempts",
         type=int,
         default=3,
-        help="Maximum transient error recovery retries (default: 3)",
+        help=(
+            "Maximum session recovery attempts after transport or session loss "
+            "(default: 3); applies to recovery, not initial warming admission polling"
+        ),
     )
     connect.add_argument(
         "--client-kind",

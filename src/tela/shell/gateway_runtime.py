@@ -12,6 +12,7 @@ import logging
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Protocol
 
 from tela.core.catalog import CatalogTool
@@ -56,6 +57,17 @@ class _Subscription:
     revision: _Revision
 
 
+class RuntimePhase(Enum):
+    NOT_RUNNING = auto()
+    STARTING = auto()
+    RUNNING = auto()
+    TERMINAL = auto()
+
+    @property
+    def running(self) -> bool:
+        return self in (RuntimePhase.STARTING, RuntimePhase.RUNNING)
+
+
 @dataclass
 class GatewayRuntime:
     config: TelaConfig | None = None
@@ -63,7 +75,7 @@ class GatewayRuntime:
     start_time: float | None = None
     connections: list[ConnectionContext] = field(default_factory=list)
     total_tool_calls: int = 0
-    running: bool = False
+    phase: RuntimePhase = RuntimePhase.NOT_RUNNING
     session_registry: dict[str, _Subscription] = field(default_factory=dict)
     reaper: ConnectionReaper | None = None
     converge_event: asyncio.Event | None = None
@@ -86,12 +98,38 @@ def set_runtime_config(config: TelaConfig | None) -> None:
 
 def is_runtime_running() -> bool:
     with _runtime_lock:
-        return _runtime.running
+        return _runtime.phase.running
 
 
-def set_runtime_running(running: bool) -> None:
+def is_runtime_terminal() -> bool:
     with _runtime_lock:
-        _runtime.running = running
+        return _runtime.phase is RuntimePhase.TERMINAL
+
+
+def get_runtime_lifecycle_inputs() -> tuple[RuntimePhase, set[str]]:
+    """Read admission phase and configured provider names under the same lock."""
+    with _runtime_lock:
+        config = _runtime.config
+        return _runtime.phase, set(config.servers) if config is not None else set()
+
+
+def publish_runtime_startup(config: TelaConfig, started_at: float) -> None:
+    with _runtime_lock:
+        set_runtime_config(config)
+        _runtime.start_time = started_at
+        _runtime.phase = RuntimePhase.STARTING
+
+
+def finish_runtime_startup() -> None:
+    with _runtime_lock:
+        if _runtime.phase is RuntimePhase.STARTING:
+            _runtime.phase = RuntimePhase.RUNNING
+
+
+def fence_runtime_admission() -> None:
+    """Refuse new MCP traffic before releasing control to asynchronous teardown."""
+    with _runtime_lock:
+        _runtime.phase = RuntimePhase.TERMINAL
 
 
 def get_runtime_connections_snapshot() -> list[ConnectionContext]:
@@ -162,7 +200,7 @@ def get_runtime_status_snapshot() -> RuntimeStatusSnapshot:
     with _runtime_lock:
         return RuntimeStatusSnapshot(
             config=get_runtime_config(),
-            running=_runtime.running,
+            running=is_runtime_running(),
             start_time=_runtime.start_time,
             total_tool_calls=_runtime.total_tool_calls,
             connections=tuple(get_runtime_connections_snapshot()),

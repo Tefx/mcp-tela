@@ -16,14 +16,16 @@ from types import FrameType
 from typing import BinaryIO, Literal
 from uuid import uuid4
 
-import httpx
 from mcp.types import InitializeResult
 from pydantic import ValidationError
 
 from tela.commands.bridge_http import (
+    ADMISSION_TIMEOUT_MESSAGE,
+    CANCELLED_MESSAGE,
     BridgeCancelHandle,
     BridgeHttpError,
     BridgeHttpResponse,
+    delete_mcp_session,
     post_mcp_http,
     stream_mcp_sse_get,
 )
@@ -132,24 +134,16 @@ def _diagnostic(message: str) -> None:
 def _delete_session(session: _Session) -> None:
     if session.session_id is None:
         return
-    headers = {
-        "Authorization": f"Bearer {session.endpoint.bearer_token}",
-        "Mcp-Session-Id": session.session_id,
-    }
-    if session.protocol_version is not None:
-        headers["MCP-Protocol-Version"] = session.protocol_version
-    # An initialized session can only have been obtained from a validated
-    # endpoint. DELETE is best effort; e.g. a stateless server may refuse it.
-    try:
-        with httpx.Client(
-            trust_env=False, timeout=SESSION_DELETE_TIMEOUT_SECONDS
-        ) as client:
-            with client.stream(
-                "DELETE", session.endpoint.mcp_url, headers=headers
-            ) as response:
-                if not response.is_success and response.status_code not in {404, 405}:
-                    _diagnostic("MCP session teardown could not be confirmed")
-    except (httpx.HTTPError, ValueError):
+    # DELETE is best effort; e.g. a stateless server may refuse it. Its
+    # separate cleanup budget also bounds establishment before close joins it.
+    result = delete_mcp_session(
+        mcp_url=session.endpoint.mcp_url,
+        bearer_token=session.endpoint.bearer_token,
+        session_id=session.session_id,
+        protocol_version=session.protocol_version,
+        timeout_seconds=SESSION_DELETE_TIMEOUT_SECONDS,
+    )
+    if result.error is not None and result.error.status_code not in {404, 405}:
         _diagnostic("MCP session teardown could not be confirmed")
 
 
@@ -224,41 +218,58 @@ class _Bridge:
                 on_sse_payload=receive,
             )
         else:
-            handshake = attempt.kind in {"initialize", "initialized"}
-            deadline = time.monotonic() + ADMISSION_WAIT_SECONDS
-            for index in range(self.max_recovery_attempts + 1):
+            # The host sends the ACK as a separate frame. Bound its I/O too,
+            # without charging host idle time to either handshake POST.
+            deadline = (
+                time.monotonic() + ADMISSION_WAIT_SECONDS
+                if attempt.kind in {"initialize", "initialized"}
+                else None
+            )
+            while True:
+                if self.stop.is_set() or attempt.cancel.is_cancelled:
+                    result = Result(
+                        error=BridgeHttpError(
+                            "connect", CANCELLED_MESSAGE, False, cancelled=True
+                        )
+                    )
+                    break
+                timeout = HTTP_TIMEOUT_SECONDS
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        result = Result(
+                            error=BridgeHttpError(
+                                "connect", ADMISSION_TIMEOUT_MESSAGE, False
+                            )
+                        )
+                        break
+                    timeout = min(timeout, remaining)
                 result = post_mcp_http(
                     mcp_url=endpoint.mcp_url,
                     bearer_token=endpoint.bearer_token,
                     session_id=session_id,
                     payload=frame.payload,
-                    connect_timeout_seconds=HTTP_TIMEOUT_SECONDS,
-                    write_timeout_seconds=HTTP_TIMEOUT_SECONDS,
-                    response_timeout_seconds=HTTP_TIMEOUT_SECONDS
-                    if handshake
-                    else None,
+                    connect_timeout_seconds=timeout,
+                    write_timeout_seconds=timeout,
+                    response_timeout_seconds=timeout if deadline is not None else None,
                     trusted_local_gateway=endpoint.trusted_local_gateway,
                     cancel=attempt.cancel,
                     on_sse_payload=receive,
+                    deadline=deadline,
                 )
                 error = result.error
                 # Only bootstrap can wait here: this exact initialize was
                 # rejected before dispatch, and no tool binding is involved.
                 if (
                     attempt.kind != "initialize"
+                    or deadline is None
                     or error is None
                     or not error.authenticated_warming
                 ):
                     break
                 remaining = deadline - time.monotonic()
-                if (
-                    index == self.max_recovery_attempts
-                    or remaining <= 0
-                    or self.stop.wait(min(ADMISSION_POLL_SECONDS, remaining))
-                    or time.monotonic() >= deadline
-                    or attempt.cancel.is_cancelled
-                ):
-                    break
+                if remaining > 0 and not attempt.cancel.is_cancelled:
+                    self.stop.wait(min(ADMISSION_POLL_SECONDS, remaining))
         self.events.put(_Finished(attempt, result))
 
     def _launch(self, attempt: _Attempt) -> None:
@@ -552,7 +563,8 @@ class _Bridge:
             if error is not None or response is None or response.body:
                 if self.needs_recovery:
                     self._record(RuntimeEventKind.RECOVERY_FAILED)
-                return "MCP_ADMISSION_REJECTED: initialized notification failed"
+                failure = "MCP_ADMISSION_REJECTED: initialized notification failed"
+                return f"{failure}: {error.message}" if error is not None else failure
             session.phase = _Phase.ACTIVE
             self._record(RuntimeEventKind.HEARTBEAT)
             if self.needs_recovery:
@@ -627,6 +639,7 @@ class _Bridge:
     def close(self) -> None:
         self.stop.set()
         self._retire_session()
+        # Each HTTP worker settles its deadline timer before it returns.
         for worker in self.workers.values():
             worker.join()
         if self.teardown is not None:

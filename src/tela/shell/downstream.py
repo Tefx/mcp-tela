@@ -72,6 +72,11 @@ def get_all_tools() -> dict[str, list[ResolvedTool]]:
     return _registry.get_all_tools()
 
 
+def get_published_server_names() -> set[str]:
+    """Report published inventories, not handles whose inventory was revoked."""
+    return _registry.get_published_server_names()
+
+
 def get_tool_server(tool_name: str) -> str | None:
     return _registry.get_tool_server(tool_name)
 

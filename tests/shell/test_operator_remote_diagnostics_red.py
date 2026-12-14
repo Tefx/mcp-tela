@@ -35,9 +35,6 @@ from tela.shell.http_auth import BearerAuthMiddleware, GrantVerifier
 
 @contextmanager
 def _client(config, running):
-    saved = runtime.get_runtime_status_snapshot()
-    runtime.set_runtime_config(config)
-    runtime.set_runtime_running(running)
     grants = {}
     for role in CredentialRole:
         digest = sha256(role.value.encode()).hexdigest()
@@ -54,6 +51,12 @@ def _client(config, running):
         audience="gateway", lookup=grants.get, is_revoked=lambda _: False
     )
     try:
+        if running:
+            runtime.publish_runtime_startup(config or TelaConfig(), started_at=1.0)
+            runtime.finish_runtime_startup()
+        else:
+            runtime.fence_runtime_admission()
+        runtime.set_runtime_config(config)
         with TestClient(
             BearerAuthMiddleware(
                 create_gateway_app(GatewayStartupConfig(), verifier),
@@ -63,8 +66,8 @@ def _client(config, running):
         ) as client:
             yield client
     finally:
-        runtime.set_runtime_running(saved.running)
-        runtime.set_runtime_config(saved.config)
+        runtime.fence_runtime_admission()
+        runtime.set_runtime_config(None)
 
 
 @settings(max_examples=20, deadline=None)

@@ -3,6 +3,8 @@
 import os
 import signal
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -36,6 +38,36 @@ def test_cli_stop_reports_missing_without_top_level_help(discovery, capsys) -> N
     captured = capsys.readouterr()
     assert "NO_RUNNING_SERVER:" in captured.err
     assert "usage:" not in captured.out
+
+
+def test_stop_health_does_not_send_credentials_or_follow_redirects(
+    discovery: LockfileData,
+) -> None:
+    requests: list[tuple[str, str | None]] = []
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append((self.path, self.headers.get("Authorization")))
+            self.send_response(307 if self.path == "/health" else 404)
+            self.send_header("Location", "/status")
+            self.end_headers()
+
+    with (
+        HTTPServer(("127.0.0.1", 0), Gateway) as gateway,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        record = discovery.model_copy(update={"port": gateway.server_port})
+        assert lockfile.write_lockfile(record).is_ok
+        server = pool.submit(gateway.serve_forever, 0.01)
+        try:
+            result = stop_cmd.stop_command()
+        finally:
+            gateway.shutdown()
+            server.result()
+
+    assert result.error == "HEALTH_UNAVAILABLE: gateway health probe failed"
+    assert requests == [("/health", None)]
+    assert lockfile.read_lockfile().value == record
 
 
 def test_changed_owner_cannot_be_signalled(discovery, monkeypatch) -> None:

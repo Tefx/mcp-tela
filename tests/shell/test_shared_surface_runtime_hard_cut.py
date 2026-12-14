@@ -56,11 +56,14 @@ def test_initialize_hints_never_grant_authority(claims):
             "clientInfo": {"name": "fixture", "version": "1", **claims},
         },
     }
-    runtime.set_runtime_config(
-        TelaConfig(profiles={name: ProfileConfig(name=name) for name in ("dev", "ops")})
-    )
-    runtime.set_runtime_running(True)
     try:
+        runtime.publish_runtime_startup(
+            TelaConfig(
+                profiles={name: ProfileConfig(name=name) for name in ("dev", "ops")}
+            ),
+            started_at=1.0,
+        )
+        runtime.finish_runtime_startup()
         with TestClient(
             app,
             base_url="http://localhost",
@@ -93,6 +96,6 @@ def test_initialize_hints_never_grant_authority(claims):
                 == 200
             )
     finally:
-        runtime.clear_runtime_connections()
-        runtime.set_runtime_running(False)
+        runtime.fence_runtime_admission()
         runtime.set_runtime_config(None)
+        runtime.clear_runtime_connections()

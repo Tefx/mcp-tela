@@ -1,7 +1,8 @@
 # Tela-owned symbolic error codes and stable catalog IDs.
 # The numbers are catalog identifiers, not process exit statuses, HTTP statuses,
 # or JSON-RPC error numbers. Keep the original Tela IDs; new IDs start at 500.
-# Retired token IDs (202, 203) and other projects' old ranges are not reused.
+# Retired token IDs (202, 203), retired HTTP IDs (537, 539), and other
+# projects' old ranges are not reused.
 # SDK protocol codes, provider-returned errors, and lifecycle reasons are not
 # Tela symbolic error codes.
 
@@ -126,15 +127,9 @@ errors:
   HTTP_BIND_TIMEOUT:
     code: 536
     description: "Timed out waiting for the HTTP listener"
-  HTTP_CONNECT_ERROR:
-    code: 537
-    description: "Could not connect to the gateway HTTP endpoint"
   HTTP_CREDENTIAL_ROLE:
     code: 538
     description: "The HTTP route does not accept the supplied credential role or credentials are ambiguous"
-  HTTP_INVALID_URL:
-    code: 539
-    description: "Expected a canonical operator route at an HTTPS or loopback HTTP origin"
   HTTP_RUN_FAILED:
     code: 540
     description: "The HTTP server exited early or unexpectedly"

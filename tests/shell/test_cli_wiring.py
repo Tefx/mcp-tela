@@ -74,6 +74,15 @@ def test_parser_rejects_retired_or_ambiguous_flags(args, capsys):
     assert "error:" in capsys.readouterr().err
 
 
+def test_connect_help_scopes_recovery_attempts_to_session_loss(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["connect", "--help"])
+    assert exc.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "session recovery attempts after transport or session loss" in help_text
+    assert "not initial warming admission" in help_text
+
+
 @pytest.mark.parametrize(
     ("handler", "args", "expected"),
     [

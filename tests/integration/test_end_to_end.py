@@ -6,23 +6,30 @@ import asyncio
 import fcntl
 import json
 import os
+import signal
+import socket
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 
 import httpx
 import pytest
+import uvicorn
 from mcp import types
+from starlette.requests import Request
+from starlette.responses import Response, StreamingResponse
 
 from test_mcp_auth_wire import INIT, Authority, initialize, rpc
 from test_mcp_session_recovery import messages
 from tela import __version__
 from tela.core.models import LockfileData, VerifiedGrant
-from tela.shell import gateway_runtime, lockfile
+from tela.shell import gateway, gateway_runtime, lockfile
 from tela.shell.connection_reaper import ConnectionReaper
+from tela.shell.mcp_admission_contract import is_warming_admission_body
 from tela.shell.reload import on_config_changed
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -110,7 +117,11 @@ class Runtime:
 
     @asynccontextmanager
     async def process(
-        self, command: str, *args: str | Path, cwd: Path | None = None
+        self,
+        command: str,
+        *args: str | Path,
+        cwd: Path | None = None,
+        home: Path | None = None,
     ) -> AsyncIterator[asyncio.subprocess.Process]:
         optimize = ["-O"] if sys.flags.optimize else []
         with (self.root / f"{command}.stderr").open("ab") as stderr:
@@ -122,7 +133,7 @@ class Runtime:
                 command,
                 *map(str, args),
                 cwd=cwd or self.root,
-                env=self.env,
+                env=self.env if home is None else {**self.env, "HOME": str(home)},
                 stderr=stderr,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -171,28 +182,32 @@ class Runtime:
                 trust_env=False,
             ) as client:
                 # Discovery precedes convergence. Observe actual data-plane readiness.
-                if not wait_ready:
-                    yield client
-                    return
-                async with asyncio.timeout(8):
-                    while (
-                        opening := await client.post(
-                            "/mcp", headers=_headers("dev"), json=INIT
-                        )
-                    ).status_code == 503:
-                        await asyncio.sleep(0.02)
-                    assert opening.status_code == 200, opening.text
-                    ready = {
-                        **_headers("dev"),
-                        "Mcp-Session-Id": opening.headers["mcp-session-id"],
-                    }
-                    assert (
-                        await client.delete("/mcp", headers=ready)
-                    ).status_code == 200
+                if wait_ready:
+                    async with asyncio.timeout(8):
+                        while (
+                            opening := await client.post(
+                                "/mcp", headers=_headers("dev"), json=INIT
+                            )
+                        ).status_code == 503:
+                            await asyncio.sleep(0.02)
+                        assert opening.status_code == 200, opening.text
+                        ready = {
+                            **_headers("dev"),
+                            "Mcp-Session-Id": opening.headers["mcp-session-id"],
+                        }
+                        assert (
+                            await client.delete("/mcp", headers=ready)
+                        ).status_code == 200
                 yield client
         assert not self.discovery.exists()
 
-    def bridge(self, name: str, config: str | Path | None = None, *args: str):
+    def bridge(
+        self,
+        name: str,
+        config: str | Path | None = None,
+        *args: str,
+        home: Path | None = None,
+    ):
         return self.process(
             "connect",
             "--config",
@@ -200,7 +215,116 @@ class Runtime:
             "--credential-file",
             self.root / name,
             *args,
+            home=home,
         )
+
+    @asynccontextmanager
+    async def hold_provider(self):
+        barrier = self.root / "provider-barrier"
+        provider = self.config_data["servers"]["local"]
+        (program,) = provider["args"]
+        provider["args"] = [
+            "-c",
+            "import fcntl, runpy, sys\n"
+            "with open(sys.argv[1]) as gate:\n"
+            "    fcntl.flock(gate, fcntl.LOCK_SH)\n"
+            "runpy.run_path(sys.argv[2], run_name='__main__')\n",
+            str(barrier),
+            program,
+        ]
+        self.write_config()
+        with barrier.open("w") as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            yield lambda: fcntl.flock(gate, fcntl.LOCK_UN)
+
+
+@asynccontextmanager
+async def observe_bridge(
+    runtime: Runtime, upstream: httpx.AsyncClient, *, plain_503: bool = False
+):
+    """Relay the bridge's real traffic, without polling /mcp on its behalf."""
+    posts = asyncio.Queue()
+    hop_headers = {b"host", b"connection", b"transfer-encoding"}
+
+    async def relay(scope, receive, send):
+        request = Request(scope, receive)
+        body = await request.body()
+        headers = [(k, v) for k, v in request.headers.raw if k not in hop_headers]
+        async with upstream.stream(
+            request.method,
+            request.url.path,
+            headers=headers,
+            content=body,
+            timeout=httpx.Timeout(5, read=None),
+        ) as original:
+            post = request.method == "POST" and request.url.path == "/mcp"
+            streaming = original.headers.get("content-type", "").startswith(
+                "text/event-stream"
+            )
+            if streaming:
+                response = StreamingResponse(original.aiter_raw(), original.status_code)
+                if post:
+                    posts.put_nowait((json.loads(body), original))
+            else:
+                response = Response(await original.aread(), original.status_code)
+            if plain_503 and post and original.status_code == 503:
+                # A front end can emit an ordinary 503, even with matching prose.
+                response = Response(
+                    b'{"error":"ADMISSION_REJECTED_WARMING: retry"}', 503
+                )
+            else:
+                response.raw_headers = [
+                    (k, v)
+                    for k, v in original.headers.raw
+                    if k.lower() not in hop_headers
+                ]
+            await response(scope, receive, send)
+            if post and not streaming:
+                posts.put_nowait((json.loads(body), original))
+
+    # Keep the actual serve discovery record unchanged. Only this observer's
+    # bridge resolves the relay port; health and PID still come from serve.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        published = LockfileData.model_validate_json(runtime.discovery.read_bytes())
+        home = runtime.root / "observed-home"
+        discovery = home / ".tela/gateway.lock"
+        discovery.parent.mkdir(parents=True, mode=0o700)
+        discovery.write_text(
+            published.model_copy(
+                update={"port": listener.getsockname()[1]}
+            ).model_dump_json()
+        )
+        discovery.chmod(0o600)
+        server = uvicorn.Server(
+            uvicorn.Config(
+                relay,
+                lifespan="off",
+                ws="none",
+                access_log=False,
+                timeout_graceful_shutdown=2,
+            )
+        )
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(3):
+                while not server.started:
+                    assert not task.done()
+                    await asyncio.sleep(0.01)
+            yield home, posts
+        finally:
+            server.should_exit = True
+            await task
+
+
+async def observe_warming(posts, *, identity):
+    async with asyncio.timeout(6):
+        for _ in range(4):
+            message, response = await posts.get()
+            assert message == {**INIT, "id": identity}
+            assert response.status_code == 503, response.text
+            assert is_warming_admission_body(response.content), response.text
+            assert "mcp-session-id" not in response.headers
 
 
 def _headers(name: str) -> dict[str, str]:
@@ -219,9 +343,9 @@ async def send(bridge, method, params=None, *, identity=None):
     await bridge.stdin.drain()
 
 
-async def receive(bridge):
+async def receive(bridge, *, timeout=6):
     assert bridge.stdout is not None
-    line = await asyncio.wait_for(bridge.stdout.readline(), timeout=6)
+    line = await asyncio.wait_for(bridge.stdout.readline(), timeout=timeout)
     assert line, "bridge closed before delivering an MCP message"
     return json.loads(line)
 
@@ -261,14 +385,21 @@ def test_two_profiles_and_document_permission_over_http_and_bridge(tmp_path):
     async def run():
         runtime = Runtime(tmp_path)
         async with runtime.serve() as client:
-            for name, status in (("operator", 401), ("missing", 403)):
-                denied = await client.post("/mcp", headers=_headers(name), json=INIT)
-                assert denied.status_code == status
-                assert "mcp-session-id" not in denied.headers
-                async with runtime.bridge(name) as rejected:
-                    result = await request(rejected, 1, "initialize", INIT["params"])
-                    assert result["error"]["data"]["code"] == "MCP_ADMISSION_REJECTED"
-                    assert await asyncio.wait_for(rejected.wait(), timeout=5) == 1
+            async with observe_bridge(runtime, client) as (home, posts):
+                for name, status in (("operator", 401), ("missing", 403)):
+                    async with runtime.bridge(name, home=home) as rejected:
+                        result = await request(
+                            rejected, 1, "initialize", INIT["params"]
+                        )
+                        error = result["error"]
+                        assert error["data"]["code"] == "MCP_ADMISSION_REJECTED"
+                        assert error["message"] == f"MCP_FORWARD_FAILED: http {status}"
+                        assert await asyncio.wait_for(rejected.wait(), timeout=5) == 1
+                    message, denied = posts.get_nowait()
+                    assert message == INIT
+                    assert denied.status_code == status
+                    assert "mcp-session-id" not in denied.headers
+                    assert posts.empty()
             assert (
                 await client.get("/status", headers=_headers("dev"))
             ).status_code == 401
@@ -332,15 +463,22 @@ def test_two_profiles_and_document_permission_over_http_and_bridge(tmp_path):
                     for path in ("/status", "/operator/probe")
                 ]
                 assert status["total_tool_calls"] == 6
+
                 def counts(snapshot):
                     return {
-                        row["connection_id"]: (row["profile_id"], row["tool_call_count"])
+                        row["connection_id"]: (
+                            row["profile_id"],
+                            row["tool_call_count"],
+                        )
                         for row in snapshot["connections"]
                     }
 
                 assert counts(status) == counts(probe)
                 assert sorted(counts(status).values()) == [
-                    ("dev", 1), ("dev", 1), ("ops", 2), ("ops", 2)
+                    ("dev", 1),
+                    ("dev", 1),
+                    ("ops", 2),
+                    ("ops", 2),
                 ]
                 (resource,) = (await rpc(client, dev, "resources/list"))["result"][
                     "resources"
@@ -586,47 +724,231 @@ def test_connect_pins_the_running_daemons_config_owner(tmp_path):
     asyncio.run(run())
 
 
-def test_discovery_precedes_warming_admission_and_bridge_converges(tmp_path):
+@pytest.mark.parametrize("limit", [None, 0, 1], ids=["default", "zero", "one"])
+def test_discovery_precedes_warming_admission_and_bridge_converges(tmp_path, limit):
     async def run():
         runtime = Runtime(tmp_path)
-        barrier = tmp_path / "provider-barrier"
-        provider = runtime.config_data["servers"]["local"]
-        (program,) = provider["args"]
-        provider["args"] = [
-            "-c",
-            "import fcntl, runpy, sys\n"
-            "with open(sys.argv[1]) as gate:\n"
-            "    fcntl.flock(gate, fcntl.LOCK_SH)\n"
-            "runpy.run_path(sys.argv[2], run_name='__main__')\n",
-            str(barrier),
-            program,
-        ]
-        runtime.write_config()
-        with barrier.open("w") as gate:
-            fcntl.flock(gate, fcntl.LOCK_EX)
-            async with (
-                runtime.serve(wait_ready=False) as client,
-                runtime.bridge("dev") as bridge,
-            ):
-                assert (await client.get("/health")).json()["ok"] is True
-                warming = await client.post("/mcp", headers=_headers("dev"), json=INIT)
-                assert warming.status_code == 503
-                assert warming.json()["code"] == "ADMISSION_REJECTED_WARMING"
-                assert warming.json()["retry"]["authorized"] is True
+        options = () if limit is None else ("--max-recovery-attempts", str(limit))
+        async with (
+            runtime.hold_provider() as release,
+            runtime.serve(wait_ready=False) as client,
+            observe_bridge(runtime, client) as (home, posts),
+            runtime.bridge("ops", None, *options, home=home) as bridge,
+        ):
+            assert (await client.get("/health")).json()["ok"] is True
+            await send(bridge, "initialize", INIT["params"], identity=1)
+            await observe_warming(posts, identity=1)
+            status = (await client.get("/status", headers=_headers("operator"))).json()
+            assert status["state"] == "warming"
+            assert status["active_connections"] == 0
+            release()
+            initialized = await reply(bridge, 1)
+            assert initialized["result"]["serverInfo"]["version"] == __version__
+            await send(bridge, "notifications/initialized")
+            assert "result" in await request(bridge, 2, "tools/list")
+            assert text(await request(bridge, 3, "tools/call", call("ping"))) == "pong"
+
+            # A held call proves dispatch before the real gateway deletes the
+            # session. Two such losses at limit=1 require a reset after recovery.
+            sessions = []
+            effects = []
+            for epoch in range(2 if limit == 1 else int(limit == 0)):
                 status = (
                     await client.get("/status", headers=_headers("operator"))
                 ).json()
-                assert status["state"] == "warming"
-                assert status["active_connections"] == 0
-                await send(bridge, "initialize", INIT["params"], identity=1)
-                fcntl.flock(gate, fcntl.LOCK_UN)
-                initialized = await reply(bridge, 1)
-                assert initialized["result"]["serverInfo"]["version"] == __version__
-                await send(bridge, "notifications/initialized")
-                assert "result" in await request(bridge, 2, "tools/list")
-                assert (
-                    text(await request(bridge, 3, "tools/call", call("ping"))) == "pong"
+                (connection,) = status["connections"]
+                sid = connection["connection_id"]
+                assert sid not in sessions
+                sessions.append(sid)
+                identity = 4 + epoch * 4
+                effect = f"hold-epoch-{epoch}"
+                effects.append(effect)
+                await send(
+                    bridge,
+                    "tools/call",
+                    {**call("effect", value=effect), "_meta": {"progressToken": epoch}},
+                    identity=identity,
                 )
+                assert (await receive(bridge))["params"]["message"] == effect
+                assert (
+                    await client.delete(
+                        "/mcp", headers={**_headers("ops"), "Mcp-Session-Id": sid}
+                    )
+                ).status_code == 200
+                failure = await reply(bridge, identity)
+                assert failure["error"]["data"]["code"] == "MCP_RESPONSE_INTERRUPTED"
+                if limit == 0:
+                    denied = await request(
+                        bridge, identity + 1, "initialize", INIT["params"]
+                    )
+                    assert (
+                        denied["error"]["data"]["code"] == "BRIDGE_RECOVERY_EXHAUSTED"
+                    )
+                else:
+                    await admit(bridge, identity + 1)
+                    assert "result" in await request(bridge, identity + 2, "tools/list")
+                    result = await request(
+                        bridge, identity + 3, "tools/call", call("ping")
+                    )
+                    assert text(result) == "pong"
+
+            bridge.stdin.close()
+            assert await asyncio.wait_for(bridge.wait(), 5) == 0
+            # Count the actual business POSTs as well as the provider effects.
+            held_posts = []
+            admitted = {}
+            while not posts.empty():
+                message, response = posts.get_nowait()
+                if message["method"] == "initialize":
+                    if message["id"] != 1 or response.status_code == 200:
+                        assert message["id"] not in admitted
+                        assert response.status_code == 200
+                        admitted[message["id"]] = response.headers["mcp-session-id"]
+                if (
+                    message["method"] == "tools/call"
+                    and message["params"]["name"] == "effect"
+                ):
+                    held_posts.append(message["params"]["arguments"]["value"])
+            assert held_posts == effects
+            assert list(admitted) == ([1, 5, 9] if limit == 1 else [1])
+            assert len(set(admitted.values())) == len(admitted)
+            if effects:
+                assert [
+                    line
+                    for line in runtime.effects.read_text().splitlines()
+                    if not line.startswith("cancelled:")
+                ] == effects
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["timeout", "interrupt", "plain_503"])
+def test_bridge_settles_while_gateway_stays_warming(tmp_path, end):
+    async def run():
+        runtime = Runtime(tmp_path)
+        async with (
+            runtime.hold_provider(),
+            runtime.serve(wait_ready=False) as client,
+            observe_bridge(runtime, client, plain_503=end == "plain_503") as (
+                home,
+                posts,
+            ),
+            runtime.bridge("dev", home=home) as bridge,
+        ):
+            start = monotonic()
+            await send(bridge, "initialize", INIT["params"], identity=1)
+            if end != "plain_503":
+                await observe_warming(posts, identity=1)
+            if end == "interrupt":
+                bridge.send_signal(signal.SIGINT)
+            else:
+                response = await receive(bridge, timeout=12 if end == "timeout" else 6)
+                assert response["id"] == 1
+                assert response["error"]["data"]["code"] == "MCP_ADMISSION_REJECTED"
+                if end == "timeout":
+                    assert response["error"]["message"] == (
+                        "MCP_REQUEST_TIMEOUT: admission deadline expired"
+                    )
+                    assert monotonic() - start >= 9.5
+                else:
+                    assert (
+                        response["error"]["message"] == "MCP_FORWARD_FAILED: http 503"
+                    )
+            assert await asyncio.wait_for(bridge.wait(), 5) == 1
+            assert await bridge.stdout.read() == b""
+            if end == "interrupt":
+                assert (
+                    "ATTACH_INTERRUPTED:" in (tmp_path / "connect.stderr").read_text()
+                )
+            if end == "plain_503":
+                message, original = posts.get_nowait()
+                assert message == INIT and original.status_code == 503
+                assert is_warming_admission_body(original.content)
+                assert posts.empty()
+            status = (await client.get("/status", headers=_headers("operator"))).json()
+            assert status["state"] == "warming"
+            assert status["active_connections"] == 0
+
+    asyncio.run(run())
+
+
+def test_remote_bridge_interrupts_stalled_tls_before_http(tmp_path):
+    async def run():
+        runtime = Runtime(tmp_path)
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.setblocking(False)
+            port = listener.getsockname()[1]
+            async with runtime.bridge(
+                "dev", None, "--server", f"https://localhost:{port}"
+            ) as bridge:
+                await send(bridge, "initialize", INIT["params"], identity=1)
+                loop = asyncio.get_running_loop()
+                connection, _ = await asyncio.wait_for(loop.sock_accept(listener), 5)
+                reader, writer = await asyncio.open_connection(sock=connection)
+                try:
+                    async with asyncio.timeout(2):
+                        header = await reader.readexactly(5)
+                        assert header[:1] == b"\x16"
+                        hello = await reader.readexactly(
+                            int.from_bytes(header[3:5], "big")
+                        )
+                        assert hello[:1] == b"\x01"
+                        bridge.send_signal(signal.SIGTERM)
+                        assert await reader.read(1) == b""
+                        assert await bridge.wait() == 1
+                        assert await bridge.stdout.read() == b""
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+        assert "ATTACH_INTERRUPTED:" in (tmp_path / "connect.stderr").read_text()
+
+    asyncio.run(run())
+
+
+def test_bridge_refuses_terminal_startup_failure_without_warming_retry(
+    tmp_path, monkeypatch
+):
+    async def run():
+        runtime = Runtime(tmp_path)
+        authority = Authority(tmp_path)
+        authority.provider()
+        authority.config.servers["duplicate"] = authority.config.servers[
+            "local"
+        ].model_copy(update={"name": "duplicate"})
+        monkeypatch.setattr(lockfile, "LOCKFILE_PATH", runtime.discovery)
+        async with authority.serve(converge=False) as client:
+            assert lockfile.write_lockfile(
+                LockfileData(
+                    pid=os.getpid(),
+                    host="127.0.0.1",
+                    port=client.base_url.port,
+                    config_path=str(runtime.config.resolve()),
+                    version=__version__,
+                    started_at=datetime.now(UTC).isoformat(),
+                )
+            ).is_ok
+            async with (
+                observe_bridge(runtime, client) as (home, posts),
+                runtime.bridge("data", home=home) as bridge,
+            ):
+                await send(bridge, "initialize", INIT["params"], identity=1)
+                await observe_warming(posts, identity=1)
+                failure = await gateway.gateway_converge_startup()
+                assert failure.error and failure.error.startswith("TOOL_CONFLICT:")
+                while True:
+                    message, response = await asyncio.wait_for(posts.get(), 5)
+                    assert message == INIT
+                    assert response.status_code == 503
+                    if not is_warming_admission_body(response.content):
+                        break
+                assert response.json()["error"].startswith("GATEWAY_NOT_STARTED:")
+                assert "mcp-session-id" not in response.headers
+                denied = await reply(bridge, 1)
+                assert denied["error"]["data"]["code"] == "MCP_ADMISSION_REJECTED"
+                assert denied["error"]["message"] == "MCP_FORWARD_FAILED: http 503"
+                assert await asyncio.wait_for(bridge.wait(), 5) == 1
+                assert posts.empty()
+                assert not gateway_runtime.get_session_registry_snapshot()
 
     asyncio.run(run())
 

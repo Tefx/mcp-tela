@@ -15,9 +15,13 @@ from tela.core.bearer import (
     is_bearer_token,
     session_matches_grant,
 )
-from tela.core.errors import ADMISSION_REJECTED_WARMING, AUTH_INVALID_TOKEN
+from tela.core.errors import (
+    ADMISSION_REJECTED_WARMING,
+    AUTH_INVALID_TOKEN,
+    GATEWAY_NOT_STARTED,
+)
 from tela.core.models import ConnectionContext, CredentialRole, VerifiedGrant
-from tela.shell.gateway_lifecycle import get_lifecycle_status_facts
+from tela.shell.gateway_lifecycle import get_mcp_admission_state
 from tela.shell.mcp_admission_contract import McpAdmissionTransient503
 
 AUTH_ERROR = f"{AUTH_INVALID_TOKEN}: bearer token validation failed"
@@ -38,12 +42,21 @@ _MCP_WARMING_ERROR_PAYLOAD: McpAdmissionTransient503 = {
 _MCP_WARMING_ERROR_BODY = json.dumps(_MCP_WARMING_ERROR_PAYLOAD).encode("utf-8")
 
 
+_MCP_TERMINAL_ERROR_BODY = json.dumps(
+    {"error": f"{GATEWAY_NOT_STARTED}: gateway runtime unavailable"}
+).encode("utf-8")
+
+
 def _is_authorization_header(name: bytes) -> bool:
     return name.lower() == b"authorization"
 
 
-def _without_authorization(headers: Iterable[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
-    return [(name, value) for name, value in headers if not _is_authorization_header(name)]
+def _without_authorization(
+    headers: Iterable[tuple[bytes, bytes]],
+) -> list[tuple[bytes, bytes]]:
+    return [
+        (name, value) for name, value in headers if not _is_authorization_header(name)
+    ]
 
 
 def extract_unique_bearer(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
@@ -54,7 +67,11 @@ def extract_unique_bearer(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
             if value is not None:
                 return None
             value = candidate
-    return None if value is None else extract_bearer_from_header_value(value.decode("latin-1"))
+    return (
+        None
+        if value is None
+        else extract_bearer_from_header_value(value.decode("latin-1"))
+    )
 
 
 def _utc_now() -> datetime:
@@ -96,7 +113,9 @@ class GrantVerifier:
             return None
         digest = sha256(token.encode("ascii")).hexdigest()
         grant = self._resolve(digest, role)
-        if grant is not None and (connection is None or session_matches_grant(connection, grant)):
+        if grant is not None and (
+            connection is None or session_matches_grant(connection, grant)
+        ):
             return grant
         return None
 
@@ -147,15 +166,21 @@ def _route_role(path: str) -> CredentialRole | None:
 
 
 async def _send_json(send: Send, status: int, body: bytes) -> None:
-    await send({
-        "type": "http.response.start",
-        "status": status,
-        "headers": [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(body)).encode("ascii")),
-        ],
-    })
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
     await send({"type": "http.response.body", "body": body})
+
+
+async def send_mcp_terminal_refusal(send: Send) -> None:
+    await _send_json(send, 503, _MCP_TERMINAL_ERROR_BODY)
 
 
 class BearerAuthMiddleware:
@@ -173,7 +198,7 @@ class BearerAuthMiddleware:
         path = scope["path"]
         root_path = scope.get("root_path", "")
         if root_path and (path == root_path or path.startswith(root_path + "/")):
-            path = path[len(root_path):]
+            path = path[len(root_path) :]
         method = scope["method"]
         headers: list[tuple[bytes, bytes]] = scope.get("headers", [])
         if method == "GET" and path == "/health":
@@ -183,7 +208,11 @@ class BearerAuthMiddleware:
 
         token = extract_unique_bearer(headers)
         role = _route_role(path)
-        if token is None or role is None or (grant := self._verifier.verify(token, role)) is None:
+        if (
+            token is None
+            or role is None
+            or (grant := self._verifier.verify(token, role)) is None
+        ):
             await _send_json(send, 401, _AUTH_ERROR_BODY)
             return
         scope = {
@@ -192,9 +221,12 @@ class BearerAuthMiddleware:
             "headers": _without_authorization(headers),
         }
 
-        if method == "POST" and path == "/mcp":
-            lifecycle = get_lifecycle_status_facts().value
-            if lifecycle is not None and lifecycle.state == "warming":
+        if path == "/mcp":
+            state = get_mcp_admission_state()
+            if state == "terminal":
+                await send_mcp_terminal_refusal(send)
+                return
+            if method == "POST" and state == "warming":
                 await _send_json(send, 503, _MCP_WARMING_ERROR_BODY)
                 return
 

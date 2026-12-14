@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -11,6 +12,7 @@ from typing import TypeVar
 from uuid import uuid4
 
 import anyio
+from anyio.abc import TaskStatus
 from mcp import types
 from mcp.server.streamable_http import LAST_EVENT_ID_HEADER, MCP_SESSION_ID_HEADER
 from mcp.server.streamable_http_manager import (
@@ -39,7 +41,11 @@ from tela.shell import (
 )
 from tela.shell.connection_lifecycle import cleanup_connection_by_id
 from tela.shell.connection_reaper import ConnectionReaper
-from tela.shell.http_auth import GrantVerifier, get_verified_grant
+from tela.shell.http_auth import (
+    GrantVerifier,
+    get_verified_grant,
+    send_mcp_terminal_refusal,
+)
 from tela.shell.result import Result
 from tela.shell.upstream import GatewaySession
 
@@ -236,6 +242,9 @@ def create_gateway_app(
             except (ClientDisconnect, ValueError):
                 await Response(status_code=400)(scope, receive, send)
                 return
+            if runtime.is_runtime_terminal():
+                await send_mcp_terminal_refusal(send)
+                return
             connection = bind_connection(
                 grant, connection_id=uuid4().hex, now=datetime.now(UTC)
             )
@@ -257,10 +266,22 @@ def create_gateway_app(
                 grant.grant_id in config.documentation_grants,
                 security,
             )
+
+            async def start_session(*, task_status: TaskStatus[None]) -> None:
+                # start() schedules a new task; shutdown may have fenced while
+                # the owner was queued, before it could register this session.
+                if runtime.is_runtime_terminal():
+                    raise RuntimeError("Gateway is shutting down")
+                await session.run(task_status=task_status)
+
             try:
-                await request.app.state.owners.start(session.run)
+                await request.app.state.owners.start(start_session)
             except RuntimeError:
                 await Response(status_code=503)(scope, receive, send)
+                return
+            if runtime.is_runtime_terminal():
+                session.close()
+                await send_mcp_terminal_refusal(send)
                 return
         await session.handle(scope, receive, send, opening=not ids)
 
@@ -298,10 +319,7 @@ async def gateway_prepare_startup(tela_config: TelaConfig) -> Result[None, str]:
     if initialized.is_err:
         return initialized
     downstream.begin_downstream_startup_tracking(set(tela_config.servers))
-    runtime.set_runtime_config(tela_config)
-    with runtime._runtime_lock:
-        runtime._runtime.start_time = time.monotonic()
-    runtime.set_runtime_running(True)
+    runtime.publish_runtime_startup(tela_config, time.monotonic())
     return Result()
 
 
@@ -313,18 +331,23 @@ async def gateway_converge_startup() -> Result[None, str]:
         or runtime.get_runtime_reaper() is not None
     ):
         return Result(error="STARTUP_NOT_PREPARED: no pending gateway startup")
-    result = await reload.on_config_changed(config)
-    if result.is_err:
-        await gateway_shutdown()
+    try:
+        result = await reload.on_config_changed(config)
+        if result.is_err:
+            await gateway_shutdown()
+            return result
+        reaper = ConnectionReaper(use_runtime_config=True)
+        runtime.set_runtime_reaper(reaper)
+        await reaper.start()
+        runtime.finish_runtime_startup()
         return result
-    reaper = ConnectionReaper(use_runtime_config=True)
-    runtime.set_runtime_reaper(reaper)
-    await reaper.start()
-    return result
+    except (Exception, asyncio.CancelledError):
+        runtime.fence_runtime_admission()
+        raise
 
 
 async def gateway_shutdown() -> None:
-    runtime.set_runtime_running(False)
+    runtime.fence_runtime_admission()
     close_sessions()
     if (reaper := runtime.get_runtime_reaper()) is not None:
         await reaper.stop()

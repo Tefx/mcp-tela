@@ -16,11 +16,13 @@ from tela.shell import gateway_runtime as runtime
 
 @pytest.fixture(autouse=True)
 def reset():
-    yield
-    runtime.set_runtime_config(None)
-    runtime.clear_runtime_connections()
-    runtime.set_runtime_running(False)
-    runtime.set_runtime_total_tool_calls(0)
+    try:
+        yield
+    finally:
+        runtime.fence_runtime_admission()
+        runtime.set_runtime_config(None)
+        runtime.clear_runtime_connections()
+        runtime.set_runtime_total_tool_calls(0)
 
 
 def test_nested_config_and_sensitive_fields_detached_at_both_boundaries():
@@ -66,7 +68,8 @@ def test_status_and_connections_have_detached_members_and_containers():
     with pytest.raises(ValueError):
         runtime.add_runtime_connection(context)
     context.profile_id = "other"
-    runtime.set_runtime_running(True)
+    runtime.publish_runtime_startup(TelaConfig(), started_at=1.0)
+    runtime.finish_runtime_startup()
     with pytest.raises(PermissionError):
         runtime.increment_tool_calls("absent")
     runtime.increment_tool_calls("one")
@@ -95,7 +98,7 @@ def test_status_and_connections_have_detached_members_and_containers():
     assert not runtime.remove_runtime_connection("one")
     runtime.add_runtime_connection(context)
     runtime.clear_runtime_connections()
-    runtime.set_runtime_running(False)
+    runtime.fence_runtime_admission()
     assert (
         not runtime.is_runtime_running()
         and not runtime.get_runtime_connections_snapshot()

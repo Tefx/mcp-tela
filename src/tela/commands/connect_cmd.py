@@ -6,7 +6,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
@@ -352,21 +351,3 @@ def _autostart_serve(
     except OSError:
         return Result(error="AUTOSTART_FAILED: could not launch gateway process")
     return Result(value=child)
-
-
-def _wait_for_live_lockfile(
-    timeout_seconds: float,
-    expected_pid: int | None = None,
-) -> Result[LockfileData, str]:
-    """Read-only wait for the existing doctor caller until it adopts coordination."""
-    deadline = time.monotonic() + timeout_seconds
-    while True:
-        result = read_lockfile()
-        if result.value is not None and expected_pid in {None, result.value.pid}:
-            return result
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return Result(
-                error="LOCKFILE_WAIT_TIMEOUT: timed out waiting for gateway.lock"
-            )
-        time.sleep(min(0.1, remaining))

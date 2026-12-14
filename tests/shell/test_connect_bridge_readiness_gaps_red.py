@@ -1,83 +1,59 @@
 """Admission waits only for an authenticated rejection of this initialize."""
 
-import json
-
 import pytest
 
-from tela.shell.mcp_admission_contract import McpAdmissionTransient503
 from test_connect_bridge_readiness_contract_freeze import bridge_client as bridge_client
-from test_connect_bridge_readiness_contract_freeze import peer as peer, rpc, WAIT
-
-
-def warming_body():
-    # The gateway lifecycle producer still expects the pre-pool get_all_tools
-    # return type. Exercise the real HTTP consumer with the published envelope.
-    payload: McpAdmissionTransient503 = {
-        "error": "ADMISSION_REJECTED_WARMING: try again later",
-        "code": "ADMISSION_REJECTED_WARMING",
-        "transient": True,
-        "retry": {
-            "authorized": True,
-            "basis": "gateway_signal",
-            "expectation": "bounded",
-        },
-        "gateway_state": "warming",
-    }
-    return json.dumps(payload).encode()
+from test_connect_bridge_readiness_contract_freeze import peer as peer
+from test_connect_bridge_readiness_contract_freeze import warming_body as warming_body
+from test_connect_bridge_readiness_contract_freeze import post_methods, rpc, WAIT
 
 
 @pytest.mark.parametrize(
-    "case,attempts",
+    "case",
     [
-        ("warming_then_ready", 2),
-        ("warming_exhausted", 3),
-        ("untrusted_warming", 1),
-        ("plain_503", 1),
-        ("auth_terminal", 1),
-        ("invalid_initialize", 1),
+        "warming_exhausted",
+        "untrusted_warming",
+        "plain_503",
+        401,
+        403,
+        "invalid_initialize",
     ],
 )
-def test_bounded_admission(peer, bridge_client, case, attempts):
-    canonical = warming_body()
-    initialized = []
-
+def test_bounded_admission(peer, bridge_client, warming_body, case):
+    # docs/TELA-0.3-CONTRACT.md M4/S1 and docs/INTERFACES.md:37-39:
+    # only exact authenticated warming authorizes bounded initialization polling.
     def post(handler, message):
-        if message["method"] != "initialize":
-            return False
-        initialized.append(message)
-        if case == "warming_then_ready" and len(initialized) == 2:
-            return False
         if case == "plain_503":
             handler.send_body(503, b'{"error":"ADMISSION_REJECTED_WARMING: retry"}')
-        elif case == "auth_terminal":
-            handler.send_body(403, canonical)
+        elif isinstance(case, int):
+            handler.send_body(case, warming_body)
         elif case == "invalid_initialize":
             handler.send_json({"jsonrpc": "2.0", "id": 1, "result": {"state": "ready"}})
         else:
-            handler.send_body(503, canonical)
+            handler.send_body(503, warming_body)
         return True
 
+    max_recovery = 2
     with (
         peer(post) as (url, seen),
         bridge_client(
-            url, trusted=case != "untrusted_warming", max_recovery=2
+            url,
+            trusted=case != "untrusted_warming",
+            max_recovery=max_recovery,
+            admission_wait=0.35,
         ) as client,
     ):
-        if case == "warming_then_ready":
-            client.handshake()
-            client.send(rpc("tools/list", 2))
-            assert "result" in client.read()
-            client.finish()
-        else:
-            client.send(rpc("initialize", 1))
-            assert client.read()["error"]["data"]["code"] == "MCP_ADMISSION_REJECTED"
-            assert client.process.wait(timeout=WAIT) == 1
-            assert [
-                json.loads(body)["method"]
-                for verb, _, _, body in seen.queue
-                if verb == "POST"
-            ] == ["initialize"] * attempts
-    assert len(initialized) == attempts
+        client.send(rpc("initialize", 1))
+        error = client.read()["error"]
+        assert error["data"]["code"] == "MCP_ADMISSION_REJECTED"
+        assert client.process.wait(timeout=WAIT) == 1
+    posts = post_methods(seen)
+    assert set(posts) == {"initialize"}
+    if case == "warming_exhausted":
+        assert "MCP_REQUEST_TIMEOUT" in error["message"]
+        assert len(posts) > max_recovery + 1
+    else:
+        assert posts == ["initialize"]
 
 
 def test_failed_initialized_notification_fences_pipelined_work(peer, bridge_client):
@@ -91,7 +67,5 @@ def test_failed_initialized_notification_fences_pipelined_work(peer, bridge_clie
         client.handshake()
         client.send(rpc("tools/call", 2, name="never_dispatched"))
         assert client.process.wait(timeout=WAIT) == 1
-    assert [
-        json.loads(body)["method"] for verb, _, _, body in seen.queue if verb == "POST"
-    ] == ["initialize", "notifications/initialized"]
+    assert post_methods(seen) == ["initialize", "notifications/initialized"]
     assert [verb for verb, _, _, _ in seen.queue if verb not in {"POST"}] == ["DELETE"]

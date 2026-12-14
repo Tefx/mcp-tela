@@ -12,6 +12,7 @@ import json
 import os
 from queue import Queue
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -201,18 +202,37 @@ def client_process(home, *args):
 
 
 @pytest.fixture
+def warming_body(tmp_path):
+    from test_gateway import configuration, mounted
+
+    async def capture():
+        async with mounted(configuration(tmp_path), converge=False) as client:
+            response = await client.post("/mcp", json=rpc("initialize", 1))
+            assert response.status_code == 503
+            return response.content
+
+    return asyncio.run(capture())
+
+
+@pytest.fixture
 def bridge_client(tmp_path):
-    def launch(url, *, trusted=True, replacement=None, max_recovery=3):
+    def launch(
+        url, *, trusted=True, replacement=None, max_recovery=None, admission_wait=None
+    ):
         script = """
 import sys
-from tela.commands.connect_bridge import BridgeEndpoint, run_bridge
+from tela.commands import connect_bridge as bridge
 from tela.shell.result import Result
-url, trusted, replacement, max_recovery = sys.argv[1:]
-endpoint = BridgeEndpoint(url, 'test-data-credential', trusted == 'True')
+url, trusted, replacement, max_recovery, admission_wait = sys.argv[1:]
+if admission_wait:
+    bridge.ADMISSION_WAIT_SECONDS = float(admission_wait)
+    bridge.ADMISSION_POLL_SECONDS = 0.01
+endpoint = bridge.BridgeEndpoint(url, 'test-data-credential', trusted == 'True')
 def recover():
-    return Result(value=BridgeEndpoint(replacement, 'test-data-credential', True))
-result = run_bridge(endpoint=endpoint, recover_endpoint=recover if replacement else None,
-                    client_id='test-bridge', max_recovery_attempts=int(max_recovery))
+    return Result(value=bridge.BridgeEndpoint(replacement, 'test-data-credential', True))
+options = {} if not max_recovery else {'max_recovery_attempts': int(max_recovery)}
+result = bridge.run_bridge(endpoint=endpoint, recover_endpoint=recover if replacement else None,
+                           client_id='test-bridge', **options)
 if result.error:
     print(result.error, file=sys.stderr)
     sys.exit(1)
@@ -224,10 +244,170 @@ if result.error:
             url,
             str(trusted),
             replacement or "",
-            str(max_recovery),
+            "" if max_recovery is None else str(max_recovery),
+            "" if admission_wait is None else str(admission_wait),
         )
 
     return launch
+
+
+def post_methods(seen):
+    return [
+        json.loads(body)["method"] for verb, _, _, body in seen.queue if verb == "POST"
+    ]
+
+
+@pytest.mark.parametrize("max_recovery", [None, 0, 1], ids=["default", "zero", "one"])
+def test_warming_admission_does_not_spend_recovery_budget(
+    peer, bridge_client, warming_body, max_recovery
+):
+    remaining_by_id = {1: 0 if max_recovery == 1 else 5, 4: 5, 7: 5}
+
+    def post(handler, message):
+        method = message["method"]
+        if method == "initialize" and remaining_by_id[message["id"]]:
+            remaining_by_id[message["id"]] -= 1
+            handler.send_body(503, warming_body)
+        elif method == "tools/list":
+            handler.send_body(404)
+        else:
+            return False
+        return True
+
+    with (
+        peer(post) as (url, seen),
+        bridge_client(url, max_recovery=max_recovery, admission_wait=1.5) as client,
+    ):
+        client.handshake()
+        client.send(rpc("tools/call", 2, name="echo"))
+        assert client.read() == reply(2, {})
+        if max_recovery is not None:
+            client.send(rpc("tools/list", 3))
+            assert client.read()["error"]["data"]["code"] == "MCP_RESPONSE_INTERRUPTED"
+            if max_recovery == 0:
+                client.send(rpc("initialize", 4))
+                assert (
+                    client.read()["error"]["data"]["code"]
+                    == "BRIDGE_RECOVERY_EXHAUSTED"
+                )
+                assert remaining_by_id[4] == 5
+                assert post_methods(seen)[-3:] == [
+                    "notifications/initialized",
+                    "tools/call",
+                    "tools/list",
+                ]
+            else:
+                client.handshake(4)
+                client.send(rpc("tools/call", 5, name="echo"))
+                assert client.read() == reply(5, {})
+                client.send(rpc("tools/list", 6))
+                assert (
+                    client.read()["error"]["data"]["code"] == "MCP_RESPONSE_INTERRUPTED"
+                )
+                # A second recovery with a one-attempt budget requires reset on ACK.
+                client.handshake(7)
+                client.send(rpc("tools/call", 8, name="echo"))
+                assert client.read() == reply(8, {})
+                assert not any(remaining_by_id.values())
+        client.finish()
+    assert post_methods(seen).count("tools/call") == (3 if max_recovery == 1 else 1)
+
+
+@pytest.mark.parametrize(
+    ("method", "trickle", "interrupt"),
+    [
+        ("initialize", False, False),
+        ("initialize", True, False),
+        ("notifications/initialized", True, False),
+        ("initialize", False, True),
+    ],
+    ids=["stalled-headers", "trickling-body", "trickling-ack", "SIGTERM"],
+)
+def test_in_flight_handshake_is_bounded(
+    peer, bridge_client, method, trickle, interrupt
+):
+    started, closed = Event(), Event()
+
+    def post(handler, message):
+        if message["method"] != method:
+            return False
+        if trickle:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "10000")
+            handler.end_headers()
+            handler.wfile.write(b"{")
+        started.set()
+        try:
+            until = time.monotonic() + WAIT
+            while (remaining := until - time.monotonic()) > 0:
+                if select.select(
+                    [handler.connection],
+                    [],
+                    [],
+                    min(0.02, remaining) if trickle else remaining,
+                )[0]:
+                    if handler.connection.recv(1) == b"":
+                        closed.set()
+                    break
+                if trickle:
+                    # Keep native socket inactivity timeouts from firing.
+                    handler.wfile.write(b" ")
+        except (BrokenPipeError, ConnectionResetError):
+            closed.set()
+        return True
+
+    with (
+        peer(post) as (url, seen),
+        bridge_client(url, admission_wait=3 if interrupt else 0.35) as client,
+    ):
+        if method == "initialize":
+            client.send(rpc("initialize", 1))
+        else:
+            client.handshake()
+            client.send(rpc("tools/call", 2, name="never_dispatched"))
+        assert started.wait(WAIT)
+        if interrupt:
+            client.process.send_signal(signal.SIGTERM)
+        assert client.process.wait(timeout=1.5) == 1
+        assert closed.wait(1)
+        stderr = client.process.stderr.read()
+        if interrupt:
+            assert b"ATTACH_INTERRUPTED" in stderr
+        elif method == "initialize":
+            error = client.read()["error"]
+            assert error["data"]["code"] == "MCP_ADMISSION_REJECTED"
+            assert "MCP_REQUEST_TIMEOUT" in error["message"]
+        else:
+            assert b"initialized notification failed: MCP_REQUEST_TIMEOUT" in stderr
+    assert post_methods(seen) == (
+        ["initialize"] if method == "initialize" else ["initialize", method]
+    )
+
+
+def test_initialize_deadline_includes_tls_setup(bridge_client):
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(WAIT)
+        port = listener.getsockname()[1]
+        with bridge_client(
+            f"https://127.0.0.1:{port}/mcp", admission_wait=0.5
+        ) as client:
+            client.send(rpc("initialize", 1))
+            connection, _ = listener.accept()
+            with connection, connection.makefile("rb") as reader:
+                connection.settimeout(2)
+                header = reader.read(5)
+                assert header[:1] == b"\x16"
+                assert reader.read(int.from_bytes(header[3:5], "big"))[:1] == b"\x01"
+                # Do not complete TLS. The worker must settle without HTTP bytes.
+                assert reader.read(1) == b""
+                error = client.read()["error"]
+                assert error["data"]["code"] == "MCP_ADMISSION_REJECTED"
+                assert (
+                    error["message"]
+                    == "MCP_REQUEST_TIMEOUT: admission deadline expired"
+                )
+                assert client.process.wait(timeout=1) == 1
 
 
 def test_bridge_uses_initialize_to_admit_without_a_probe(peer, bridge_client):
