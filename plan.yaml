@@ -97290,3 +97290,792 @@ phases:
       and DOC-03 (clients/pi/README.md:56 TELA_TEST_PYTHON requirement). Verified
       ruff format/check, mypy (62 files), git diff --check, and 134/134 + 61 coupled
       tests in ordinary & -O Python.'
+- id: tela03.cold_admission
+  name: Tela 0.3.0 Cold MCP Admission Remediation (S1-S3, F1-F4)
+  status: pending
+  gate: Independent FULL gate (gate.report.v2) on converged HEAD verifies S1-S3 and
+    F1-F4 against docs/TELA-0.3-CONTRACT.md (M4/S1) and docs/INTERFACES.md:37-39;
+    protected/excluded surfaces untouched; scripts/ci/mcp_tela_shared_surface_gate.py
+    expected-red and green (Ruff, mypy, core purity, full pytest ordinary and -O)
+    pass; coverage on modified modules collected; wheel packaging + clean isolated
+    venv real cold-launch smoke pass with clean working tree.
+  context: 'Authorized Tier 2 multi-cluster cold MCP admission remediation on feat/tela-0.3.0
+    (baseline 47356a4e4c0acace05ca90489320f06a4d5e4f62). Binding contracts: docs/TELA-0.3-CONTRACT.md
+    (M4, S1), docs/INTERFACES.md:37-39, contracts/mcp_admission_transient_503.schema.json.
+    Wave order: Wave 1 Bucket 2 [SIMPLIFY_SURFACE] (S1, S2, S3) -> Wave 2 parallel
+    Bucket 1 [MUST_FIX] (F3 gateway terminal fence || F2+F1 bridge monotonic admission
+    budget & decoupled warming policy) -> Wave 3 consolidate (F4 real producer-consumer
+    loopback proofs, discriminating controls, English docs sync, full consolidation
+    check) -> Wave 4 independent terminal FULL gate. Hard exclusions: Invar is retired
+    (do not impose); do not extend timeouts (keep 10.0s/0.25s), add new public knobs
+    or public lifecycle states, modify clients/pi/**, change versioning/publication/rollout,
+    or expand into unrelated fixture contracts or Bucket 3/4 items. Protect main/tags/release
+    files (pyproject.toml, uv.lock, .github/**, scripts/ci/**), local configs (tela.yaml*),
+    artifacts/session-expiry-fix/**, AGENTS.md, GEMINI.md, and plan.yaml.'
+  depends_on:
+  - tela03.delivery
+  steps:
+  - id: tela03.cold_admission.simplify
+    name: Simplify shared admission and HTTP substrate (S1, S2, S3)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [S1] src/tela/commands/connect_cmd.py:_wait_for_live_lockfile — Remove the
+      dead _wait_for_live_lockfile alias and any unused local imports; keep startup_coordinator.discover_or_autostart
+      as the sole local discovery/autostart authority.
+
+      - [S2] src/tela/commands/http_client.py:retry_http_request, src/tela/core/http_transient.py:is_transient_url_error,
+      src/tela/shell/transient_types.py — Run a full caller/test census, remove the
+      obsolete urllib retry subsystem (retry_http_request, _NoRedirect, _opener, and
+      urllib-only auxiliaries), core/http_transient.py, and shell/transient_types.py
+      (when zero production consumers remain), and remove orphan caller/test references
+      across src/** and tests/**. Preserve gateway_http_url and verify/retain real
+      redirect-isolation, credential-role, and non-replay security coverage at live
+      HTTP consumers (remote_state.py, stop_cmd.py, bridge_http.py).
+
+      - [S3] src/tela/shell/http_auth.py:BearerAuthMiddleware, src/tela/shell/gateway_lifecycle.py
+      — Project lightweight MCP POST admission state from the same runtime/downstream
+      lifecycle authority without copying config, session, or tool collections per
+      POST to decide warming, and without adding a shadow cache or duplicated readiness
+      policy. Preserve read_lifecycle_status_facts / get_lifecycle_status_facts operator
+      facts unchanged.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Inspect src/tela/shell/gateway_runtime.py, src/tela/shell/downstream.py, and
+      src/tela/shell/downstream_registry.py to expose minimal read-only queries (e.g.
+      configured server membership vs connected server keys) shared by both admission
+      projection and read_lifecycle_status_facts so policy stays single-sourced.
+
+      - Audit tests/shell/test_http_client.py before pruning dead urllib retry tests:
+      keep/move gateway_http_url validation and real live-consumer non-replay/redirect/role
+      tests to the authoritative live consumer test files (test_query_commands_remote_state.py,
+      test_stop_cmd.py, test_bridge_http.py) if any coverage would otherwise drop.
+
+      - Clean tests/core/test_adr008_attachment_lifecycle.py import and parametrize
+      row for http_transient.is_transient_url_error.
+
+      - Authorize grep and import cleanup across uncontested src/** and tests/** strictly
+      for symbols/modules deleted in S1/S2.
+
+      - Do not impose Invar (retired).
+
+
+      Boundary:
+
+      Owner: software-engineer (isolated worktree). Rollback: worktree-local git revert;
+      no external side effects.
+
+
+      scope.allowed_paths:
+
+      - src/tela/commands/connect_cmd.py
+
+      - src/tela/commands/http_client.py
+
+      - src/tela/core/http_transient.py
+
+      - src/tela/shell/transient_types.py
+
+      - src/tela/shell/gateway_lifecycle.py
+
+      - src/tela/shell/gateway_runtime.py
+
+      - src/tela/shell/downstream.py
+
+      - src/tela/shell/downstream_registry.py
+
+      - src/tela/shell/http_auth.py
+
+      - tests/shell/test_http_client.py
+
+      - tests/core/test_adr008_attachment_lifecycle.py
+
+      - tests/shell/test_gateway_lifecycle_authority.py
+
+      - tests/shell/test_http_auth.py
+
+      - tests/shell/test_mcp_readiness_gate.py
+
+      - tests/shell/test_bridge_http.py
+
+      - tests/shell/test_query_commands_remote_state.py
+
+      - tests/shell/test_stop_cmd.py
+
+
+      scope.blocked_paths:
+
+      - plan.yaml
+
+      - pyproject.toml
+
+      - uv.lock
+
+      - .github/**
+
+      - scripts/ci/**
+
+      - AGENTS.md
+
+      - GEMINI.md
+
+      - artifacts/session-expiry-fix/**
+
+      - clients/pi/**
+
+      - tela.yaml*
+
+
+      Admit:
+
+      - Grep census confirms zero remaining references to _wait_for_live_lockfile,
+      retry_http_request, is_transient_url_error, or deleted transient modules in
+      src/ and tests/.
+
+      - Unit tests prove POST /mcp admission decides warming from the same lifecycle
+      authority without materializing operator status snapshots or copying tool/session
+      collections, while operator status/probe facts remain identical.
+
+      - Fast affected Ruff, mypy, core purity, and targeted pytest cone pass cleanly.
+
+
+      Recovery:
+
+      - If an unexpected live consumer of retry_http_request or transient_types is
+      discovered during census, stop and report an evidence-backed design objection
+      rather than retaining dead wrappers.'
+    verification: uv run --frozen ruff check src/tela/commands/connect_cmd.py src/tela/commands/http_client.py
+      src/tela/shell/gateway_lifecycle.py src/tela/shell/gateway_runtime.py src/tela/shell/downstream.py
+      src/tela/shell/downstream_registry.py src/tela/shell/http_auth.py tests/core/test_adr008_attachment_lifecycle.py
+      tests/shell/test_http_client.py tests/shell/test_gateway_lifecycle_authority.py
+      tests/shell/test_http_auth.py tests/shell/test_mcp_readiness_gate.py && uv run
+      --frozen mypy src && uv run --frozen pytest -x -q tests/core/test_core_purity.py
+      tests/core/test_adr008_attachment_lifecycle.py tests/shell/test_http_client.py
+      tests/shell/test_gateway_lifecycle_authority.py tests/shell/test_http_auth.py
+      tests/shell/test_mcp_readiness_gate.py tests/shell/test_bridge_http.py tests/shell/test_query_commands_remote_state.py
+      tests/shell/test_stop_cmd.py tests/shell/test_surface_contract.py
+    evidence_template: '- Census output: grep for _wait_for_live_lockfile, retry_http_request,
+      http_transient, transient_types (0 stale hits)
+
+      - S1/S2/S3 diff summary + preserved live security/non-replay test locations
+
+      - Commands + exit codes: ruff check, mypy src, targeted pytest cone'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - src/tela/commands/connect_cmd.py
+    - src/tela/commands/http_client.py
+    - src/tela/core/http_transient.py
+    - src/tela/shell/transient_types.py
+    - src/tela/shell/gateway_lifecycle.py
+    - src/tela/shell/gateway_runtime.py
+    - src/tela/shell/downstream.py
+    - src/tela/shell/downstream_registry.py
+    - src/tela/shell/http_auth.py
+    - tests/shell/test_http_client.py
+    - tests/core/test_adr008_attachment_lifecycle.py
+    - tests/shell/test_gateway_lifecycle_authority.py
+    - tests/shell/test_http_auth.py
+    - tests/shell/test_mcp_readiness_gate.py
+    agent: software-engineer
+  - id: tela03.cold_admission.gateway_fence
+    name: Fence terminal startup failure before async teardown (F3)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [F3] src/tela/shell/gateway.py:gateway_converge_startup,gateway_shutdown,
+      src/tela/commands/serve_cmd.py:_run_serve_gateway, src/tela/shell/gateway_lifecycle.py,
+      src/tela/shell/http_auth.py — Restrict authenticated warming 503 retry authorization
+      (ADMISSION_REJECTED_WARMING) strictly to genuine startup pre-convergence. Once
+      a terminal startup conflict/failure or shutdown transition is decided, fence
+      MCP admission synchronously before async teardown begins so no fresh warming
+      retry authorization or SDK admission can occur during teardown.
+
+      - Discriminate the actual terminal startup/teardown window from genuine pre-convergence
+      warming while preserving ready/degraded admission, grant-first authentication
+      (401 before admission decision), and existing public lifecycle vocabulary (zero
+      new public states or schema changes).
+
+      - Prove the reachable terminal-window branch via a pre-fix red test / reproduction
+      before changing runtime behavior, then add deterministic regression tests covering
+      terminal refusal during startup failure/teardown alongside genuine warming,
+      ready, and degraded controls.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Trace every failure/exit path between gateway_prepare_startup, gateway_converge_startup
+      (e.g. reload.on_config_changed error or publication conflict), _run_serve_gateway
+      early exits (stopped, grants/server exit, converging error), and gateway_shutdown
+      (which sets running=False before async disconnect_all/audit_close).
+
+      - Note that previously read_lifecycle_status_facts mapped `not snapshot.running`
+      to `state = "warming"`, allowing POST /mcp arriving while uvicorn is still draining
+      or teardown is awaiting disconnect_all() to receive ADMISSION_REJECTED_WARMING
+      (retry.authorized=true) instead of a non-retryable terminal refusal.
+
+      - Keep any internal terminal/stopping fence on the single runtime lifecycle
+      authority (gateway_runtime / gateway_lifecycle), reset cleanly across fresh
+      startup preparation, without exposing new public state names in /status or contracts/mcp_admission_transient_503.schema.json.
+
+      - File-disjoint with parallel peer tela03.cold_admission.bridge_admission; do
+      not modify bridge_http.py, connect_bridge.py, or cli.py.
+
+      - Do not impose Invar (retired).
+
+
+      Boundary:
+
+      Owner: software-engineer (isolated worktree). Rollback: worktree-local git revert;
+      no external side effects.
+
+
+      scope.allowed_paths:
+
+      - src/tela/shell/gateway.py
+
+      - src/tela/commands/serve_cmd.py
+
+      - src/tela/shell/gateway_lifecycle.py
+
+      - src/tela/shell/gateway_runtime.py
+
+      - src/tela/shell/http_auth.py
+
+      - tests/shell/test_gateway.py
+
+      - tests/shell/test_serve_cmd.py
+
+      - tests/shell/test_mcp_readiness_gate.py
+
+      - tests/shell/test_gateway_lifecycle_authority.py
+
+      - tests/shell/test_http_auth.py
+
+      - tests/shell/test_surface_contract.py
+
+      - tests/shell/test_mcp_admission_contract_freeze.py
+
+
+      scope.blocked_paths:
+
+      - plan.yaml
+
+      - pyproject.toml
+
+      - uv.lock
+
+      - .github/**
+
+      - scripts/ci/**
+
+      - AGENTS.md
+
+      - GEMINI.md
+
+      - artifacts/session-expiry-fix/**
+
+      - clients/pi/**
+
+      - tela.yaml*
+
+
+      Admit:
+
+      - Pre-fix red evidence proves the reachable terminal-window branch emitted warming
+      503 or admitted SDK traffic before the fix.
+
+      - Post-fix tests prove: (1) terminal startup failure/conflict and shutdown teardown
+      reject authenticated POST /mcp without warming retry authorization and without
+      SDK admission; (2) unauthenticated requests still fail grant-first with 401;
+      (3) genuine startup warming still emits the schema-valid 503 envelope; (4) ready
+      and degraded states still admit normally with no new public lifecycle states.
+
+      - Fast affected Ruff, mypy, schema, and gateway/auth pytest cone pass cleanly.
+
+
+      Recovery:
+
+      - If the terminal failure branch is unreachable on any path, document exact
+      call-chain proof before narrowing changes; never invent synthetic public states
+      or weaken schema tests.'
+    verification: uv run --frozen ruff check src/tela/shell/gateway.py src/tela/commands/serve_cmd.py
+      src/tela/shell/gateway_lifecycle.py src/tela/shell/gateway_runtime.py src/tela/shell/http_auth.py
+      tests/shell/test_gateway.py tests/shell/test_serve_cmd.py tests/shell/test_mcp_readiness_gate.py
+      tests/shell/test_gateway_lifecycle_authority.py tests/shell/test_http_auth.py
+      tests/shell/test_surface_contract.py tests/shell/test_mcp_admission_contract_freeze.py
+      && uv run --frozen mypy src && uv run --frozen pytest -x -q tests/test_contract_schemas.py
+      tests/shell/test_gateway.py tests/shell/test_serve_cmd.py tests/shell/test_mcp_readiness_gate.py
+      tests/shell/test_gateway_lifecycle_authority.py tests/shell/test_http_auth.py
+      tests/shell/test_surface_contract.py tests/shell/test_mcp_admission_contract_freeze.py
+    evidence_template: '- Pre-fix red proof of reachable terminal startup/teardown
+      admission window
+
+      - Post-fix terminal fence design & single lifecycle authority confirmation (no
+      new public states)
+
+      - Commands + exit codes: ruff check, mypy src, targeted gateway/auth/schema
+      pytest cone'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - contracts/mcp_admission_transient_503.schema.json
+    - src/tela/shell/gateway.py
+    - src/tela/commands/serve_cmd.py
+    - src/tela/shell/gateway_lifecycle.py
+    - src/tela/shell/gateway_runtime.py
+    - src/tela/shell/http_auth.py
+    - tests/shell/test_gateway.py
+    - tests/shell/test_serve_cmd.py
+    - tests/shell/test_mcp_readiness_gate.py
+    - tests/shell/test_gateway_lifecycle_authority.py
+    - tests/shell/test_http_auth.py
+    - tests/shell/test_surface_contract.py
+    - tests/shell/test_mcp_admission_contract_freeze.py
+    depends_on:
+    - tela03.cold_admission.simplify
+    agent: software-engineer
+  - id: tela03.cold_admission.bridge_admission
+    name: Bound bridge admission I/O and decouple warming from recovery budget (F2,
+      F1)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [F2] src/tela/commands/connect_bridge.py:_Bridge._execute,close and src/tela/commands/bridge_http.py:_mcp_http,BridgeCancelHandle
+      — Bound initialize admission by one monotonic admission budget (existing ADMISSION_WAIT_SECONDS
+      = 10.0, no timeout extension) that bounds and interrupts already-open slow/trickling
+      handshake HTTP I/O using native primitives (no new transport engine, custom
+      DNS, or hard-real-time guarantee). Keep notifications/initialized acknowledgement
+      bounded, forbid starting new attempts after budget expiry or stop/close, and
+      release workers/timers/sockets cleanly on timeout or close. Preserve intentionally
+      unbounded response waits on active non-handshake POST and GET SSE streams.
+
+      - [F1] src/tela/commands/connect_bridge.py:_Bridge._execute,_initialize,finished
+      and src/tela/cli.py:--max-recovery-attempts — Allow only authenticated exact
+      pre-dispatch warming initialize rejections to re-poll within the existing 10.0s
+      window at 0.25s cadence independently of max_recovery_attempts (including max_recovery_attempts=0
+      for initial cold admission and once per permitted post-loss recovery handshake).
+      Preserve post-loss recovery guard and recovery counter reset on successful initialized,
+      strict non-replay on all business POSTs, and zero retries on plain 503, unauthorized,
+      untrusted, or terminal rejections. Clarify cli.py --max-recovery-attempts help
+      text as post-loss session recovery only.
+
+      - [F4-unit] tests/shell/test_connect_bridge_readiness_gaps_red.py:test_bounded_admission,
+      tests/shell/test_bridge_http.py, tests/shell/test_cli_wiring.py — Fix test_bounded_admission
+      (which currently codifies the coupled attempt count) and add deterministic discriminating
+      unit/shell proofs for: >3 warming responses then ready (default and max_recovery_attempts=0),
+      0 initial admission vs 0 post-loss refusal, genuine post-loss recovery + reset,
+      persistent warming timeout and slow/trickling in-flight handshake interruption,
+      and negative controls (plain 503, 401/403, untrusted HTTP, business POST non-replay)
+      without brittle sleeps or deadline-edge count assertions.
+
+
+      Implementation Notes (Non-Binding):
+
+      - In _Bridge._execute, compute remaining = deadline - time.monotonic() before
+      each initialize attempt, pass clamped remaining timeouts into post_mcp_http,
+      and arm a cancellable deadline timer (or shared BridgeCancelHandle cancel trigger
+      cleaned up in finally) so trickling headers/body on an already-open socket cannot
+      outlive the admission budget.
+
+      - Guard both connect/write/response phases in bridge_http._mcp_http against
+      remaining budget and ensure close() cancels any in-flight handshake timer/handle
+      promptly without leaking daemon/non-daemon threads.
+
+      - Keep existing constants (HTTP_TIMEOUT_SECONDS = 10.0, ADMISSION_WAIT_SECONDS
+      = 10.0, ADMISSION_POLL_SECONDS = 0.25) unchanged; test timeouts may use monkeypatched
+      short module constants in unit tests for deterministic fast execution.
+
+      - File-disjoint with parallel peer tela03.cold_admission.gateway_fence; do not
+      modify gateway.py, serve_cmd.py, gateway_lifecycle.py, gateway_runtime.py, or
+      http_auth.py.
+
+      - Do not impose Invar (retired).
+
+
+      Boundary:
+
+      Owner: software-engineer (isolated worktree). Rollback: worktree-local git revert;
+      no external side effects.
+
+
+      scope.allowed_paths:
+
+      - src/tela/commands/bridge_http.py
+
+      - src/tela/commands/connect_bridge.py
+
+      - src/tela/cli.py
+
+      - tests/shell/test_bridge_http.py
+
+      - tests/shell/test_connect_bridge_readiness_gaps_red.py
+
+      - tests/shell/test_connect_bridge_readiness_contract_freeze.py
+
+      - tests/shell/test_connect_recovery_red.py
+
+      - tests/shell/test_adr008_connect_survival.py
+
+      - tests/shell/test_adr009_contract_red.py
+
+      - tests/shell/test_cli_wiring.py
+
+
+      scope.blocked_paths:
+
+      - plan.yaml
+
+      - pyproject.toml
+
+      - uv.lock
+
+      - .github/**
+
+      - scripts/ci/**
+
+      - AGENTS.md
+
+      - GEMINI.md
+
+      - artifacts/session-expiry-fix/**
+
+      - clients/pi/**
+
+      - tela.yaml*
+
+
+      Admit:
+
+      - Deterministic tests prove: >3 warming responses succeed under default and
+      max_recovery_attempts=0; max_recovery_attempts=0 still refuses post-loss recovery;
+      permitted post-loss recovery gets one warming window and resets on initialized;
+      slow/trickling in-flight handshake I/O is interrupted by the single monotonic
+      admission deadline and releases workers cleanly; active non-handshake POST/GET
+      SSE remain unbounded; plain 503, 401/403, untrusted HTTP, terminal rejection,
+      and business POSTs never retry/replay.
+
+      - CLI help text for --max-recovery-attempts states post-loss session recovery
+      only.
+
+      - Fast affected Ruff, mypy, and bridge/CLI pytest cone pass cleanly.
+
+
+      Recovery:
+
+      - If existing contract-freeze tests assert coupled warming-count semantics,
+      update only the outdated expectation with explicit contract citation to docs/TELA-0.3-CONTRACT.md
+      M4/S1 and docs/INTERFACES.md:37-39; never weaken non-replay or security controls.'
+    verification: uv run --frozen ruff check src/tela/commands/bridge_http.py src/tela/commands/connect_bridge.py
+      src/tela/cli.py tests/shell/test_bridge_http.py tests/shell/test_connect_bridge_readiness_gaps_red.py
+      tests/shell/test_connect_bridge_readiness_contract_freeze.py tests/shell/test_connect_recovery_red.py
+      tests/shell/test_adr008_connect_survival.py tests/shell/test_adr009_contract_red.py
+      tests/shell/test_cli_wiring.py && uv run --frozen mypy src && uv run --frozen
+      pytest -x -q tests/shell/test_bridge_http.py tests/shell/test_connect_bridge_readiness_gaps_red.py
+      tests/shell/test_connect_bridge_readiness_contract_freeze.py tests/shell/test_connect_recovery_red.py
+      tests/shell/test_adr008_connect_survival.py tests/shell/test_adr009_contract_red.py
+      tests/shell/test_cli_wiring.py
+    evidence_template: '- F2 monotonic admission budget + in-flight cancellable handshake
+      proof (including slow/trickling response interruption and worker cleanup)
+
+      - F1 decoupled warming admission vs post-loss max_recovery_attempts proofs (default,
+      0 initial vs 0 post-loss, recovery reset, negative controls)
+
+      - Commands + exit codes: ruff check, mypy src, targeted bridge/CLI pytest cone'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - src/tela/commands/bridge_http.py
+    - src/tela/commands/connect_bridge.py
+    - src/tela/cli.py
+    - tests/shell/test_bridge_http.py
+    - tests/shell/test_connect_bridge_readiness_gaps_red.py
+    - tests/shell/test_connect_bridge_readiness_contract_freeze.py
+    - tests/shell/test_connect_recovery_red.py
+    - tests/shell/test_adr008_connect_survival.py
+    - tests/shell/test_cli_wiring.py
+    depends_on:
+    - tela03.cold_admission.simplify
+    agent: software-engineer
+  - id: tela03.cold_admission.consolidate
+    name: Converge real producer-consumer proofs, English docs, and packaging smoke
+      (F4)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [F4-e2e] tests/integration/test_end_to_end.py:test_discovery_precedes_warming_admission_and_bridge_converges
+      — Fix the synchronization race where the provider barrier is released before
+      observing a genuine bridge warming rejection. Establish real producer->consumer
+      loopback integration proofs (real gateway + real bridge) covering: >3 warming
+      responses then convergence under default and --max-recovery-attempts 0; 0 initial
+      admission vs 0 post-loss refusal; genuine post-loss recovery; persistent warming
+      timeout/interruption; terminal startup failure refusal (F3); and discriminating
+      controls (plain 503, unauthorized, business POST non-replay) without brittle
+      sleeps or deadline-edge attempt counts.
+
+      - [Docs] docs/INTERFACES.md, docs/USAGE.md, docs/CONFIRMED-SURFACE-CONTRACT.md,
+      docs/DESIGN.md — Update tracked English documentation only for the changed cold-admission,
+      terminal-fence, --max-recovery-attempts (post-loss only), and retired http_client
+      retry-subsystem/test-matrix semantics. Do not touch unrelated fixture contracts,
+      Bucket 3/4 items, or protected docs.
+
+      - [Consolidation Barrier] Resolve any cross-branch integration issues after
+      Wave 2 merge, run the full shared-surface CI gate (expected-red + green: Ruff,
+      mypy, core purity, full pytest ordinary and -O), measure coverage on modified
+      admission/gateway/bridge modules, and run a wheel build (into a temp directory)
+      + clean isolated venv real cold-launch smoke check, removing all temporary build/venv
+      artifacts afterward.
+
+
+      Implementation Notes (Non-Binding):
+
+      - In test_discovery_precedes_warming_admission_and_bridge_converges, gate barrier
+      release on observing real authenticated warming rejections from the bridge initialize
+      attempt (e.g., >3 warming observations via real gateway /mcp or deterministic
+      provider-startup hook) rather than unlocking immediately after send().
+
+      - Keep wheel build output (--out-dir /tmp/...) and clean venv strictly outside
+      the repo worktree so git status stays completely clean.
+
+      - Use `uv run --frozen python -m coverage run --data-file=/tmp/tela-cov --source=tela
+      -m pytest ...` so no `.coverage` file is left in the repo checkout.
+
+      - Do not impose Invar (retired).
+
+
+      Boundary:
+
+      Owner: software-engineer (isolated worktree after Wave 2 merge). Rollback: worktree-local
+      git revert; temporary wheel/venv/coverage dirs deleted in finally.
+
+
+      scope.allowed_paths:
+
+      - tests/integration/test_end_to_end.py
+
+      - tests/shell/test_connect_bridge_readiness_gaps_red.py
+
+      - tests/shell/test_connect_bridge_readiness_contract_freeze.py
+
+      - tests/shell/test_http_client.py
+
+      - docs/INTERFACES.md
+
+      - docs/USAGE.md
+
+      - docs/CONFIRMED-SURFACE-CONTRACT.md
+
+      - docs/DESIGN.md
+
+      - src/tela/commands/bridge_http.py
+
+      - src/tela/commands/connect_bridge.py
+
+      - src/tela/commands/connect_cmd.py
+
+      - src/tela/commands/http_client.py
+
+      - src/tela/commands/serve_cmd.py
+
+      - src/tela/cli.py
+
+      - src/tela/shell/gateway.py
+
+      - src/tela/shell/gateway_lifecycle.py
+
+      - src/tela/shell/gateway_runtime.py
+
+      - src/tela/shell/http_auth.py
+
+
+      scope.blocked_paths:
+
+      - plan.yaml
+
+      - pyproject.toml
+
+      - uv.lock
+
+      - .github/**
+
+      - scripts/ci/**
+
+      - AGENTS.md
+
+      - GEMINI.md
+
+      - artifacts/session-expiry-fix/**
+
+      - clients/pi/**
+
+      - tela.yaml*
+
+
+      Admit:
+
+      - Real producer->consumer loopback E2E proofs pass deterministically across
+      all required warming, timeout/interruption, terminal-refusal, recovery, and
+      negative-control scenarios.
+
+      - Tracked English docs match runtime/CLI/test reality with zero drift or stale
+      retry_http_request references in active surface docs.
+
+      - scripts/ci/mcp_tela_shared_surface_gate.py expected-red and green (ordinary
+      + -O), coverage report, and clean isolated wheel cold-launch smoke all pass
+      with clean git status.
+
+
+      Recovery:
+
+      - If an integration defect surfaces across Wave 2A/2B seam boundaries, repair
+      it cleanly here with regression coverage and rerun the full barrier before completing.'
+    verification: uv run --frozen python scripts/ci/mcp_tela_shared_surface_gate.py
+      expected-red && uv run --frozen python scripts/ci/mcp_tela_shared_surface_gate.py
+      green && COV=$(mktemp) && uv run --frozen python -m coverage run --data-file="$COV"
+      --source=tela -m pytest -q tests/shell/test_http_client.py tests/shell/test_gateway_lifecycle_authority.py
+      tests/shell/test_http_auth.py tests/shell/test_mcp_readiness_gate.py tests/shell/test_gateway.py
+      tests/shell/test_serve_cmd.py tests/shell/test_bridge_http.py tests/shell/test_connect_bridge_readiness_gaps_red.py
+      tests/shell/test_connect_bridge_readiness_contract_freeze.py tests/shell/test_connect_recovery_red.py
+      tests/integration/test_end_to_end.py && uv run --frozen python -m coverage report
+      --data-file="$COV" -m --include="src/tela/shell/gateway_lifecycle.py,src/tela/shell/http_auth.py,src/tela/shell/gateway.py,src/tela/commands/serve_cmd.py,src/tela/commands/connect_bridge.py,src/tela/commands/bridge_http.py,src/tela/commands/http_client.py,src/tela/commands/connect_cmd.py,src/tela/cli.py"
+      && rm -f "$COV"
+    evidence_template: '- Real producer->consumer E2E proofs list + observed results
+      (including >3 warming -> ready, 0 initial vs 0 post-loss, terminal refusal,
+      persistent timeout/interruption)
+
+      - Docs updated + parity grep check
+
+      - Commands + exit codes: shared_surface_gate expected-red, shared_surface_gate
+      green (Ruff, mypy, ordinary + -O pytest), coverage summary on modified modules,
+      isolated wheel build + clean-venv cold-launch smoke, git status --porcelain
+      clean'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - docs/USAGE.md
+    - docs/CONFIRMED-SURFACE-CONTRACT.md
+    - docs/DESIGN.md
+    - docs/CI-REPO-LOCAL-SHARED-SURFACE-GATES.md
+    - scripts/ci/mcp_tela_shared_surface_gate.py
+    - tests/integration/test_end_to_end.py
+    - tests/shell/test_connect_bridge_readiness_gaps_red.py
+    depends_on:
+    - tela03.cold_admission.gateway_fence
+    - tela03.cold_admission.bridge_admission
+    agent: software-engineer
+  - id: tela03.cold_admission.gate
+    name: Independent FULL acceptance gate for cold MCP admission remediation
+    status: pending
+    description: 'step_type: gate
+
+      repo_change_policy: no_repo_change
+
+
+      Deliver:
+
+      - Independent FULL acceptance review (gate.report.v2) of git diff 47356a4e4c0acace05ca90489320f06a4d5e4f62..HEAD
+      verifying full DSE closure of [S1..S3] and [F1..F4] against docs/TELA-0.3-CONTRACT.md
+      (M4/S1), docs/INTERFACES.md:37-39, and contracts/mcp_admission_transient_503.schema.json.
+
+      - Audit Law II simplicity and scope invariance: confirm dead aliases/retry subsystem
+      removed without shadow caches or new transport engines; confirm zero modifications
+      to main/tags/release files (pyproject.toml, uv.lock, .github/**, scripts/ci/**),
+      local configs, artifacts/session-expiry-fix/**, AGENTS.md, GEMINI.md, clients/pi/**;
+      confirm no timeout extensions, no new public knobs or public lifecycle states,
+      and no Invar references.
+
+      - Independently run and record receipts for: scripts/ci/mcp_tela_shared_surface_gate.py
+      expected-red and green (Ruff, mypy, core purity, ordinary and -O full pytest),
+      coverage on modified modules (using temp --data-file outside repo), and isolated
+      temp-dir wheel packaging (uv build) + clean isolated venv install & real cold-launch
+      tela serve/tela connect loopback smoke (proving >3 warming responses -> convergence,
+      --max-recovery-attempts 0 initial admission vs post-loss exhaustion, and terminal
+      startup refusal).
+
+
+      Implementation Notes (Non-Binding):
+
+      - Inspect full diff and enclosing units (entry..exit) for all modified production
+      and test files; verify real producer->consumer assertions and discriminating
+      controls have no brittle sleeps or vacuous mocks.
+
+      - Use temporary directories strictly outside the repo checkout for wheel build,
+      clean venv, coverage data, and cold-launch runtime state; clean them up in finally
+      and confirm git status --porcelain is empty.
+
+      - Do not impose Invar (retired).
+
+
+      Boundary:
+
+      Owner: gate-reviewer (read-only repo authority). Rollback: read-only step; delete
+      temp directories on exit.
+
+
+      scope.allowed_paths: []
+
+
+      scope.blocked_paths:
+
+      - "**"
+
+
+      Admit:
+
+      - gate.report.v2 verdict is PASS with zero unresolved blockers, zero open problems,
+      and residual risk none.
+
+      - Independent receipts confirm expected-red PASS, green (Ruff, mypy, core purity,
+      ordinary + -O full pytest) PASS, coverage collected on modified modules, clean-wheel
+      isolated cold-launch smoke PASS, and protected-path invariance PASS.
+
+
+      Recovery:
+
+      - On FAIL, emit actionable counterexample ledger in gate.report.v2 so Orchestrator
+      can defer this gate and schedule a bounded repair step without reopening DONE
+      history.'
+    verification: git status --porcelain && git diff --stat 47356a4e4c0acace05ca90489320f06a4d5e4f62..HEAD
+      && uv run --frozen python scripts/ci/mcp_tela_shared_surface_gate.py expected-red
+      && uv run --frozen python scripts/ci/mcp_tela_shared_surface_gate.py green
+    evidence_template: '- gate.report.v2 verdict (PASS/FAIL) with S1-S3 and F1-F4
+      closure matrix
+
+      - Protected-path & scope-exclusion audit (git diff --stat 47356a4e4c0acace05ca90489320f06a4d5e4f62..HEAD)
+
+      - Independent receipts: shared_surface_gate expected-red, shared_surface_gate
+      green (Ruff, mypy, core purity, ordinary + -O full pytest), module coverage
+      table, isolated wheel build + clean-venv real cold-launch smoke, git status
+      --porcelain clean'
+    refs:
+    - docs/TELA-0.3-CONTRACT.md
+    - docs/INTERFACES.md
+    - docs/CONFIRMED-SURFACE-CONTRACT.md
+    - docs/CI-REPO-LOCAL-SHARED-SURFACE-GATES.md
+    - contracts/mcp_admission_transient_503.schema.json
+    - scripts/ci/mcp_tela_shared_surface_gate.py
+    depends_on:
+    - tela03.cold_admission.consolidate
+    agent: gate-reviewer
