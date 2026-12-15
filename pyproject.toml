@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-tela"
-version = "0.3.0"
+version = "0.3.1"
 description = "MCP gateway with role-based tool filtering"
 requires-python = ">=3.11"
 license = "MIT"
@@ -22,6 +22,15 @@ tela = "tela.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tela"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "LICENSE",
+    "README.md",
+    "pyproject.toml",
+    "src/tela",
+    "tela.yaml.example",
+]
 
 [tool.ruff]
 target-version = "py311"

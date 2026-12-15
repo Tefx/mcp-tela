@@ -1,4 +1,4 @@
-# Tela 0.3.0 usage
+# Tela 0.3.1 usage
 
 Tela aggregates real MCP providers over stdio, Streamable HTTP or legacy SSE. Clients use the gateway over standard authenticated Streamable HTTP or through the stdio bridge. Read [Interfaces](INTERFACES.md) for exact semantics and the [retirement ledger](CONFIRMED-SURFACE-CONTRACT.md#retirement-ledger) before replacing a 0.2.0 deployment.
 

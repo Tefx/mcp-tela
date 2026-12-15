@@ -1,4 +1,4 @@
-# Tela 0.3.0 interfaces
+# Tela 0.3.1 interfaces
 
 This reference describes the Tela Python gateway. See the [target contract](TELA-0.3-CONTRACT.md), [operator guide](USAGE.md) and [retirement ledger](CONFIRMED-SURFACE-CONTRACT.md#retirement-ledger) before migrating from 0.2.0.
 

@@ -334,7 +334,7 @@ def test_version_and_passive_local_profiles(tmp_path):
     version = _run(tmp_path, "--version")
     short = _run(tmp_path, "-v")
     assert (version.returncode, short.returncode) == (0, 0)
-    assert version.stdout == short.stdout == "tela 0.3.0\n"
+    assert version.stdout == short.stdout == "tela 0.3.1\n"
     local = _run(tmp_path, "profiles", "--config", config.name)
     assert (local.returncode, local.stdout.split()) == (0, ["alpha", "beta"])
     local = _run(tmp_path, "profiles", "--config", config.name, "--json")
@@ -452,7 +452,7 @@ server.run(transport="stdio")
                 assert client.get("/health").json() == {
                     "ok": True,
                     "pid": server.pid,
-                    "version": "0.3.0",
+                    "version": "0.3.1",
                 }
                 assert run_json("connections", *operator) == []
                 unauthorized = _run(

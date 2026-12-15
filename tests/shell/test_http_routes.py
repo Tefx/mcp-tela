@@ -509,7 +509,7 @@ def test_http_health_and_projection_over_real_downstream():
             assert health_response.json() == {
                 "ok": True,
                 "pid": os.getpid(),
-                "version": "0.3.0",
+                "version": "0.3.1",
             }
             downstream.begin_downstream_startup_tracking(set(config.servers))
             runtime.publish_runtime_startup(config, started_at=1.0)

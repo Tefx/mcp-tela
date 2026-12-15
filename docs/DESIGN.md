@@ -1,4 +1,4 @@
-# Tela 0.3.0 design
+# Tela 0.3.1 design
 
 Tela owns server capabilities, grants, authorization, execution and operational truth. Clients own discovery and model declarations. The [target contract](TELA-0.3-CONTRACT.md) sets guarantees; [Interfaces](INTERFACES.md) documents the gateway boundary.
 

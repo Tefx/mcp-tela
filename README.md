@@ -1,10 +1,10 @@
 # Tela
 
-Tela 0.3.0 is an MCP capability gateway. It combines real downstream MCP tools behind one endpoint and uses explicit grants and profiles to control what each session can see and call. Clients decide what to discover or declare to a model; Tela does not manage model context or budgets.
+Tela 0.3.1 is an MCP capability gateway. It combines real downstream MCP tools behind one endpoint and uses explicit grants and profiles to control what each session can see and call. Clients decide what to discover or declare to a model; Tela does not manage model context or budgets.
 
 ## Get started
 
-1. Install the pinned gateway, for example `uv tool install 'mcp-tela==0.3.0'` when that release is available.
+1. Install the pinned gateway, for example `uv tool install 'mcp-tela==0.3.1'` when that release is available.
 2. Copy [`tela.yaml.example`](tela.yaml.example) to `tela.yaml` and adapt the downstream command and profiles. Start with `tela profiles --config tela.yaml --json` to validate and inspect the file without starting anything.
 3. Provision a private grant file and a matching private data Bearer file as described in [Usage](docs/USAGE.md#provision-grants-and-credentials). The gateway does not issue credentials.
 4. Start a loopback gateway and configure the client's stdio command:

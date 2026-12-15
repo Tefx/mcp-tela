@@ -1,4 +1,4 @@
-# Tela 0.3.0 confirmed surfaces and regression inheritance
+# Tela 0.3.1 confirmed surfaces and regression inheritance
 
 **Baseline:** `c6b386b93a1ca8edc7d0a5c904c03fa72020316f` (0.2.0). **Delivery scope:** the Python gateway in this checkout. [Tela 0.3.0 target contract](TELA-0.3-CONTRACT.md) governs; older ADRs, migration documents and `AGENT_INTERFACE.md` are historical where they disagree with this delivery.
 
